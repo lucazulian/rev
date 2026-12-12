@@ -1,0 +1,43 @@
+# The inbox, a pull request, a review comment, the review submitted, an issue marked Done.
+wait idle
+wait 1200
+wait idle
+shot $OUT/inbox.bmp
+key enter
+wait idle
+key c
+wait idle
+wait 1200
+wait idle
+key j
+key j
+key j
+key j
+key j
+key j
+key c shift
+wait 100
+text This needs a test.
+key enter cmd
+wait 200
+key r shift
+wait 100
+shot $OUT/changes.bmp
+click 1259 92
+wait 200
+text Looks good overall.
+key enter cmd
+wait 1500
+wait idle
+key 1 cmd
+wait 200
+key j
+key d shift
+wait 1500
+wait idle
+shot $OUT/done.bmp
+menu Go > Back
+menu Rev > About Rev
+wait 200
+key enter
+quit

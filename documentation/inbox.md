@@ -1,0 +1,98 @@
+# Inbox
+
+The inbox is the first tab: the pull requests and issues GitHub notified you about, kept on
+this computer. Their discussions are fetched ahead, and so are the diffs of pull requests, so
+that opening one does not wait for the network.
+
+## Using it
+
+### What is in it
+
+- Every unread GitHub notification about a pull request or an issue.
+- Your own open pull requests and issues, when those switches are on in Settings > Inbox.
+- Anything you added with **Add to inbox** from its page.
+
+Items are in groups (see [inbox-rules.md](inbox-rules.md)), newest activity first inside each.
+
+A row shows the state (open, draft, merged, closed), the title, the repository and number, when
+it last changed, and:
+
+| Mark | Meaning |
+| --- | --- |
+| A blue dot at the left | Something is new since you last marked it Done, or you have not opened it |
+| `@` | You were mentioned |
+| An eye | Your review is requested |
+| A speech bubble and a number | Comments |
+| A clock | Saved for later |
+| A file with changes | New commits since you last marked it Done; click it for "New changes" |
+
+### The preview pane
+
+`S` shows or hides a pane with the discussion of the selected item. `J` and `K` move through
+the list and the pane follows. `W` gives the keys to the pane, so that `J`, `K`, `N`, `P` and
+the reply box work there; `W` again gives them back.
+
+In the pane you can reply to a thread, comment, resolve, merge or close without opening the
+item. Its header has Done, Later and Open.
+
+| Key | What it does |
+| --- | --- |
+| Enter | Open the item in a new tab |
+| `C` | Open a pull request's Changes in a new tab |
+| `M` | The item's menu |
+
+### Done
+
+Shift `D`, or the Done button, removes the item from the inbox and marks its notification as
+done on GitHub. The second part goes through the [outbox](sync.md), so it works offline.
+
+Done is not final: when something new happens, GitHub notifies again and the item comes back.
+What happened since then is marked with a blue dot in the discussion, and `N` and `P` walk
+through it.
+
+### New changes
+
+Rev remembers the commit a pull request was at when you marked it Done. When it comes back with
+new commits, the row shows a file icon: click it to open, in a new tab, the diff of only what
+changed since. "Show all changes" in that tab goes back to the whole pull request.
+
+### Later
+
+Shift `L` marks an item for later: it moves to the end of its group, with a clock, and stays
+there until you mark it Done or press Shift `L` again. Items marked later are ordered by when
+you marked them.
+
+### Filtering by repository
+
+`F` (or View > Filter Inbox by Repository… in the menu bar) shows a field above the list. Type
+a repository's name or a part of it, `owner/repo`, `owner/` or just `repo`: the list keeps
+only the items whose repository contains that text, whatever the case of the letters. The
+field shows how many are left (`3 of 51`); the groups and their counts follow.
+
+| Key | What it does |
+| --- | --- |
+| `F` | Show the field and type in it |
+| Enter | Keep the filter and give the keys back to the list (`J`, `K`, Shift `D`…) |
+| Escape | In the field: leave it. Out of it: Clear, which removes the filter and hides the field |
+
+The filter stays while you open items and come back. It is not saved: a new start shows the
+whole inbox. The number on the Inbox tab does not change.
+
+### When it is updated
+
+GitHub is asked every 60 seconds, and at once with Cmd `R` or Refresh in the
+[sync panel](sync.md). When the inbox is empty it says "All caught up".
+
+## Limits
+
+- Notifications that are not about a pull request or an issue (releases, discussions, security
+  alerts, CI runs) are not shown.
+- Only unread notifications are fetched: what you already read on github.com before starting
+  Rev does not appear, unless it is your own or you add it.
+- Up to 400 notifications and 50 of your own pull requests and 50 of your own issues.
+- The filter looks at the repository's name only, not at titles, authors or labels, and takes
+  one text: to see two repositories apart from the rest, use [groups](inbox-rules.md).
+- The filter was looked at in pictures taken by a script, on a fixture with one repository; no
+  check of `make test` covers it.
+- Team mentions are recognised from GitHub's reason for the notification, not by reading team
+  membership.

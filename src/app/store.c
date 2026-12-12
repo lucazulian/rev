@@ -1,0 +1,751 @@
+// store: what Rev keeps on disk, all under one folder: the settings, the inbox, the outbox,
+// the token, draft comments, and the threads of local reviews.
+#include "app/app.h"
+
+#include "platform/os.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+static void mkdirs(const char *path) {
+    char tmp[1100];
+    snprintf(tmp, sizeof tmp, "%s", path);
+    for (char *p = tmp + 1; *p; p++)
+        if (*p == '/') {
+            *p = 0;
+            mkdir(tmp, 0700);
+            *p = '/';
+        }
+    mkdir(tmp, 0700);
+}
+
+void store_init(void) {
+    const char *over = getenv("REV_DATA_DIR");
+    const char *home = getenv("HOME");
+    if (!home) home = "/tmp";
+    if (over && *over) {
+        snprintf(g.data_dir, sizeof g.data_dir, "%s", over);
+    } else {
+#ifdef __APPLE__
+        snprintf(g.data_dir, sizeof g.data_dir, "%s/Library/Application Support/Rev", home);
+#else
+        const char *xdg = getenv("XDG_DATA_HOME");
+        if (xdg && *xdg)
+            snprintf(g.data_dir, sizeof g.data_dir, "%s/rev", xdg);
+        else
+            snprintf(g.data_dir, sizeof g.data_dir, "%s/.local/share/rev", home);
+#endif
+    }
+    mkdirs(g.data_dir);
+    static const char *const subs[] = {"cache", "repos", "review", "drafts", "threads", "ipc"};
+    for (u32 i = 0; i < ARRAY_LEN(subs); i++) {
+        char p[1100];
+        snprintf(p, sizeof p, "%s/%s", g.data_dir, subs[i]);
+        mkdirs(p);
+    }
+}
+
+const char *store_path(const char *name) {
+    return fmt("%s/%s", g.data_dir, name);
+}
+
+static bool write_atomic(const char *path, Str data) {
+    char tmp[1200];
+    snprintf(tmp, sizeof tmp, "%s.tmp%d", path, (int)getpid());
+    if (!os_write_file(tmp, data)) return false;
+    if (rename(tmp, path) != 0) {
+        os_remove_file(tmp);
+        return false;
+    }
+    return true;
+}
+
+static void jcopy(char *out, usize cap, const JsonValue *v) {
+    copy_str(out, cap, json_str(v, S("")));
+}
+
+static void wstr(JsonWriter *w, const char *key, const char *value) {
+    json_key(w, key);
+    json_write_str(w, str_from_cstr(value ? value : ""));
+}
+
+static void wint(JsonWriter *w, const char *key, i64 value) {
+    json_key(w, key);
+    json_write_int(w, value);
+}
+
+static void wbool(JsonWriter *w, const char *key, bool value) {
+    json_key(w, key);
+    json_write_bool(w, value);
+}
+
+static JsonValue *read_json(Arena *arena, const char *path) {
+    Str text;
+    if (!os_read_file(arena, path, &text)) return NULL;
+    return json_parse(arena, text, NULL);
+}
+
+// --- settings ---------------------------------------------------------------------------------
+
+static void settings_defaults(void) {
+    Settings *s = &g.settings;
+    *s = (Settings){.own_pulls = true, .own_issues = false, .notifications = true, .preview = true};
+    snprintf(s->editor, sizeof s->editor, "code -g {file}:{line}");
+    s->group_count = 2;
+    s->groups[0] = (Group){.name = "Requires me", .notify = true, .count = true, .rule_count = 1};
+    s->groups[0].rules[0] = (Rule){.new_ping = PING_MENTION | PING_REVIEW | PING_TEAM};
+    s->groups[1] = (Group){.name = "Everything else", .notify = false, .count = true};
+}
+
+void settings_load(void) {
+    settings_defaults();
+    Arena *a = arena_new(KB(64));
+    JsonValue *v = read_json(a, store_path("settings.json"));
+    if (v && v->type == JSON_OBJECT) {
+        Settings *s = &g.settings;
+        s->own_pulls = json_bool(json_get(v, "own_pulls"), s->own_pulls);
+        s->own_issues = json_bool(json_get(v, "own_issues"), s->own_issues);
+        s->notifications = json_bool(json_get(v, "notifications"), s->notifications);
+        s->preview = json_bool(json_get(v, "preview"), s->preview);
+        s->theme = (u8)json_int(json_get(v, "theme"), 0);
+        if (json_get(v, "editor")) jcopy(s->editor, sizeof s->editor, json_get(v, "editor"));
+        JsonValue *groups = json_get(v, "groups");
+        if (groups && groups->type == JSON_ARRAY && groups->item_count) {
+            s->group_count = 0;
+            for (u32 i = 0; i < groups->item_count && s->group_count < MAX_GROUPS; i++) {
+                JsonValue *gv = groups->items[i];
+                Group *gr = &s->groups[s->group_count++];
+                *gr = (Group){0};
+                jcopy(gr->name, sizeof gr->name, json_get(gv, "name"));
+                gr->notify = json_bool(json_get(gv, "notify"), false);
+                gr->count = json_bool(json_get(gv, "count"), true);
+                JsonValue *rules = json_get(gv, "rules");
+                for (u32 k = 0; rules && k < rules->item_count && gr->rule_count < MAX_RULES; k++) {
+                    JsonValue *rv = rules->items[k];
+                    Rule *r = &gr->rules[gr->rule_count++];
+                    jcopy(r->repos, sizeof r->repos, json_get(rv, "repos"));
+                    jcopy(r->authors, sizeof r->authors, json_get(rv, "authors"));
+                    r->type = (u8)json_int(json_get(rv, "type"), 0);
+                    r->item_ping = (u8)json_int(json_get(rv, "item_ping"), 0);
+                    r->new_ping = (u8)json_int(json_get(rv, "new_ping"), 0);
+                }
+            }
+            // The last group is the fallback.
+            s->groups[s->group_count - 1].rule_count = 0;
+        }
+        JsonValue *recent = json_get(v, "recent");
+        for (u32 i = 0; recent && i < recent->item_count && i < ARRAY_LEN(s->recent); i++)
+            jcopy(s->recent[s->recent_count++], sizeof s->recent[0], recent->items[i]);
+        JsonValue *large = json_get(v, "large_ok");
+        for (u32 i = 0; large && i < large->item_count && i < ARRAY_LEN(s->large_ok); i++)
+            jcopy(s->large_ok[s->large_ok_count++], sizeof s->large_ok[0], large->items[i]);
+    }
+    arena_free(a);
+}
+
+void settings_save(void) {
+    const Settings *s = &g.settings;
+    ByteBuf out = {0};
+    JsonWriter w = json_writer_pretty(&out, 2);
+    json_begin_object(&w);
+    wbool(&w, "own_pulls", s->own_pulls);
+    wbool(&w, "own_issues", s->own_issues);
+    wbool(&w, "notifications", s->notifications);
+    wbool(&w, "preview", s->preview);
+    wint(&w, "theme", s->theme);
+    wstr(&w, "editor", s->editor);
+    json_key(&w, "groups");
+    json_begin_array(&w);
+    for (u32 i = 0; i < s->group_count; i++) {
+        const Group *gr = &s->groups[i];
+        json_begin_object(&w);
+        wstr(&w, "name", gr->name);
+        wbool(&w, "notify", gr->notify);
+        wbool(&w, "count", gr->count);
+        json_key(&w, "rules");
+        json_begin_array(&w);
+        for (u32 k = 0; k < gr->rule_count; k++) {
+            const Rule *r = &gr->rules[k];
+            json_begin_object(&w);
+            wstr(&w, "repos", r->repos);
+            wstr(&w, "authors", r->authors);
+            wint(&w, "type", r->type);
+            wint(&w, "item_ping", r->item_ping);
+            wint(&w, "new_ping", r->new_ping);
+            json_end_object(&w);
+        }
+        json_end_array(&w);
+        json_end_object(&w);
+    }
+    json_end_array(&w);
+    json_key(&w, "recent");
+    json_begin_array(&w);
+    for (u32 i = 0; i < s->recent_count; i++) json_write_str(&w, str_from_cstr(s->recent[i]));
+    json_end_array(&w);
+    json_key(&w, "large_ok");
+    json_begin_array(&w);
+    for (u32 i = 0; i < s->large_ok_count; i++) json_write_str(&w, str_from_cstr(s->large_ok[i]));
+    json_end_array(&w);
+    json_end_object(&w);
+    write_atomic(store_path("settings.json"), (Str){(char *)out.items, out.len});
+    array_free(&out);
+}
+
+void settings_add_recent(const char *what) {
+    Settings *s = &g.settings;
+    u32 at = s->recent_count;
+    for (u32 i = 0; i < s->recent_count; i++)
+        if (strcmp(s->recent[i], what) == 0) at = i;
+    if (at == ARRAY_LEN(s->recent)) at--;
+    if (at == s->recent_count) s->recent_count++;
+    memmove(s->recent[1], s->recent[0], at * sizeof s->recent[0]);
+    snprintf(s->recent[0], sizeof s->recent[0], "%s", what);
+    settings_save();
+}
+
+// --- the token -----------------------------------------------------------------------------------
+
+bool token_load(void) {
+    Arena *a = arena_new(KB(4));
+    Str text;
+    bool ok = os_read_file(a, store_path("token"), &text);
+    if (ok) {
+        text = str_trim(text);
+        ok = text.len > 0 && text.len <= HOST_MAX_TOKEN;
+        if (ok) copy_str(g.token, sizeof g.token, text);
+    }
+    arena_free(a);
+    return ok;
+}
+
+void token_save(void) {
+    const char *path = store_path("token");
+    if (!g.token[0]) {
+        os_remove_file(path);
+        return;
+    }
+    os_write_file(path, str_from_cstr(g.token));
+    chmod(path, 0600);
+}
+
+// --- items and the inbox
+// ---------------------------------------------------------------------------
+
+Item *item_find(const char *owner, const char *repo, u32 number) {
+    for (usize i = 0; i < g.items.len; i++) {
+        Item *it = g.items.items[i];
+        if (it->number == number && strcasecmp(it->owner, owner) == 0 &&
+            strcasecmp(it->repo, repo) == 0)
+            return it;
+    }
+    return NULL;
+}
+
+Item *item_get(const char *owner, const char *repo, u32 number, ItemKind kind) {
+    Item *it = item_find(owner, repo, number);
+    if (it) return it;
+    it = calloc(1, sizeof *it);
+    ASSERT(it);
+    snprintf(it->owner, sizeof it->owner, "%s", owner);
+    snprintf(it->repo, sizeof it->repo, "%s", repo);
+    it->number = number;
+    it->kind = kind;
+    array_push(&g.items, it);
+    return it;
+}
+
+void inbox_load(void) {
+    Arena *a = arena_new(KB(256));
+    JsonValue *v = read_json(a, store_path("inbox.json"));
+    JsonValue *items = json_get(v, "items");
+    for (u32 i = 0; items && i < items->item_count; i++) {
+        JsonValue *iv = items->items[i];
+        Str owner = json_str(json_get(iv, "owner"), S("")),
+            repo = json_str(json_get(iv, "repo"), S(""));
+        u32 number = (u32)json_int(json_get(iv, "number"), 0);
+        if (!owner.len || !repo.len || !number) continue;
+        Item *it = item_get(str_cstr(a, owner), str_cstr(a, repo), number,
+                            json_int(json_get(iv, "kind"), 0) ? IT_ISSUE : IT_PULL);
+        jcopy(it->title, sizeof it->title, json_get(iv, "title"));
+        jcopy(it->thread_id, sizeof it->thread_id, json_get(iv, "thread_id"));
+        jcopy(it->reason, sizeof it->reason, json_get(iv, "reason"));
+        jcopy(it->done_sha, sizeof it->done_sha, json_get(iv, "done_sha"));
+        it->in_inbox = json_bool(json_get(iv, "in_inbox"), false);
+        it->later = json_bool(json_get(iv, "later"), false);
+        it->unread = json_bool(json_get(iv, "unread"), false);
+        it->own = json_bool(json_get(iv, "own"), false);
+        it->notified = true;
+        it->notif_time = json_int(json_get(iv, "notif_time"), 0);
+        it->done_at = json_int(json_get(iv, "done_at"), 0);
+        it->later_at = json_int(json_get(iv, "later_at"), 0);
+    }
+    arena_free(a);
+}
+
+void inbox_save(void) {
+    ByteBuf out = {0};
+    JsonWriter w = json_writer_pretty(&out, 1);
+    json_begin_object(&w);
+    json_key(&w, "items");
+    json_begin_array(&w);
+    for (usize i = 0; i < g.items.len; i++) {
+        const Item *it = g.items.items[i];
+        // Items only looked at are not kept.
+        if (!it->in_inbox && !it->done_at) continue;
+        json_begin_object(&w);
+        wstr(&w, "owner", it->owner);
+        wstr(&w, "repo", it->repo);
+        wint(&w, "number", it->number);
+        wint(&w, "kind", it->kind);
+        wstr(&w, "title", it->d ? str_cstr(g.frame, it->d->title) : it->title);
+        wstr(&w, "thread_id", it->thread_id);
+        wstr(&w, "reason", it->reason);
+        wstr(&w, "done_sha", it->done_sha);
+        wbool(&w, "in_inbox", it->in_inbox);
+        wbool(&w, "later", it->later);
+        wbool(&w, "unread", it->unread);
+        wbool(&w, "own", it->own);
+        wint(&w, "notif_time", it->notif_time);
+        wint(&w, "done_at", it->done_at);
+        wint(&w, "later_at", it->later_at);
+        json_end_object(&w);
+    }
+    json_end_array(&w);
+    json_end_object(&w);
+    write_atomic(store_path("inbox.json"), (Str){(char *)out.items, out.len});
+    array_free(&out);
+}
+
+static bool list_has(const char *list, const char *value, bool repo_pattern) {
+    const char *p = list;
+    while (*p) {
+        while (*p == ' ' || *p == ',') p++;
+        const char *e = p;
+        while (*e && *e != ',') e++;
+        const char *t = e;
+        while (t > p && t[-1] == ' ') t--;
+        usize n = (usize)(t - p);
+        if (n) {
+            if (strlen(value) == n && strncasecmp(p, value, n) == 0) return true;
+            if (repo_pattern) {
+                // "owner" and "owner/*" match every repository of the owner.
+                usize on = n;
+                if (n > 2 && p[n - 1] == '*' && p[n - 2] == '/') on = n - 2;
+                const char *slash = strchr(value, '/');
+                if (slash && (usize)(slash - value) == on && strncasecmp(p, value, on) == 0 &&
+                    (on != n || !memchr(p, '/', n)))
+                    return true;
+            }
+        }
+        p = e;
+    }
+    return false;
+}
+
+static u8 item_pings(const Item *it, bool only_new) {
+    u8 pings = 0;
+    const ItemData *d = it->d;
+    if (d) {
+        if (only_new ? d->new_mention : d->mentions_me) pings |= PING_MENTION;
+        if (only_new ? d->new_review_request : d->review_requested) pings |= PING_REVIEW;
+        if (only_new ? d->new_team_ping : d->team_ping) pings |= PING_TEAM;
+    }
+    // What the notification said, while it is unread.
+    if (!only_new || it->unread) {
+        if (strcmp(it->reason, "mention") == 0) pings |= PING_MENTION;
+        if (strcmp(it->reason, "review_requested") == 0) pings |= PING_REVIEW;
+        if (strcmp(it->reason, "team_mention") == 0) pings |= PING_TEAM;
+    }
+    return pings;
+}
+
+bool item_is_new_ping(const Item *it) {
+    return item_pings(it, true) != 0;
+}
+
+static bool rule_matches(const Rule *r, const Item *it) {
+    if (r->repos[0]) {
+        char full[200];
+        snprintf(full, sizeof full, "%s/%s", it->owner, it->repo);
+        if (!list_has(r->repos, full, true)) return false;
+    }
+    if (r->authors[0]) {
+        if (!it->d) return false;
+        if (!list_has(r->authors, str_cstr(g.frame, it->d->author), false)) return false;
+    }
+    if (r->type == 1 && it->kind != IT_PULL) return false;
+    if (r->type == 2 && it->kind != IT_ISSUE) return false;
+    if (r->item_ping && !(item_pings(it, false) & r->item_ping)) return false;
+    if (r->new_ping && !(item_pings(it, true) & r->new_ping)) return false;
+    return true;
+}
+
+u32 item_group(const Item *it) {
+    const Settings *s = &g.settings;
+    for (u32 i = 0; i + 1 < s->group_count; i++)
+        for (u32 k = 0; k < s->groups[i].rule_count; k++)
+            if (rule_matches(&s->groups[i].rules[k], it)) return i;
+    return s->group_count - 1;
+}
+
+// --- the outbox
+// -----------------------------------------------------------------------------------
+
+void outbox_save(void) {
+    ByteBuf out = {0};
+    JsonWriter w = json_writer_pretty(&out, 1);
+    json_begin_object(&w);
+    wint(&w, "next_id", (i64)g.out_next_id);
+    json_key(&w, "entries");
+    json_begin_array(&w);
+    for (usize i = 0; i < g.outbox.len; i++) {
+        const OutEntry *e = g.outbox.items[i];
+        json_begin_object(&w);
+        wint(&w, "id", (i64)e->id);
+        wint(&w, "kind", e->kind);
+        wstr(&w, "owner", e->owner);
+        wstr(&w, "repo", e->repo);
+        wint(&w, "number", e->number);
+        wstr(&w, "body", e->body);
+        wint(&w, "target", (i64)e->target);
+        wstr(&w, "node_id", e->node_id);
+        wstr(&w, "commit", e->commit);
+        wint(&w, "event", e->event);
+        wstr(&w, "thread_id", e->thread_id);
+        wbool(&w, "failed", e->failed);
+        wstr(&w, "error", e->error);
+        wint(&w, "created", e->created);
+        json_key(&w, "drafts");
+        json_begin_array(&w);
+        for (u32 k = 0; k < e->draft_count; k++) {
+            json_begin_object(&w);
+            wstr(&w, "path", e->drafts[k].path);
+            wstr(&w, "body", e->drafts[k].body);
+            wint(&w, "line", e->drafts[k].line);
+            wint(&w, "start_line", e->drafts[k].start_line);
+            wbool(&w, "left", e->drafts[k].left);
+            json_end_object(&w);
+        }
+        json_end_array(&w);
+        json_end_object(&w);
+    }
+    json_end_array(&w);
+    json_end_object(&w);
+    write_atomic(store_path("outbox.json"), (Str){(char *)out.items, out.len});
+    array_free(&out);
+}
+
+static char *jdup(const JsonValue *v) {
+    Str s = json_str(v, S(""));
+    char *out = malloc(s.len + 1);
+    ASSERT(out);
+    memcpy(out, s.ptr, s.len);
+    out[s.len] = 0;
+    return out;
+}
+
+void outbox_load(void) {
+    Arena *a = arena_new(KB(256));
+    JsonValue *v = read_json(a, store_path("outbox.json"));
+    g.out_next_id = (u64)json_int(json_get(v, "next_id"), 1);
+    if (!g.out_next_id) g.out_next_id = 1;
+    JsonValue *entries = json_get(v, "entries");
+    for (u32 i = 0; entries && i < entries->item_count; i++) {
+        JsonValue *ev = entries->items[i];
+        OutEntry *e = calloc(1, sizeof *e);
+        ASSERT(e);
+        e->id = (u64)json_int(json_get(ev, "id"), 0);
+        e->kind = (OutKind)json_int(json_get(ev, "kind"), 0);
+        jcopy(e->owner, sizeof e->owner, json_get(ev, "owner"));
+        jcopy(e->repo, sizeof e->repo, json_get(ev, "repo"));
+        e->number = (u32)json_int(json_get(ev, "number"), 0);
+        e->body = jdup(json_get(ev, "body"));
+        e->target = (u64)json_int(json_get(ev, "target"), 0);
+        e->node_id = jdup(json_get(ev, "node_id"));
+        e->commit = jdup(json_get(ev, "commit"));
+        e->event = (u8)json_int(json_get(ev, "event"), 0);
+        jcopy(e->thread_id, sizeof e->thread_id, json_get(ev, "thread_id"));
+        e->failed = json_bool(json_get(ev, "failed"), false);
+        jcopy(e->error, sizeof e->error, json_get(ev, "error"));
+        e->created = json_int(json_get(ev, "created"), 0);
+        JsonValue *drafts = json_get(ev, "drafts");
+        if (drafts && drafts->item_count) {
+            e->draft_count = drafts->item_count;
+            e->drafts = calloc(e->draft_count, sizeof *e->drafts);
+            ASSERT(e->drafts);
+            for (u32 k = 0; k < e->draft_count; k++) {
+                JsonValue *dv = drafts->items[k];
+                e->drafts[k].path = jdup(json_get(dv, "path"));
+                e->drafts[k].body = jdup(json_get(dv, "body"));
+                e->drafts[k].line = (u32)json_int(json_get(dv, "line"), 0);
+                e->drafts[k].start_line = (u32)json_int(json_get(dv, "start_line"), 0);
+                e->drafts[k].left = json_bool(json_get(dv, "left"), false);
+            }
+        }
+        array_push(&g.outbox, e);
+    }
+    arena_free(a);
+}
+
+// --- drafts
+// -----------------------------------------------------------------------------------------
+
+typedef struct DraftSet {
+    char key[200];
+    Drafts drafts;
+    u64 next_id;
+} DraftSet;
+static Array(DraftSet *) g_drafts;
+
+static void draft_key(const Item *it, char *out, usize cap) {
+    snprintf(out, cap, "%s_%s_%u", it->owner, it->repo, it->number);
+}
+
+static DraftSet *draft_set(const Item *it) {
+    char key[200];
+    draft_key(it, key, sizeof key);
+    for (usize i = 0; i < g_drafts.len; i++)
+        if (strcmp(g_drafts.items[i]->key, key) == 0) return g_drafts.items[i];
+    DraftSet *set = calloc(1, sizeof *set);
+    ASSERT(set);
+    snprintf(set->key, sizeof set->key, "%s", key);
+    set->next_id = 1;
+    Arena *a = arena_new(KB(64));
+    JsonValue *v = read_json(a, fmt("%s/drafts/%s.json", g.data_dir, key));
+    JsonValue *list = json_get(v, "drafts");
+    for (u32 i = 0; list && i < list->item_count; i++) {
+        JsonValue *dv = list->items[i];
+        Draft d = {.id = set->next_id++,
+                   .path = jdup(json_get(dv, "path")),
+                   .body = jdup(json_get(dv, "body")),
+                   .quote = jdup(json_get(dv, "quote")),
+                   .line = (u32)json_int(json_get(dv, "line"), 0),
+                   .start_line = (u32)json_int(json_get(dv, "start_line"), 0),
+                   .left = json_bool(json_get(dv, "left"), false)};
+        array_push(&set->drafts, d);
+    }
+    arena_free(a);
+    array_push(&g_drafts, set);
+    return set;
+}
+
+Drafts *drafts_of(const Item *it) {
+    return &draft_set(it)->drafts;
+}
+
+void drafts_save(const Item *it) {
+    DraftSet *set = draft_set(it);
+    const char *path = fmt("%s/drafts/%s.json", g.data_dir, set->key);
+    if (!set->drafts.len) {
+        os_remove_file(path);
+        return;
+    }
+    ByteBuf out = {0};
+    JsonWriter w = json_writer_pretty(&out, 1);
+    json_begin_object(&w);
+    json_key(&w, "drafts");
+    json_begin_array(&w);
+    for (usize i = 0; i < set->drafts.len; i++) {
+        const Draft *d = &set->drafts.items[i];
+        json_begin_object(&w);
+        wstr(&w, "path", d->path);
+        wstr(&w, "body", d->body);
+        wstr(&w, "quote", d->quote);
+        wint(&w, "line", d->line);
+        wint(&w, "start_line", d->start_line);
+        wbool(&w, "left", d->left);
+        json_end_object(&w);
+    }
+    json_end_array(&w);
+    json_end_object(&w);
+    write_atomic(path, (Str){(char *)out.items, out.len});
+    array_free(&out);
+}
+
+Draft *draft_add(const Item *it, const char *path, u32 line, u32 start, bool left, const char *body,
+                 const char *quote) {
+    DraftSet *set = draft_set(it);
+    Draft d = {.id = set->next_id++,
+               .path = strdup(path),
+               .body = strdup(body),
+               .quote = strdup(quote ? quote : ""),
+               .line = line,
+               .start_line = start,
+               .left = left};
+    array_push(&set->drafts, d);
+    drafts_save(it);
+    return &array_last(&set->drafts);
+}
+
+void draft_remove(const Item *it, u64 id) {
+    DraftSet *set = draft_set(it);
+    for (usize i = 0; i < set->drafts.len; i++)
+        if (set->drafts.items[i].id == id) {
+            free(set->drafts.items[i].path);
+            free(set->drafts.items[i].body);
+            free(set->drafts.items[i].quote);
+            array_remove(&set->drafts, i);
+            break;
+        }
+    drafts_save(it);
+}
+
+// --- local threads
+// ------------------------------------------------------------------------------------
+
+void local_threads_path(const char *top, char *out, usize cap) {
+    snprintf(out, cap, "%s/threads/%016llx.json", g.data_dir, (unsigned long long)hash_cstr(top));
+}
+
+void local_threads_free(LocalThreads *t) {
+    for (usize i = 0; i < t->threads.len; i++) {
+        LocalThread *th = &t->threads.items[i];
+        free(th->path);
+        free(th->commit);
+        free(th->quote);
+        for (usize k = 0; k < th->comments.len; k++) {
+            free(th->comments.items[k].author);
+            free(th->comments.items[k].body);
+        }
+        array_free(&th->comments);
+    }
+    array_free(&t->threads);
+    t->next_id = 1;
+}
+
+bool local_threads_load(LocalThreads *t, const char *top) {
+    char path[1024];
+    local_threads_path(top, path, sizeof path);
+    FileInfo info = os_file_info(path);
+    if (t->path[0] && strcmp(t->path, path) == 0 && info.mtime_ns == t->mtime_ns) return false;
+    local_threads_free(t);
+    snprintf(t->path, sizeof t->path, "%s", path);
+    t->mtime_ns = info.mtime_ns;
+    t->review_requested = false;
+    t->request_note[0] = 0;
+    if (!info.exists) return true;
+    Arena *a = arena_new(KB(64));
+    JsonValue *v = read_json(a, path);
+    t->next_id = (u64)json_int(json_get(v, "next_id"), 1);
+    t->review_requested = json_bool(json_get(v, "review_requested"), false);
+    jcopy(t->request_note, sizeof t->request_note, json_get(v, "request_note"));
+    JsonValue *list = json_get(v, "threads");
+    for (u32 i = 0; list && i < list->item_count; i++) {
+        JsonValue *tv = list->items[i];
+        LocalThread th = {.id = (u64)json_int(json_get(tv, "id"), 0),
+                          .path = jdup(json_get(tv, "path")),
+                          .line = (u32)json_int(json_get(tv, "line"), 0),
+                          .start_line = (u32)json_int(json_get(tv, "start_line"), 0),
+                          .left = json_bool(json_get(tv, "left"), false),
+                          .resolved = json_bool(json_get(tv, "resolved"), false),
+                          .resolved_at = json_int(json_get(tv, "resolved_at"), 0),
+                          .commit = jdup(json_get(tv, "commit")),
+                          .quote = jdup(json_get(tv, "quote"))};
+        JsonValue *comments = json_get(tv, "comments");
+        for (u32 k = 0; comments && k < comments->item_count; k++) {
+            JsonValue *cv = comments->items[k];
+            LocalComment c = {.id = (u64)json_int(json_get(cv, "id"), 0),
+                              .author = jdup(json_get(cv, "author")),
+                              .body = jdup(json_get(cv, "body")),
+                              .time = json_int(json_get(cv, "time"), 0),
+                              .delivered = json_bool(json_get(cv, "delivered"), false)};
+            array_push(&th.comments, c);
+        }
+        array_push(&t->threads, th);
+    }
+    arena_free(a);
+    return true;
+}
+
+void local_threads_save(LocalThreads *t) {
+    ByteBuf out = {0};
+    JsonWriter w = json_writer_pretty(&out, 1);
+    json_begin_object(&w);
+    wint(&w, "next_id", (i64)t->next_id);
+    wbool(&w, "review_requested", t->review_requested);
+    wstr(&w, "request_note", t->request_note);
+    json_key(&w, "threads");
+    json_begin_array(&w);
+    for (usize i = 0; i < t->threads.len; i++) {
+        const LocalThread *th = &t->threads.items[i];
+        json_begin_object(&w);
+        wint(&w, "id", (i64)th->id);
+        wstr(&w, "path", th->path);
+        wint(&w, "line", th->line);
+        wint(&w, "start_line", th->start_line);
+        wbool(&w, "left", th->left);
+        wbool(&w, "resolved", th->resolved);
+        wint(&w, "resolved_at", th->resolved_at);
+        wstr(&w, "commit", th->commit);
+        wstr(&w, "quote", th->quote);
+        json_key(&w, "comments");
+        json_begin_array(&w);
+        for (usize k = 0; k < th->comments.len; k++) {
+            const LocalComment *c = &th->comments.items[k];
+            json_begin_object(&w);
+            wint(&w, "id", (i64)c->id);
+            wstr(&w, "author", c->author);
+            wstr(&w, "body", c->body);
+            wint(&w, "time", c->time);
+            wbool(&w, "delivered", c->delivered);
+            json_end_object(&w);
+        }
+        json_end_array(&w);
+        json_end_object(&w);
+    }
+    json_end_array(&w);
+    json_end_object(&w);
+    write_atomic(t->path, (Str){(char *)out.items, out.len});
+    array_free(&out);
+    t->mtime_ns = os_file_info(t->path).mtime_ns;
+}
+
+LocalThread *local_thread_find(LocalThreads *t, u64 id) {
+    for (usize i = 0; i < t->threads.len; i++)
+        if (t->threads.items[i].id == id) return &t->threads.items[i];
+    return NULL;
+}
+
+LocalThread *local_thread_add(LocalThreads *t, const char *path, u32 line, u32 start, bool left,
+                              const char *commit, const char *quote) {
+    if (!t->next_id) t->next_id = 1;
+    LocalThread th = {.id = t->next_id++,
+                      .path = strdup(path),
+                      .line = line,
+                      .start_line = start,
+                      .left = left,
+                      .commit = strdup(commit ? commit : ""),
+                      .quote = strdup(quote ? quote : "")};
+    array_push(&t->threads, th);
+    return &array_last(&t->threads);
+}
+
+void local_thread_reply(LocalThreads *t, LocalThread *th, const char *author, const char *body) {
+    if (!t->next_id) t->next_id = 1;
+    LocalComment c = {.id = t->next_id++,
+                      .author = strdup(author),
+                      .body = strdup(body),
+                      .time = (i64)time(NULL)};
+    array_push(&th->comments, c);
+}
+
+bool local_agent_listening(const char *top) {
+    char path[1100], beat[1200];
+    local_threads_path(top, path, sizeof path);
+    snprintf(beat, sizeof beat, "%s.agent", path);
+    FileInfo info = os_file_info(beat);
+    if (!info.exists) return false;
+    i64 age = (i64)time(NULL) - info.mtime_ns / 1000000000ll;
+    return age < 5;
+}
+
+void local_agent_disconnect(const char *top) {
+    char path[1100], flag[1200];
+    local_threads_path(top, path, sizeof path);
+    snprintf(flag, sizeof flag, "%s.disconnect", path);
+    os_write_file(flag, S("1"));
+}

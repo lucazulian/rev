@@ -1,0 +1,44 @@
+// Shared between window_sdl.c and cocoa.m.
+#ifndef REV_WINDOW_INTERNAL_H
+#define REV_WINDOW_INTERNAL_H
+
+#include "platform/window.h"
+
+// Queues an EV_ACTION for the application. Safe from inside the event pump.
+void window_post_action(const char *action);
+
+#ifdef __APPLE__
+// nswindow is the application's NSWindow.
+void cocoa_set_menus(void *nswindow, const MenuItem *items, u32 count, MenuEnabled enabled,
+                     void *user);
+// 0: no such item, 1: chosen, 2: it is disabled.
+int cocoa_menu_click(const char *path);
+bool cocoa_trash(const char *path);
+u8 *cocoa_decode_image(const void *data, usize len, int *width, int *height);
+// PDF documents through Core Graphics, as platform_pdf_pages and platform_pdf_render say.
+f32 *cocoa_pdf_pages(const void *data, usize len, u32 *count);
+u8 *cocoa_pdf_render(const void *data, usize len, u32 page, int width, int height);
+void cocoa_reveal(const char *path);
+// Whether the event being handled is a scroll with exact distances: a
+// trackpad or a Magic Mouse, as opposed to a wheel that turns in notches.
+bool cocoa_scroll_is_precise(void);
+// layer is the window's CAMetalLayer. With vsync a frame is shown at the next
+// refresh of the display; without, as soon as it is presented.
+void cocoa_layer_set_vsync(void *layer, bool vsync);
+// A notification of the system; nothing when Rev is not an application bundle,
+// or when the person has not allowed them.
+void cocoa_notify(const char *title, const char *body);
+void cocoa_beep(void);
+// The picture on the clipboard as PNG bytes (malloc'd, *len filled), as clipboard_get_image
+// describes; NULL when there is none.
+u8 *cocoa_clipboard_image(usize *len);
+// The title bar made transparent, with the content view reaching the top of the window.
+void cocoa_unify_titlebar(void *nswindow);
+// The height of the title bar over the content, in points, and where its buttons end; 0 in
+// full screen or before cocoa_unify_titlebar.
+float cocoa_titlebar_height(void *nswindow, float *buttons_end);
+// The Dock icon's badge: a number, or none for 0.
+void cocoa_set_badge(u32 count);
+#endif
+
+#endif

@@ -1,0 +1,933 @@
+// app: Rev, a desktop application for working through GitHub pull requests and issues:
+// a local-first inbox, discussions, diffs reviewed change by change, and the review of a
+// local repository with comments an agent can answer.
+//
+// One global, `g`, holds the application. The interface is immediate-mode: every event runs
+// the whole interface once with drawing off, then one more pass draws.
+#ifndef REV_APP_H
+#define REV_APP_H
+
+#include "base/arena.h"
+#include "base/array.h"
+#include "base/base.h"
+#include "base/geom.h"
+#include "base/json.h"
+#include "base/keys.h"
+#include "base/pool.h"
+#include "base/str.h"
+#include "gfx/font.h"
+#include "gfx/gfx.h"
+#include "net/hosting.h"
+#include "platform/window.h"
+#include "text/diff.h"
+#include "workspace/review.h"
+
+#define REV_VERSION "0.5.1"
+#define REV_NAME "Rev"
+
+#ifdef __APPLE__
+#define MOD_CMD MOD_SUPER
+#else
+#define MOD_CMD MOD_CTRL
+#endif
+
+// --- theme -----------------------------------------------------------------------------
+
+typedef struct Theme {
+    Color bg, panel, raised, border, text, dim, faint, accent, on_accent, sel, hover;
+    Color green, red, purple, yellow, blue, orange;
+    Color add_bg, del_bg, add_word, del_word, hunk_bg, input, code_bg, shadow;
+    Color syn_keyword, syn_string, syn_comment, syn_number, syn_type, syn_func;
+} Theme;
+extern Theme T;
+
+enum { F_UI, F_SMALL, F_MONO, F_BIG, F_COUNT };
+
+// --- icons (ui.c) ------------------------------------------------------------------------
+
+typedef enum Icon {
+    IC_NONE,
+    IC_PULL,
+    IC_MERGED,
+    IC_PULL_CLOSED,
+    IC_DRAFT,
+    IC_ISSUE,
+    IC_ISSUE_CLOSED,
+    IC_COMMENT,
+    IC_CHECK,
+    IC_X,
+    IC_DOT,
+    IC_CLOUD,
+    IC_INBOX,
+    IC_CLOCK,
+    IC_CHEV_RIGHT,
+    IC_CHEV_DOWN,
+    IC_PLUS,
+    IC_SEARCH,
+    IC_FILE,
+    IC_FOLDER,
+    IC_BACK,
+    IC_FORWARD,
+    IC_MENTION,
+    IC_EYE,
+    IC_COMMIT,
+    IC_BRANCH,
+    IC_SETTINGS,
+    IC_REPO,
+    IC_DOTS,
+    IC_DIFF,
+    IC_WARN,
+    IC_AGENT,
+    IC_REFRESH,
+    IC_PENCIL,
+    IC_COUNT
+} Icon;
+
+// --- text fields (ui.c) --------------------------------------------------------------------
+
+typedef struct TextEdit {
+    ByteBuf buf;
+    usize cur, anchor;
+    f32 scroll;
+    bool preview; // multi-line: shows the Markdown instead
+} TextEdit;
+
+// --- the model -------------------------------------------------------------------------------
+
+typedef enum ItemKind { IT_PULL, IT_ISSUE } ItemKind;
+typedef enum ItemState { ST_OPEN, ST_DRAFT, ST_MERGED, ST_CLOSED } ItemState;
+
+typedef enum EntryKind {
+    EN_BODY,    // the description
+    EN_COMMENT, // a general comment
+    EN_REVIEW,  // a submitted review; its threads follow it
+    EN_EVENT,   // one line: "merged", "requested a review from"...
+    EN_COMMIT,
+} EntryKind;
+
+enum { RV_COMMENTED, RV_APPROVED, RV_CHANGES, RV_DISMISSED, RV_PENDING };
+
+typedef struct Entry {
+    EntryKind kind;
+    u64 id;
+    Str author, body, text; // text: an event's sentence, a commit's subject
+    Str sha;
+    i64 time;
+    u8 review_state;
+    bool is_new;  // since the item was last marked Done, and not by the person
+    bool sending; // still in the outbox
+} Entry;
+
+typedef struct ThreadComment {
+    u64 id;
+    Str author, body;
+    i64 time;
+    bool is_new, sending;
+} ThreadComment;
+
+typedef struct Thread {
+    u64 id; // of its first comment; local threads: their own
+    u64 review_id;
+    Str node_id;
+    Str path;
+    u32 line, start_line; // 0: outdated on the service
+    u32 orig_line;
+    bool left;
+    bool resolved, outdated;
+    bool draft;     // waits for the review to be submitted
+    bool on_commit; // local: made on a commit, stays with it
+    Str commit;
+    Str hunk;  // the lines it was made on, as a diff
+    Str quote; // the commented line's own text
+    ThreadComment *comments;
+    u32 count;
+    i64 resolved_at;
+} Thread;
+
+enum { CK_PENDING, CK_PASSED, CK_FAILED, CK_SKIPPED };
+typedef struct Check {
+    Str name, url;
+    u8 state;
+} Check;
+
+typedef struct Reviewer {
+    Str login;
+    u8 state; // RV_*, RV_PENDING: asked and not answered
+} Reviewer;
+
+typedef struct CommitInfo {
+    Str sha, subject, author;
+    i64 time;
+} CommitInfo;
+
+// What was fetched about a pull request or an issue. Lives in its own arena and is replaced
+// whole when fetched again.
+typedef struct ItemData {
+    Arena *arena;
+    Str title, author, body, url, node_id;
+    Str head_ref, base_ref, head_sha, base_sha, head_repo;
+    ItemState state;
+    i64 created, updated;
+    u32 additions, deletions, changed_files, comment_count;
+    Str mergeable_state; // clean, blocked, dirty, unstable, behind, draft, unknown
+    i8 mergeable;        // -1 unknown
+    bool allow_squash, allow_merge, allow_rebase, can_push;
+    bool private_repo;
+    u32 repo_size_kb;
+    Str default_branch;
+    Str *labels;
+    u32 label_count;
+    Entry *entries;
+    u32 entry_count;
+    Thread *threads;
+    u32 thread_count;
+    Check *checks;
+    u32 check_count;
+    Reviewer *reviewers;
+    u32 reviewer_count;
+    CommitInfo *commits;
+    u32 commit_count;
+    bool mentions_me, review_requested, team_ping;       // across all activity
+    bool new_mention, new_review_request, new_team_ping; // since last Done
+    u32 new_count;                                       // new entries and comments
+    bool new_commits;
+    i64 fetched;
+} ItemData;
+
+typedef struct Item {
+    char owner[64], repo[104];
+    u32 number;
+    ItemKind kind;
+    char title[300]; // from the notification, until the data is there
+    ItemData *d;
+    bool loading;
+    char error[200];
+    u64 generation; // changes when d does
+    // the inbox
+    bool in_inbox, later, unread;
+    char thread_id[32]; // the notification's
+    char reason[32];
+    i64 notif_time; // the notification's updated_at
+    i64 done_at;    // when it was last marked Done: what came after is new
+    i64 later_at;
+    char done_sha[64]; // the head then: New changes compares with it
+    bool own;          // added because it is the person's
+    bool notified;     // a system notification was shown for notif_time
+    bool cache_tried;  // the copy on disk was looked for
+} Item;
+
+// --- settings (store.c) --------------------------------------------------------------------
+
+enum { PING_MENTION = 1, PING_REVIEW = 2, PING_TEAM = 4 };
+
+typedef struct Rule {
+    char repos[256];   // "owner/repo, owner/*": any one matches; empty: any
+    char authors[160]; // logins
+    u8 type;           // 0 any, 1 pull requests, 2 issues
+    u8 item_ping;      // PING_*: any one, across all activity
+    u8 new_ping;       // PING_*: any one, since last Done
+} Rule;
+
+#define MAX_GROUPS 12
+#define MAX_RULES 8
+typedef struct Group {
+    char name[64];
+    bool notify, count;
+    Rule rules[MAX_RULES];
+    u32 rule_count;
+} Group;
+
+typedef struct Settings {
+    Group groups[MAX_GROUPS]; // the last is the fallback: no rules
+    u32 group_count;
+    bool own_pulls, own_issues;
+    bool notifications;
+    char editor[200]; // "code -g {file}:{line}"
+    u8 theme;         // 0 system, 1 dark, 2 light
+    bool preview;     // the inbox's preview pane
+    char recent[12][300];
+    u32 recent_count;
+    char large_ok[64][170]; // repositories over 100 MB the person agreed to clone
+    u32 large_ok_count;
+} Settings;
+
+// --- the outbox (sync.c) ---------------------------------------------------------------------
+
+typedef enum OutKind {
+    OUT_COMMENT,
+    OUT_REPLY,
+    OUT_REVIEW,
+    OUT_MERGE,
+    OUT_CLOSE,
+    OUT_REOPEN,
+    OUT_RESOLVE,
+    OUT_UNRESOLVE,
+    OUT_DONE,
+    OUT_READY,
+} OutKind;
+
+typedef struct OutDraft {
+    char *path, *body;
+    u32 line, start_line;
+    bool left;
+} OutDraft;
+
+typedef struct OutEntry {
+    u64 id;
+    OutKind kind;
+    char owner[64], repo[104];
+    u32 number;
+    char *body;    // comment, reply, review summary; merge: the method
+    u64 target;    // reply: the comment answered
+    char *node_id; // resolve: the thread's; ready: the pull request's
+    char *commit;  // review: the head
+    u8 event;      // review: HostReviewEvent
+    OutDraft *drafts;
+    u32 draft_count;
+    char thread_id[32]; // done: the notification's
+    bool sending, failed;
+    char error[240];
+    u32 tries;
+    u64 retry_at_ns;
+    i64 created;
+} OutEntry;
+
+// --- diffs (repo.c) ----------------------------------------------------------------------------
+
+typedef struct DLine {
+    char kind;          // ' ' '+' '-'
+    u32 old_no, new_no; // from 1; 0 on the side it is not on
+    Str text;
+    DiffSpan *spans; // the words changed, when it was paired
+    u32 span_count;
+    bool words_done;
+} DLine;
+
+typedef struct DHunk {
+    u32 old_start, old_count, new_start, new_count;
+    Str section; // what git prints after the second @@
+    DLine *lines;
+    u32 line_count;
+    char key[33];
+} DHunk;
+
+typedef struct DFile {
+    Str path, from;
+    char status; // A M D R
+    bool binary;
+    u32 added, removed;
+    DHunk *hunks;
+    u32 hunk_count;
+} DFile;
+
+typedef struct Diff {
+    Arena *arena;
+    DFile *files;
+    u32 file_count;
+    u32 added, removed;
+    Str error;
+} Diff;
+
+// What is compared: two revisions of a repository, or a revision and the working tree.
+typedef struct DiffSpec {
+    char dir[1024];    // the repository: a clone of Rev's, or the person's worktree
+    char old_rev[160]; // a commit; with merge_base, where it and the new side parted
+    char new_rev[160]; // "" for the working tree
+    bool merge_base;
+    bool full; // with the unchanged lines
+} DiffSpec;
+
+// Blocks: runs git. The result is in an arena of its own (diff_free).
+Diff *diff_load(const DiffSpec *spec);
+void diff_free(Diff *d);
+// The words changed in the paired lines of a hunk; cached in the diff's arena.
+void diff_hunk_words(Diff *d, DHunk *h);
+// A hunk as a patch git apply reads.
+Str diff_hunk_patch(Arena *arena, const DFile *f, const DHunk *h);
+
+typedef struct TreeEntry {
+    Str path;
+    u32 depth;
+    bool dir, open;
+} TreeEntry;
+
+// Runs git; out and err in the arena.
+bool repo_git(Arena *arena, const char *dir, Str *out, Str *err, const char *const *args);
+// The same with the token for the remote, for clone and fetch.
+bool repo_git_auth(Arena *arena, const char *dir, Str *out, Str *err, const char *const *args);
+// <data>/repos/owner/repo.git
+void repo_clone_dir(const char *owner, const char *repo, char *out, usize cap);
+bool repo_is_cloned(const char *owner, const char *repo);
+// The top of the worktree a path is in; false when it is not in a repository.
+bool repo_top(const char *path, char *out, usize cap);
+// Colors of one line of code, by a small lexer: out[i] is a SYN_* for byte i.
+void syntax_line(Str path, Str line, u8 *out);
+enum { SYN_NONE, SYN_KEYWORD, SYN_STRING, SYN_COMMENT, SYN_NUMBER, SYN_TYPE, SYN_FUNC };
+
+// --- local threads (store.c): the comments of a local review, shared with `rev agent` ---------
+
+typedef struct LocalComment {
+    u64 id;
+    char *author; // "you" or "agent"
+    char *body;
+    i64 time;
+    bool delivered; // an agent was given it
+} LocalComment;
+
+typedef struct LocalThread {
+    u64 id;
+    char *path;
+    u32 line, start_line;
+    bool left, resolved;
+    char *commit; // made on a commit: stays with it; else ""
+    char *quote;  // the lines then
+    i64 resolved_at;
+    Array(LocalComment) comments;
+} LocalThread;
+
+typedef struct LocalThreads {
+    Array(LocalThread) threads;
+    u64 next_id;
+    i64 mtime_ns;
+    char path[1024];
+    bool review_requested;
+    char request_note[400];
+} LocalThreads;
+
+void local_threads_path(const char *top, char *out, usize cap);
+bool local_threads_load(LocalThreads *t, const char *top);
+void local_threads_save(LocalThreads *t);
+void local_threads_free(LocalThreads *t);
+LocalThread *local_thread_find(LocalThreads *t, u64 id);
+LocalThread *local_thread_add(LocalThreads *t, const char *path, u32 line, u32 start, bool left,
+                              const char *commit, const char *quote);
+void local_thread_reply(LocalThreads *t, LocalThread *th, const char *author, const char *body);
+// Whether an agent is listening in this worktree (its heartbeat is fresh).
+bool local_agent_listening(const char *top);
+void local_agent_disconnect(const char *top);
+
+// --- pages and tabs ------------------------------------------------------------------------------
+
+typedef enum PageKind { PG_INBOX, PG_ITEM, PG_REPO, PG_LOCAL, PG_SETTINGS } PageKind;
+
+enum { SEC_DISCUSSION, SEC_CHANGES, SEC_COMMITS };           // an item
+enum { RS_HOME, RS_FILES, RS_COMMITS, RS_PULLS, RS_ISSUES }; // a repository
+enum { LS_REVIEW, LS_FILES, LS_COMMITS, LS_DISCUSSION };     // a local repository
+enum { SET_GENERAL, SET_INBOX, SET_NOTIFICATIONS, SET_STORAGE, SET_ABOUT };
+enum { FILTER_UNREVIEWED, FILTER_REVIEWED, FILTER_ALL };
+
+typedef struct DiffRow DiffRow;
+
+// A diff being read: the Changes of a pull request, of a commit, of a local repository.
+typedef struct DiffView {
+    DiffSpec spec;
+    Diff *diff;
+    bool loading;
+    u64 request; // the last load asked for; older answers are dropped
+    char error[300];
+    u8 filter;
+    ReviewStore store;
+    char store_path[1024];
+    bool store_loaded;
+    Array(DiffRow) rows;
+    bool rows_dirty;
+    f32 scroll, tree_scroll, content_h;
+    u32 cursor; // a row
+    bool tree_focus;
+    u32 tree_cursor;
+    Array(u32) collapsed; // files folded, by hash of the path
+    // a comment being written
+    bool composing;
+    u32 compose_file, compose_line, compose_start;
+    bool compose_left;
+    u64 compose_reply; // a thread being answered instead
+    u64 compose_edit;  // a draft being changed
+    bool compose_suggest;
+    TextEdit compose;
+    bool selecting; // Shift C held: lines being selected with the pointer
+    u32 select_row;
+    u64 reposition;    // a stale draft waiting for its new line
+    u64 show_original; // a thread whose original lines are shown
+    // a file being edited (local)
+    bool editing;
+    char edit_path[1024];
+    TextEdit edit;
+    u64 seen_generation;
+    i64 loaded_at;
+    f32 compose_h;
+    u64 revert_arm; // a hunk whose Revert was clicked once
+    u64 revert_arm_ns;
+    bool use_hover; // the pointer moved last: it names the target, not the cursor
+    u32 key_gen;
+    char pending_path[512];
+    u32 pending_line;
+} DiffView;
+
+typedef struct FilesView {
+    char rev[160];
+    Arena *arena;
+    Str *paths; // sorted
+    u32 path_count;
+    bool loaded, loading;
+    Array(TreeEntry) tree;
+    Array(u64) open; // folders open, by hash
+    u32 cursor;
+    f32 tree_scroll;
+    bool tree_focus;
+    // the file shown
+    char path[1024];
+    Arena *file_arena;
+    Str text;
+    Str *lines;
+    u32 line_count;
+    bool file_loading, binary;
+    f32 scroll;
+    u32 line_cursor;
+    bool blame_on, blame_loading;
+    struct GitBlameLine *blame;
+    u32 blame_count;
+    u32 goto_line;
+    u64 request;
+    bool tree_dirty;
+    u64 blame_job;
+    char dir[1024];
+    bool worktree;
+} FilesView;
+
+typedef struct CommitsView {
+    Arena *arena;
+    struct GitCommit *commits;
+    u32 count;
+    bool loaded, loading;
+    f32 scroll;
+    u32 cursor;
+    char rev[160];
+    char path[512];
+    char dir[1024];
+} CommitsView;
+
+typedef struct ListView { // a repository's pull requests or issues
+    Arena *arena;
+    struct ListRow *rows;
+    u32 count;
+    bool loaded, loading;
+    char error[200];
+    f32 scroll;
+    u32 cursor;
+    u64 job;
+    u8 section;
+} ListView;
+
+typedef struct Page {
+    PageKind kind;
+    char owner[64], repo[104];
+    u32 number;
+    u8 section;
+    char path[1024]; // PG_LOCAL: the top of the worktree
+    // a diff other than the item's whole change
+    char range_old[160], range_new[160]; // a commit, or New changes
+    char range_title[200];
+    f32 scroll, scroll2;
+    u32 cursor;
+    bool pane_focus;
+    DiffView *dv;
+    FilesView *fv;
+    CommitsView *cv;
+    ListView *lv;
+    TextEdit comment; // the reply box of a discussion
+    u64 reply_thread;
+    TextEdit reply;
+    char goto_path[512]; // a file and line the Changes are to open at
+    u32 goto_line;
+    bool fetch_tried;
+    u8 disc_filter; // local Discussion: 0 open, 1 resolved
+    // local
+    char base[160]; // what the worktree is compared with
+    LocalThreads threads;
+    char branch[200];
+    i64 local_poll;
+    Arena *readme_arena;
+    Str readme;
+    bool readme_loaded;
+    bool was_listening;
+    bool request_seen;
+} Page;
+
+typedef struct Tab {
+    Array(Page *) hist;
+    u32 pos;
+} Tab;
+
+typedef struct ClosedTab {
+    Page page; // a copy without its views
+} ClosedTab;
+
+// --- the application
+// -------------------------------------------------------------------------------
+
+typedef enum Overlay {
+    OV_NONE,
+    OV_LAUNCHER,
+    OV_GOTO,
+    OV_ITEM_MENU,
+    OV_REVIEW,
+    OV_SYNC,
+    OV_SEARCH,
+    OV_MERGE_MENU,
+    OV_BASE,
+    OV_AGENT_MENU,
+    OV_ABOUT,
+} Overlay;
+
+typedef struct App {
+    Window *window;
+    Renderer *r;
+    FontSet *fonts[F_COUNT];
+    ThreadPool *pool;
+    Arena *frame; // cleared every pass
+    f32 scale;
+    int w, h;
+    bool dirty, quit, hidden;
+    u64 now_ns;
+    i64 now; // seconds since 1970
+
+    // one pass
+    Event ev;
+    bool painting;
+    f32 mx, my;
+    bool mouse_down;
+    bool hints;        // "/" was pressed: shortcuts are shown beside their actions
+    bool ev_used;      // the event was taken by something
+    u64 focus;         // the text field the keys go to; 0: none
+    u64 focus_next;    // asked for during this pass
+    bool any_field;    // a focused field was laid out this pass
+    u64 hot;           // what the pointer pressed
+    bool focus_req;    // the focus changes at the end of this pass
+    bool swallow_text; // the text of a key that was a shortcut is not typed
+    u64 te_drag;       // the field a selection is dragged in
+    f32 clip_stack[16][4];
+    u32 clip_count;
+    char tooltip[300];
+    f32 tip_x, tip_y;
+    char toast[300];
+    u64 toast_until_ns;
+    MouseCursor cursor_shape;
+
+    // GitHub
+    char token[HOST_MAX_TOKEN + 1];
+    char login[64];
+    char api_base[200];
+    bool connected, connecting;
+    char connect_error[300];
+    TextEdit token_field;
+
+    // the model
+    Array(Item *) items;
+    Settings settings;
+    Array(OutEntry *) outbox;
+    u64 out_next_id;
+    bool out_busy;
+    char data_dir[900];
+
+    // sync
+    bool syncing;
+    i64 last_sync, last_sync_ok;
+    char sync_error[300];
+    u64 next_poll_ns;
+    u32 jobs;            // background jobs running, of any kind
+    u64 repo_generation; // changes when a clone or a fetch ends
+
+    // tabs
+    Array(Tab) tabs;
+    u32 tab;
+    Array(ClosedTab) closed;
+    Overlay overlay;
+    // overlays' state
+    TextEdit launcher;
+    u32 launcher_cursor;
+    bool goto_new_tab;
+    f32 menu_x, menu_y;
+    Item *menu_item;
+    u8 review_event;
+    TextEdit review_body;
+    TextEdit search;
+    struct SearchState *search_state;
+    TextEdit inbox_filter; // the repositories the inbox is narrowed to
+    bool inbox_filter_open;
+    u32 inbox_cursor;
+    bool inbox_pane_focus;
+    f32 inbox_scroll, preview_scroll, preview_h;
+    u64 preview_thread;
+    TextEdit preview_thread_reply;
+    TextEdit preview_reply;
+    u8 merge_method;
+    u8 about_button; // the About panel: 0 OK, 1 Copy
+    u32 settings_section;
+    TextEdit fields[8]; // of the settings page
+    u64 fields_for;
+    // scripting, for tests
+    const char *script;
+    u32 timer;
+} App;
+
+extern App g;
+
+// --- ui.c
+// ------------------------------------------------------------------------------------------
+
+void theme_set(bool dark);
+f32 px(f32 points); // points to framebuffer pixels
+FontMetrics fm(int font);
+f32 text_w(int font, Str s);
+Str text_fit(int font, Str s, f32 room);
+f32 draw_text(int font, Str s, f32 x, f32 y, Color c); // y: top of the line box
+f32 draw_text_bold(int font, Str s, f32 x, f32 y, Color c);
+f32 draw_text_style(int font, Str s, f32 x, f32 y, Color c, u32 style);
+void draw_rect(RectF r, Color c);
+void draw_box(RectF r, Color fill, f32 radius, f32 border, Color border_color);
+void draw_icon(Icon icon, f32 x, f32 y, f32 size, Color c);
+// The application's logo: as pixels (for the window's icon), and drawn.
+void logo_render(int size, u8 *rgba, bool premultiplied);
+// With the margin and the shadow an application icon has.
+void logo_icon(int size, u8 *rgba);
+void draw_logo(f32 x, f32 y, f32 size);
+void clip_push(RectF r);
+void clip_pop(void);
+bool clip_visible(f32 y, f32 h); // whether a band of the current clip shows
+
+u64 ui_id(const char *name, u64 salt);
+bool ui_hover(RectF r);
+bool ui_click(RectF r); // a left press inside
+bool ui_click_button(RectF r, u32 button);
+bool ui_key(u32 key, u32 mods); // the event is this key, and no text field has the keys
+bool ui_key_any_focus(u32 key, u32 mods);
+void ui_use(void);
+void ui_focus(u64 id);
+void ui_toast(const char *fmt, ...) REV_PRINTF(1, 2);
+void ui_tip(RectF r, const char *text);
+// A scroll offset moved by the wheel over r and kept within the content.
+void ui_scroll(RectF r, f32 content_h, f32 *scroll);
+void ui_scrollbar(RectF r, f32 content_h, f32 scroll);
+// A key badge, shown while hints are on.
+f32 ui_hint(f32 x, f32 y, u32 key, u32 mods);
+f32 ui_hint_w(u32 key, u32 mods);
+// A button: its width fits the label. Triggered by a click or by its key.
+bool ui_button(f32 *x, f32 y, const char *label, u32 key, u32 mods, int style);
+enum { BTN_PLAIN, BTN_PRIMARY, BTN_DANGER, BTN_GHOST, BTN_GREEN };
+f32 ui_button_w(const char *label, u32 key, u32 mods);
+f32 ui_button_h(void);
+// A tab of a row of them ("Discussion  Changes  Commits").
+bool ui_tab(f32 *x, f32 y, const char *label, bool active, u32 key, u32 mods, int count);
+bool ui_switch(f32 x, f32 y, bool *on);
+bool ui_checkbox(f32 x, f32 y, int state); // 0 off, 1 on, 2 partial; true when clicked
+
+void te_set(TextEdit *t, Str s);
+Str te_str(const TextEdit *t);
+void te_free(TextEdit *t);
+// A field of one line. True when Enter was pressed in it.
+bool te_field(TextEdit *t, u64 id, RectF r, const char *placeholder, bool secret);
+// A field of several lines, as tall as its text (at least min_lines). True on Cmd Enter.
+// *h is its height.
+bool te_area(TextEdit *t, u64 id, f32 x, f32 y, f32 w, int min_lines, const char *placeholder,
+             f32 *h, bool mono);
+
+// Markdown, wrapped to w. Returns its height; draws when painting. Links can be clicked.
+f32 md_draw(Str text, f32 x, f32 y, f32 w);
+void md_cache_clear(void);
+// Between the two, nothing is drawn and nothing is clicked: for measuring.
+void measure_begin(void);
+void measure_end(void);
+// One paragraph of plain text, wrapped.
+f32 text_wrap(int font, Str s, f32 x, f32 y, f32 w, Color c);
+const char *time_ago(i64 t);
+const char *fmt(const char *format, ...) REV_PRINTF(1, 2); // in the frame's arena
+Str sfmt(const char *format, ...) REV_PRINTF(1, 2);
+u64 hash_cstr(const char *s);
+void copy_str(char *out, usize cap, Str s);
+#define CS(s) str_from_cstr(s)
+
+// --- store.c
+// ---------------------------------------------------------------------------------------
+
+void store_init(void);
+const char *store_path(const char *name); // <data>/name, in the frame's arena
+void settings_load(void);
+void settings_save(void);
+void settings_add_recent(const char *what);
+void inbox_load(void);
+void inbox_save(void);
+void outbox_load(void);
+void outbox_save(void);
+bool token_load(void);
+void token_save(void);
+Item *item_find(const char *owner, const char *repo, u32 number);
+Item *item_get(const char *owner, const char *repo, u32 number, ItemKind kind);
+// The group an item belongs to: the first whose rules match, else the last.
+u32 item_group(const Item *it);
+bool item_is_new_ping(const Item *it);
+// Draft comments of a review not yet submitted, kept per item.
+typedef struct Draft {
+    u64 id;
+    char *path, *body, *quote;
+    u32 line, start_line;
+    bool left;
+} Draft;
+typedef Array(Draft) Drafts;
+Drafts *drafts_of(const Item *it);
+void drafts_save(const Item *it);
+Draft *draft_add(const Item *it, const char *path, u32 line, u32 start, bool left, const char *body,
+                 const char *quote);
+void draft_remove(const Item *it, u64 id);
+
+// --- gh.c
+// ------------------------------------------------------------------------------------------
+
+HostClient gh_client(Arena *arena, const char *owner, const char *repo);
+// One exchange; the answer's body in the arena. False with *error for no answer; a status
+// outside 2xx is false too, with the service's message.
+bool gh_call(Arena *arena, const char *method, Str url, Str body, Str *out, int *status,
+             Str *error);
+// Every page of a list, as a JSON array of the pages: "[<page>,<page>]".
+bool gh_pages(Arena *arena, Str url, u32 max_pages, ByteBuf *out, Str *error);
+// Everything about an item in one document, as cached on disk.
+bool gh_fetch_item(Arena *arena, const char *owner, const char *repo, u32 number, ItemKind *kind,
+                   Str *doc, Str *error);
+// Reads such a document. NULL when it is not one.
+ItemData *gh_parse_item(Str doc, ItemKind *kind, i64 done_at, const char *login);
+void item_data_free(ItemData *d);
+// "https://github.com/o/r/pull/12", "o/r#12", "o/r": what the launcher is given.
+bool gh_parse_ref(Str text, char *owner, usize ocap, char *repo, usize rcap, u32 *number,
+                  bool *is_issue, bool *typed);
+
+// --- sync.c
+// ----------------------------------------------------------------------------------------
+
+void sync_connect(void);         // finds the token and asks who it is
+void sync_tick(void);            // called on the timer: polls, sends the outbox
+void sync_now(void);             // Refresh
+void sync_item(Item *it);        // fetches an item again, in the background
+void sync_item_cached(Item *it); // reads it from the disk, when it is there
+void sync_ensure_clone(const char *owner, const char *repo, bool force);
+bool sync_cloning(const char *owner, const char *repo);
+void sync_fetch_pull(const char *owner, const char *repo, u32 number, const char *base_ref);
+bool sync_large_ok(const char *owner, const char *repo);
+void sync_allow_large(const char *owner, const char *repo);
+const char *sync_clone_error(const char *owner, const char *repo);
+// Fetches a pull request's commits into the clone. Blocks; for jobs.
+bool sync_fetch_pull_refs(Arena *arena, const char *owner, const char *repo, u32 number,
+                          const char *base_ref, Str *error);
+OutEntry *outbox_add(OutKind kind, const Item *it);
+void outbox_push(OutEntry *e); // after its fields are set
+void outbox_retry(OutEntry *e);
+void outbox_discard(OutEntry *e);
+void item_done(Item *it);
+void item_later(Item *it);
+void item_add_to_inbox(Item *it);
+u32 inbox_count(void);
+
+// --- views
+// ---------------------------------------------------------------------------------------------
+
+void inbox_view(RectF r);
+void inbox_filter_open(void); // shows the filter of the inbox and gives it the keys
+void item_view(Page *p, RectF r);
+void repo_view(Page *p, RectF r);
+void local_view(Page *p, RectF r);
+void settings_view(Page *p, RectF r);
+void connect_view(RectF r);
+
+// The discussion of an item, used by the page and by the inbox's preview (p NULL).
+void discussion_view(Item *it, RectF r, f32 *scroll, f32 *content_h, TextEdit *comment, Page *p,
+                     bool keys);
+void item_icon(const Item *it, Icon *icon, Color *color);
+
+// A thread of comments as it is drawn, wherever it comes from.
+typedef struct TComment {
+    Str author, body;
+    i64 time;
+    bool is_new, sending;
+} TComment;
+typedef struct ThreadView {
+    u64 id;
+    Str path;
+    u32 line;
+    bool resolved, draft, detached, code_changed, stale;
+    bool show_path;    // the discussion: where it is
+    bool show_snippet; // the lines it was made on
+    bool target;       // the cursor is on it
+    bool can_resolve, local;
+    Str hunk;
+    TComment *comments;
+    u32 count;
+} ThreadView;
+enum { TA_NONE, TA_REPLY, TA_RESOLVE, TA_EDIT, TA_DELETE, TA_REPOSITION, TA_OPEN, TA_ORIGINAL };
+f32 thread_draw(const ThreadView *tv, f32 x, f32 y, f32 w, int *action);
+void item_send_resolve(Item *it, const Thread *t);
+void item_send_reply(Item *it, u64 thread, Str body);
+f32 page_crumbs(RectF r, const char *root, const char *section, const char *leaf, int *clicked);
+void merge_menu(void);
+void review_dialog(void);
+void item_menu(void);
+
+// diffview.c
+DiffView *dv_new(void);
+void dv_free(DiffView *dv);
+void dv_set_spec(DiffView *dv, const DiffSpec *spec, const char *store_key);
+void dv_reload(DiffView *dv);
+// item: the pull request the diff is of, or NULL; lt: a local review's threads, or NULL.
+void dv_view(DiffView *dv, RectF r, Item *item, Page *page);
+u32 dv_unreviewed(DiffView *dv, u32 *total);
+bool dv_has_line(DiffView *dv, Str path, u32 line, bool left);
+
+// One line of code, colored by its language; the spans are words changed (diffview.c).
+void code_draw(Str path, Str text, const DiffSpan *spans, u32 span_count, Color mark, f32 x, f32 y);
+
+// files.c
+void files_view(Page *p, RectF r, const char *dir, const char *rev, bool worktree);
+void commits_view(Page *p, RectF r, const char *dir, const char *range, bool pull);
+void search_overlay(void);
+void search_open(const char *dir, const char *rev, bool worktree);
+
+// tabs and navigation (main.c)
+Page *page_cur(void);
+Page *page_new(PageKind kind);
+void page_free(Page *p);
+void nav_to(Page *p, bool new_tab); // takes the page
+void nav_item(const char *owner, const char *repo, u32 number, ItemKind kind, u8 section,
+              bool new_tab);
+void nav_repo(const char *owner, const char *repo, u8 section, bool new_tab);
+void nav_local(const char *path, u8 section, bool new_tab);
+void nav_settings(u32 section);
+void nav_back(void);
+void nav_forward(void);
+void tab_close(u32 i);
+bool nav_new_tab_click(void); // Cmd held with the click or Enter
+void open_url(const char *url);
+void open_in_editor(const char *file, u32 line);
+
+// overlays (launcher.c)
+void launcher_overlay(void);
+void goto_overlay(void);
+void sync_overlay(void);
+void sync_indicator(RectF r);
+void base_overlay(void);
+void about_overlay(void);
+void about_open(void);
+// "0.5.1+release.35.e821b4de6afc": the version, the kind of build, the commit's number and name.
+void about_version(char *out, usize cap);
+
+// main.c
+int rev_main(int argc, char **argv); // the whole program; main (entry.c) only calls it
+
+// menus.c
+void menus_install(void);
+void menus_action(const char *action); // an item of the menu bar was chosen
+void app_key(u32 key, u32 mods);       // main.c: presses a key as the keyboard would
+
+// cli.c
+int cli_main(int argc, char **argv, bool *run_app);
+void ipc_poll(void);
+void ipc_listen(void);
+bool cli_install(char *where, usize cap, char *error, usize ecap);
+
+#endif

@@ -1,0 +1,118 @@
+<img src="assets/logo.svg" alt="Rev logo" width="96">
+
+# Rev
+
+A desktop application, written in C, for working through GitHub pull requests and issues and
+for reviewing local changes: a local-first inbox, discussions, diffs reviewed change by change,
+a background outbox, and comments a coding agent can answer.
+
+![The inbox, with a pull request's discussion in the preview pane](documentation/screenshots/inbox.png)
+
+The inbox: what needs you on the left, the selected pull request's discussion on the right.
+
+| | |
+| --- | --- |
+| ![The changes of a pull request](documentation/screenshots/changes.png) | ![A local review](documentation/screenshots/local-review.png) |
+| A pull request's changes, with a draft comment on a line | A local review of a branch, with a comment a coding agent can answer |
+
+The pictures are of the stand-in for GitHub that the tests use (`make screenshots` takes them
+again).
+
+Rev is free software under the GPLv3 (see `LICENSE`).
+
+The full documentation, one page per feature, is in [documentation/](documentation/README.md).
+
+## Building
+
+Needs CMake, Ninja, SDL3, FreeType, HarfBuzz and OpenSSL 3 (macOS: `brew install cmake ninja
+sdl3 freetype harfbuzz openssl@3`).
+
+```sh
+make            # debug build with ASan + UBSan, in build/debug
+make run        # optimised build, then opens Rev (make run ARGS="review .")
+make demo       # Rev against a stand-in for GitHub: no account needed, nothing of yours touched
+make unit       # unit tests and property tests, under ASan + UBSan (no display needed)
+make test       # make unit, then the application driven by scripts (needs a display)
+make properties # every property test with 20 times its cases
+make mutate SRC=src/app/store.c FILTER=inbox_   # mutation testing of a file
+make screenshots  # macOS: the pictures of this page again
+make app        # macOS: build/Rev.app, with its icon
+make install    # links the program into ~/.local/bin
+make check      # format-check, warnings as errors, test
+```
+
+With Nix instead: `nix-build` (see [documentation/building.md](documentation/building.md#nix)).
+
+## Connecting
+
+Either sign in with the GitHub CLI (`gh auth login --hostname github.com --scopes
+repo,read:org`) and press "Connect with GitHub CLI", or paste a classic personal access token
+with the scopes `repo` and `read:org`.
+
+## What it does
+
+- **Inbox**: notifications kept on this computer, in groups with rules (Settings > Inbox; the
+  first group that matches wins), a preview pane (`S`), Done (`Shift D`, also marks the
+  notification done on GitHub; new activity brings the item back), Later (`Shift L`), new
+  comments marked and walked with `N`/`P`, "New changes" since the last Done.
+- **Pull requests and issues**: Discussion / Changes / Commits (`D` / `C` / `O`), merge status
+  card (checks, reviews, unresolved threads), merge with the method chosen then (`Shift M`),
+  close/reopen, mark ready.
+- **Changes**: the repository is cloned in the background; every hunk can be marked reviewed
+  (it stays so across rebases, since it is keyed by its content), filters Unreviewed /
+  Reviewed / All, `E` shows the unchanged lines, `Shift C` comments on a line (hold it and move
+  the pointer to select several), `Shift E` suggests an edit, `Shift R` marks the file
+  reviewed, Cmd Click opens the whole file (blame, history), Cmd Shift F searches all files.
+  Review comments are drafts until the review is submitted (Comment / Approve / Request
+  changes); drafts whose line is gone must be repositioned, edited or deleted first.
+- **Sync**: the cloud at the bottom right shows what was fetched and what waits to be sent.
+  Comments, reviews, merges and the rest go through an outbox that survives restarts, retries
+  temporary failures, and lets you retry or discard what failed.
+- **Local review**: `rev review [path]` (or a path in the launcher) shows the branch since a
+  base you choose; the diff follows the files as they change; comments stay on this computer;
+  `Shift E` edits a file in place; Revert undoes a hunk; Cmd Shift Click opens your editor.
+- **Agents**: "Connect agent" copies a prompt for a coding agent; the agent runs `rev agent
+  wait`, receives your comments, answers with `rev agent reply`, and can ask for a review with
+  `rev agent request-review`.
+- **Navigation**: tabs with their own history (Cmd `[` / `]`), launcher (Cmd T), Go to menu
+  (`G`, twice for a new tab), Cmd W, Cmd Shift T, Ctrl Tab, and `/` to show the shortcut of
+  everything on screen.
+
+## Command line
+
+```
+rev                    Open the application
+rev review [path]      Review the changes of a local repository
+rev open [path]        Browse the files of a local repository
+rev agent              Instructions for a coding agent
+```
+
+Settings > About > Install CLI links the program into your PATH.
+
+## Where things are kept
+
+`~/Library/Application Support/Rev` on macOS, `$XDG_DATA_HOME/rev` on Linux (`REV_DATA_DIR`
+overrides): settings, the inbox, the outbox, cached discussions, clones of the repositories
+(Settings > Storage removes them), review progress, drafts and local comments.
+
+## Testing without a GitHub account
+
+`make test` and `make demo` use a stand-in for the GitHub API (`tests/fake_github.py`) and
+repositories made for the run (`tests/make_fixture.sh`). To drive the application yourself:
+
+```sh
+tests/make_fixture.sh /tmp/revtest            # a "remote" with a pull request, and a worktree
+tests/run.sh /tmp/revtest script.txt          # runs build/debug/rev against the stand-in
+tests/run.sh /tmp/revtest script.txt review /tmp/revtest/work
+```
+
+A script is lines of `key <k> [cmd+shift]`, `text <text>`, `click x y`, `cmdclick x y`,
+`move x y`, `scroll x y dy`, `wait <ms|idle>`, `shot <file.bmp>`, `quit`.
+
+## What it does not do
+
+- No merge queue or auto-merge; suggestions are sent as comments but not committed from Rev.
+- Each page of the documentation lists the limits of its feature.
+
+`src/app` is the application; the other source folders are the layers under it (the window,
+rendering, networking, diff, Markdown, git).

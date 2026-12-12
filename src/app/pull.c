@@ -1,0 +1,1330 @@
+// pull: the page of a pull request or an issue: its discussion, its changes, its commits, the
+// merge status, and the dialogs that submit a review or merge.
+#include "app/app.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static void overlay_close(void) {
+    g.overlay = OV_NONE;
+    g.focus = 0;
+    g.dirty = true;
+}
+
+static bool is_me(Str login) {
+    return login.len == strlen(g.login) && strncasecmp(login.ptr, g.login, login.len) == 0;
+}
+
+// --- a thread of comments
+// ---------------------------------------------------------------------------
+
+static f32 label(f32 x, f32 y, const char *text, Color c) {
+    f32 w = text_w(F_SMALL, CS(text)) + px(12), h = fm(F_SMALL).line_height + px(2);
+    draw_box((RectF){x, y, w, h}, color_alpha(c, 0.16f), h / 2, px(1), color_alpha(c, 0.5f));
+    draw_text(F_SMALL, CS(text), x + px(6), y + px(1), c);
+    return x + w + px(6);
+}
+
+// The last lines of a hunk, as they were when the comment was made.
+static f32 snippet_draw(Str hunk, f32 x, f32 y, f32 w, u32 max_lines) {
+    Str lines[8];
+    u32 n = 0;
+    usize i = 0;
+    while (i < hunk.len) {
+        usize e = i;
+        while (e < hunk.len && hunk.ptr[e] != '\n') e++;
+        Str line = str_sub(hunk, i, e);
+        if (!str_starts_with(line, S("@@"))) {
+            if (n == max_lines) {
+                memmove(lines, lines + 1, (max_lines - 1) * sizeof(Str));
+                n--;
+            }
+            lines[n++] = line;
+        }
+        i = e + 1;
+    }
+    f32 lh = fm(F_MONO).line_height;
+    f32 h = lh * (f32)n + px(6);
+    if (!n) return 0;
+    draw_box((RectF){x, y, w, h}, T.code_bg, px(6), px(1), T.border);
+    clip_push((RectF){x + px(1), y, w - px(2), h});
+    for (u32 k = 0; k < n; k++) {
+        f32 ly = y + px(3) + lh * (f32)k;
+        char kind = lines[k].len ? lines[k].ptr[0] : ' ';
+        if (kind == '+') draw_rect((RectF){x + px(1), ly, w - px(2), lh}, T.add_bg);
+        if (kind == '-') draw_rect((RectF){x + px(1), ly, w - px(2), lh}, T.del_bg);
+        draw_text(F_MONO, lines[k], x + px(8), ly, T.text);
+    }
+    clip_pop();
+    return h + px(6);
+}
+
+f32 thread_draw(const ThreadView *tv, f32 x, f32 y, f32 w, int *action) {
+    *action = TA_NONE;
+    f32 pad = px(12);
+    f32 cy = y + px(8);
+    f32 ix = x + pad, iw = w - 2 * pad;
+    bool has_head =
+        tv->show_path || tv->resolved || tv->draft || tv->detached || tv->code_changed || tv->stale;
+    if (has_head) {
+        f32 lx = ix;
+        if (tv->show_path) {
+            const char *where = tv->line ? fmt("%.*s:%u", STR_ARG(tv->path), tv->line)
+                                         : fmt("%.*s", STR_ARG(tv->path));
+            Str ws = text_fit(F_MONO, CS(where), iw - px(220));
+            RectF pr = {lx, cy, text_w(F_MONO, ws), fm(F_MONO).line_height};
+            draw_text(F_MONO, ws, lx, cy, ui_hover(pr) ? T.accent : T.dim);
+            if (ui_click(pr)) *action = TA_OPEN;
+            lx += pr.w + px(10);
+        }
+        if (tv->draft) lx = label(lx, cy, "Draft", T.yellow);
+        if (tv->resolved) lx = label(lx, cy, "Resolved", T.purple);
+        if (tv->stale) lx = label(lx, cy, "Detached", T.red);
+        if (tv->detached && !tv->stale) lx = label(lx, cy, "Detached", T.orange);
+        if (tv->code_changed) {
+            lx = label(lx, cy, "Code changed", T.orange);
+            Str so = tv->show_snippet ? S("Hide original") : S("Show original");
+            RectF sr = {lx, cy, text_w(F_SMALL, so), fm(F_SMALL).line_height + px(2)};
+            draw_text(F_SMALL, so, lx, cy + px(1), ui_hover(sr) ? T.accent : T.dim);
+            if (ui_click(sr)) *action = TA_ORIGINAL;
+        }
+        cy += fm(F_MONO).line_height + px(6);
+    }
+    if (tv->show_snippet && tv->hunk.len) cy += snippet_draw(tv->hunk, ix, cy, iw, 4);
+    for (u32 i = 0; i < tv->count; i++) {
+        const TComment *c = &tv->comments[i];
+        if (i) cy += px(8);
+        f32 tx = ix;
+        if (c->is_new) {
+            draw_box((RectF){tx, cy + px(6), px(6), px(6)}, T.blue, px(3), 0, T.blue);
+            tx += px(11);
+        }
+        tx = draw_text_bold(F_UI, c->author, tx, cy, T.text);
+        tx = draw_text(F_SMALL, CS(time_ago(c->time)), tx + px(8), cy + px(2), T.faint);
+        if (c->sending)
+            draw_text(F_SMALL, S("Sending\xe2\x80\xa6"), tx + px(8), cy + px(2), T.yellow);
+        cy += fm(F_UI).line_height + px(3);
+        cy += md_draw(c->body, ix, cy, iw);
+    }
+    cy += px(8);
+    // What can be done to it.
+    f32 bx = ix;
+    if (tv->stale) {
+        if (ui_button(&bx, cy, "Reposition", 0, 0, BTN_PLAIN)) *action = TA_REPOSITION;
+    }
+    if (tv->draft) {
+        if (ui_button(&bx, cy, "Edit", 0, 0, BTN_GHOST)) *action = TA_EDIT;
+        if (ui_button(&bx, cy, "Delete", 0, 0, BTN_GHOST)) *action = TA_DELETE;
+    } else {
+        bool target = tv->target || ui_hover((RectF){x, y, w, cy - y + ui_button_h()});
+        if (ui_button(&bx, cy, "Reply", target ? 'c' : 0, MOD_SHIFT, BTN_GHOST)) *action = TA_REPLY;
+        if (tv->can_resolve && ui_button(&bx, cy, tv->resolved ? "Unresolve" : "Resolve",
+                                         target ? 's' : 0, MOD_SHIFT, BTN_GHOST))
+            *action = TA_RESOLVE;
+    }
+    cy += ui_button_h() + px(8);
+    draw_box((RectF){x, y, w, cy - y}, (Color){0}, px(8), px(1),
+             tv->target  ? T.accent
+             : tv->draft ? color_alpha(T.yellow, 0.6f)
+                         : T.border);
+    return cy - y + px(8);
+}
+
+// --- sending
+// ----------------------------------------------------------------------------------------------
+
+static void send_comment(Item *it, Str body) {
+    body = str_trim(body);
+    if (!body.len) return;
+    OutEntry *e = outbox_add(OUT_COMMENT, it);
+    free(e->body);
+    e->body = strdup(str_cstr(g.frame, body));
+    outbox_push(e);
+}
+
+static void send_reply(Item *it, u64 thread, Str body) {
+    body = str_trim(body);
+    if (!body.len) return;
+    OutEntry *e = outbox_add(OUT_REPLY, it);
+    free(e->body);
+    e->body = strdup(str_cstr(g.frame, body));
+    e->target = thread;
+    outbox_push(e);
+}
+
+static void send_simple(Item *it, OutKind kind, const char *body, Str node_id) {
+    OutEntry *e = outbox_add(kind, it);
+    free(e->body);
+    e->body = strdup(body ? body : "");
+    free(e->node_id);
+    e->node_id = strdup(str_cstr(g.frame, node_id));
+    outbox_push(e);
+}
+
+void item_send_resolve(Item *it, const Thread *t) {
+    if (!t->node_id.len) {
+        ui_toast("This thread cannot be resolved from here");
+        return;
+    }
+    send_simple(it, t->resolved ? OUT_UNRESOLVE : OUT_RESOLVE, "", t->node_id);
+    ui_toast(t->resolved ? "Unresolving" : "Resolving");
+}
+
+void item_send_reply(Item *it, u64 thread, Str body) {
+    send_reply(it, thread, body);
+}
+
+static bool out_pending(const Item *it, OutKind kind) {
+    for (usize i = 0; i < g.outbox.len; i++) {
+        const OutEntry *e = g.outbox.items[i];
+        if (e->kind == kind && e->number == it->number && strcasecmp(e->owner, it->owner) == 0 &&
+            strcasecmp(e->repo, it->repo) == 0)
+            return true;
+    }
+    return false;
+}
+
+// --- the discussion
+// -----------------------------------------------------------------------------------------
+
+static u64 g_expanded[64]; // resolved threads opened by the person
+static u32 g_expanded_count;
+
+static bool expanded(u64 id) {
+    for (u32 i = 0; i < g_expanded_count; i++)
+        if (g_expanded[i] == id) return true;
+    return false;
+}
+
+static void toggle_expanded(u64 id) {
+    for (u32 i = 0; i < g_expanded_count; i++)
+        if (g_expanded[i] == id) {
+            g_expanded[i] = g_expanded[--g_expanded_count];
+            return;
+        }
+    if (g_expanded_count < ARRAY_LEN(g_expanded)) g_expanded[g_expanded_count++] = id;
+}
+
+typedef struct Disc {
+    Item *it;
+    ItemData *d;
+    Page *p;
+    f32 x, w, y;
+    u64 *reply_thread;
+    TextEdit *reply;
+    f32 new_y[128];
+    u32 new_count;
+} Disc;
+
+static void disc_new(Disc *dc, f32 y) {
+    if (dc->new_count < ARRAY_LEN(dc->new_y)) dc->new_y[dc->new_count++] = y;
+}
+
+static void open_changes_at(Item *it, Page *p, Str path, u32 line) {
+    if (p) {
+        p->section = SEC_CHANGES;
+        copy_str(p->goto_path, sizeof p->goto_path, path);
+        p->goto_line = line;
+        p->range_old[0] = p->range_new[0] = 0;
+        if (p->dv) {
+            dv_free(p->dv);
+            p->dv = NULL;
+        }
+    } else {
+        nav_item(it->owner, it->repo, it->number, it->kind, SEC_CHANGES, true);
+        Page *np = page_cur();
+        copy_str(np->goto_path, sizeof np->goto_path, path);
+        np->goto_line = line;
+    }
+}
+
+static void disc_thread(Disc *dc, const Thread *t) {
+    Item *it = dc->it;
+    if (t->resolved && !expanded(t->id)) {
+        // Resolved: one line, opened on demand.
+        RectF r = {dc->x, dc->y, dc->w, px(32)};
+        if (clip_visible(r.y, r.h)) {
+            draw_box(r, ui_hover(r) ? T.hover : (Color){0}, px(8), px(1), T.border);
+            draw_icon(IC_CHECK, r.x + px(10), r.y + px(8), px(15), T.purple);
+            const char *text = fmt("Resolved thread on %.*s \xc2\xb7 %u comment%s",
+                                   STR_ARG(t->path), t->count, t->count == 1 ? "" : "s");
+            draw_text(F_UI, text_fit(F_UI, CS(text), r.w - px(50)), r.x + px(32), r.y + px(7),
+                      T.dim);
+        }
+        if (ui_click(r)) toggle_expanded(t->id);
+        dc->y += r.h + px(8);
+        return;
+    }
+    // Replies still in the outbox show at once.
+    u32 extra = 0;
+    for (usize i = 0; i < g.outbox.len; i++) {
+        const OutEntry *e = g.outbox.items[i];
+        if (e->kind == OUT_REPLY && e->target == t->id && e->number == it->number) extra++;
+    }
+    TComment *comments = arena_alloc_n(g.frame, TComment, t->count + extra + 1);
+    u32 n = 0;
+    bool any_new = false;
+    for (u32 i = 0; i < t->count; i++) {
+        comments[n++] = (TComment){t->comments[i].author, t->comments[i].body, t->comments[i].time,
+                                   t->comments[i].is_new, false};
+        if (t->comments[i].is_new) any_new = true;
+    }
+    for (usize i = 0; i < g.outbox.len; i++) {
+        const OutEntry *e = g.outbox.items[i];
+        if (e->kind == OUT_REPLY && e->target == t->id && e->number == it->number)
+            comments[n++] = (TComment){CS(g.login), CS(e->body), e->created, false, true};
+    }
+    if (any_new) disc_new(dc, dc->y);
+    ThreadView tv = {.id = t->id,
+                     .path = t->path,
+                     .line = t->line ? t->line : t->orig_line,
+                     .resolved = t->resolved,
+                     .detached = t->outdated,
+                     .show_path = true,
+                     .show_snippet = true,
+                     .can_resolve = true,
+                     .hunk = t->hunk,
+                     .comments = comments,
+                     .count = n};
+    int action;
+    f32 h = thread_draw(&tv, dc->x, dc->y, dc->w, &action);
+    if (t->resolved && ui_click((RectF){dc->x, dc->y, dc->w, px(24)})) toggle_expanded(t->id);
+    dc->y += h;
+    if (action == TA_REPLY) {
+        *dc->reply_thread = t->id;
+        te_set(dc->reply, S(""));
+        ui_focus(ui_id("thread-reply", t->id));
+    } else if (action == TA_RESOLVE) {
+        item_send_resolve(it, t);
+    } else if (action == TA_OPEN) {
+        open_changes_at(it, dc->p, t->path, t->line ? t->line : t->orig_line);
+    }
+    if (*dc->reply_thread == t->id) {
+        f32 ah;
+        u64 id = ui_id("thread-reply", t->id);
+        if (ui_key_any_focus(KEY_ESCAPE, 0)) {
+            *dc->reply_thread = 0;
+            ui_focus(0);
+            return;
+        }
+        bool send = te_area(dc->reply, id, dc->x + px(16), dc->y, dc->w - px(16), 2,
+                            "Reply\xe2\x80\xa6", &ah, false);
+        dc->y += ah + px(6);
+        f32 bx = dc->x + px(16);
+        if (ui_button(&bx, dc->y, "Reply", KEY_ENTER, MOD_CMD, BTN_PRIMARY) || send) {
+            send_reply(it, t->id, te_str(dc->reply));
+            *dc->reply_thread = 0;
+            te_set(dc->reply, S(""));
+            ui_focus(0);
+        }
+        if (ui_button(&bx, dc->y, "Cancel", 0, 0, BTN_GHOST)) *dc->reply_thread = 0;
+        dc->y += ui_button_h() + px(12);
+    }
+}
+
+static void disc_card(Disc *dc, Str author, const char *verb, Color verb_color, i64 time, Str body,
+                      bool is_new, const char *tag) {
+    f32 top = dc->y;
+    f32 pad = px(14);
+    if (is_new) disc_new(dc, top);
+    f32 tx = dc->x + pad, ty = top + px(10);
+    if (is_new) {
+        draw_box((RectF){tx, ty + px(6), px(6), px(6)}, T.blue, px(3), 0, T.blue);
+        tx += px(12);
+    }
+    tx = draw_text_bold(F_UI, author, tx, ty, T.text);
+    tx = draw_text(F_UI, CS(verb), tx + px(6), ty, verb_color);
+    tx = draw_text(F_SMALL, CS(time_ago(time)), tx + px(8), ty + px(2), T.faint);
+    if (tag) draw_text(F_SMALL, CS(tag), tx + px(10), ty + px(2), T.yellow);
+    f32 cy = ty + fm(F_UI).line_height + px(8);
+    if (body.len)
+        cy += md_draw(body, dc->x + pad, cy, dc->w - 2 * pad) + px(6);
+    else
+        cy -= px(2);
+    cy += px(6);
+    draw_box((RectF){dc->x, top, dc->w, cy - top}, (Color){0}, px(8), px(1),
+             is_new ? color_alpha(T.blue, 0.6f) : T.border);
+    dc->y = cy + px(10);
+}
+
+static void disc_line(Disc *dc, Icon icon, Color ic, Str author, Str text, i64 time, bool is_new,
+                      bool mono_prefix, Str prefix, bool *clicked) {
+    f32 h = px(26);
+    RectF r = {dc->x, dc->y, dc->w, h};
+    if (clip_visible(r.y, h)) {
+        f32 tx = dc->x + px(14);
+        if (is_new)
+            draw_box((RectF){dc->x + px(2), r.y + px(10), px(6), px(6)}, T.blue, px(3), 0, T.blue);
+        draw_icon(icon, tx, r.y + px(5), px(15), ic);
+        tx += px(24);
+        if (mono_prefix) tx = draw_text(F_MONO, prefix, tx, r.y + px(3), T.accent) + px(8);
+        if (author.len) tx = draw_text_bold(F_UI, author, tx, r.y + px(4), T.dim) + px(5);
+        f32 ww = text_w(F_SMALL, CS(time_ago(time))) + px(12);
+        Str fit = text_fit(F_UI, text, dc->x + dc->w - tx - ww);
+        tx = draw_text(F_UI, fit, tx, r.y + px(4), T.dim);
+        draw_text(F_SMALL, CS(time_ago(time)), tx + px(8), r.y + px(6), T.faint);
+    }
+    if (clicked) {
+        *clicked = ui_click(r);
+        if (ui_hover(r) && g.painting)
+            draw_rect((RectF){r.x + px(38), r.y + h - px(4), px(52), MAX(1, px(1))}, T.accent);
+    }
+    dc->y += h;
+}
+
+static const char *check_summary(const ItemData *d, u32 *failed, u32 *pending) {
+    u32 passed = 0, skipped = 0;
+    *failed = *pending = 0;
+    for (u32 i = 0; i < d->check_count; i++) {
+        if (d->checks[i].state == CK_PASSED) passed++;
+        if (d->checks[i].state == CK_FAILED) (*failed)++;
+        if (d->checks[i].state == CK_PENDING) (*pending)++;
+        if (d->checks[i].state == CK_SKIPPED) skipped++;
+    }
+    if (!d->check_count) return "No checks";
+    const char *s = "";
+    if (passed) s = fmt("%u passed", passed);
+    if (*failed) s = fmt("%s%s%u failed", s, *s ? ", " : "", *failed);
+    if (*pending) s = fmt("%s%s%u pending", s, *s ? ", " : "", *pending);
+    if (skipped) s = fmt("%s%s%u skipped", s, *s ? ", " : "", skipped);
+    return s;
+}
+
+static const char *method_label(u8 m) {
+    return m == 0 ? "Squash and merge" : m == 1 ? "Create a merge commit" : "Rebase and merge";
+}
+
+static const char *method_name(u8 m) {
+    return m == 0 ? "squash" : m == 1 ? "merge" : "rebase";
+}
+
+static bool method_allowed(const ItemData *d, u8 m) {
+    return m == 0 ? d->allow_squash : m == 1 ? d->allow_merge : d->allow_rebase;
+}
+
+static void status_row(f32 x, f32 *y, f32 w, Icon icon, Color c, const char *title,
+                       const char *detail) {
+    draw_icon(icon, x, *y + px(2), px(16), c);
+    draw_text(F_UI, CS(title), x + px(26), *y, T.text);
+    if (detail && *detail) {
+        f32 tw = text_w(F_UI, CS(title));
+        draw_text(F_SMALL, text_fit(F_SMALL, CS(detail), w - tw - px(50)), x + px(36) + tw,
+                  *y + px(2), T.dim);
+    }
+    *y += px(26);
+}
+
+static void merge_card(Disc *dc) {
+    Item *it = dc->it;
+    ItemData *d = dc->d;
+    f32 top = dc->y, pad = px(14);
+    f32 x = dc->x + pad, w = dc->w - 2 * pad;
+    f32 y = top + pad;
+    if (d->state == ST_MERGED) {
+        status_row(x, &y, w, IC_MERGED, T.purple, "Merged", "");
+    } else if (d->state == ST_CLOSED) {
+        status_row(x, &y, w, IC_PULL_CLOSED, T.red, "Closed without merging", "");
+    } else {
+        u32 failed, pending;
+        const char *checks = check_summary(d, &failed, &pending);
+        status_row(x, &y, w,
+                   failed    ? IC_X
+                   : pending ? IC_CLOCK
+                             : IC_CHECK,
+                   failed    ? T.red
+                   : pending ? T.yellow
+                             : T.green,
+                   "Checks", checks);
+        for (u32 i = 0; i < d->check_count; i++) {
+            const Check *c = &d->checks[i];
+            if (c->state != CK_FAILED) continue;
+            RectF r = {x + px(26), y - px(2), w - px(26), px(22)};
+            draw_icon(IC_X, r.x, r.y + px(4), px(13), T.red);
+            draw_text(F_SMALL, text_fit(F_SMALL, c->name, r.w - px(30)), r.x + px(20), r.y + px(3),
+                      ui_hover(r) ? T.accent : T.dim);
+            if (ui_click(r) && c->url.len) open_url(str_cstr(g.frame, c->url));
+            y += px(22);
+        }
+        u32 approved = 0, changes = 0, waiting = 0;
+        for (u32 i = 0; i < d->reviewer_count; i++) {
+            if (d->reviewers[i].state == RV_APPROVED) approved++;
+            if (d->reviewers[i].state == RV_CHANGES) changes++;
+            if (d->reviewers[i].state == RV_PENDING) waiting++;
+        }
+        const char *rs = !d->reviewer_count ? "No reviews yet" : "";
+        if (approved) rs = fmt("%u approved", approved);
+        if (changes) rs = fmt("%s%s%u requested changes", rs, *rs ? ", " : "", changes);
+        if (waiting) rs = fmt("%s%s%u waiting", rs, *rs ? ", " : "", waiting);
+        status_row(x, &y, w,
+                   changes    ? IC_X
+                   : approved ? IC_CHECK
+                              : IC_EYE,
+                   changes    ? T.red
+                   : approved ? T.green
+                              : T.dim,
+                   "Reviews", rs);
+        f32 rx = x + px(26);
+        for (u32 i = 0; i < d->reviewer_count; i++) {
+            const Reviewer *rv = &d->reviewers[i];
+            Icon ic = rv->state == RV_APPROVED  ? IC_CHECK
+                      : rv->state == RV_CHANGES ? IC_X
+                      : rv->state == RV_PENDING ? IC_CLOCK
+                                                : IC_COMMENT;
+            Color c = rv->state == RV_APPROVED  ? T.green
+                      : rv->state == RV_CHANGES ? T.red
+                      : rv->state == RV_PENDING ? T.yellow
+                                                : T.dim;
+            f32 need = text_w(F_SMALL, rv->login) + px(34);
+            if (rx + need > x + w) {
+                rx = x + px(26);
+                y += px(20);
+            }
+            draw_icon(ic, rx, y + px(1), px(13), c);
+            draw_text(F_SMALL, rv->login, rx + px(17), y, T.dim);
+            rx += need;
+        }
+        if (d->reviewer_count) y += px(24);
+        u32 unresolved = 0;
+        for (u32 i = 0; i < d->thread_count; i++)
+            if (!d->threads[i].resolved) unresolved++;
+        status_row(x, &y, w, unresolved ? IC_COMMENT : IC_CHECK, unresolved ? T.yellow : T.green,
+                   "Comments",
+                   unresolved
+                       ? fmt("%u unresolved thread%s", unresolved, unresolved == 1 ? "" : "s")
+                       : "Nothing unresolved");
+        Str ms = d->mergeable_state;
+        bool draft = d->state == ST_DRAFT;
+        bool ready =
+            str_eq(ms, S("clean")) || str_eq(ms, S("unstable")) || str_eq(ms, S("has_hooks"));
+        const char *title = draft                       ? "This pull request is still a draft"
+                            : str_eq(ms, S("clean"))    ? "Ready to merge"
+                            : str_eq(ms, S("unstable")) ? "Can be merged, with checks failing"
+                            : str_eq(ms, S("dirty"))    ? "This branch has conflicts with the base"
+                            : str_eq(ms, S("behind"))   ? "This branch is out of date with the base"
+                            : str_eq(ms, S("blocked"))  ? "Merging is blocked"
+                                                        : "Checking whether this can be merged";
+        const char *detail = str_eq(ms, S("blocked")) ? "a review, a check or a rule is missing"
+                             : str_eq(ms, S("dirty")) ? "resolve them on the branch"
+                                                      : "";
+        status_row(x, &y, w,
+                   draft   ? IC_DRAFT
+                   : ready ? IC_CHECK
+                           : IC_WARN,
+                   draft   ? T.dim
+                   : ready ? T.green
+                           : T.yellow,
+                   title, detail);
+        y += px(6);
+        f32 bx = x;
+        if (draft) {
+            if ((is_me(d->author) || d->can_push) && !out_pending(it, OUT_READY) &&
+                ui_button(&bx, y, "Ready for review", 0, 0, BTN_PLAIN))
+                send_simple(it, OUT_READY, "", d->node_id);
+        } else if (out_pending(it, OUT_MERGE)) {
+            draw_text(F_UI, S("Merging\xe2\x80\xa6 (in the outbox)"), bx, y + px(5), T.yellow);
+        } else if (d->can_push) {
+            while (!method_allowed(d, g.merge_method)) g.merge_method = (g.merge_method + 1) % 3;
+            if (ui_button(&bx, y, method_label(g.merge_method), 'm', MOD_SHIFT,
+                          ready ? BTN_GREEN : BTN_PLAIN)) {
+                send_simple(it, OUT_MERGE, method_name(g.merge_method), S(""));
+                ui_toast("Merging in the background");
+            }
+            bx -= px(4);
+            f32 mx = bx;
+            if (ui_button(&bx, y, "\xe2\x96\xbe", 0, 0, BTN_PLAIN)) {
+                g.overlay = OV_MERGE_MENU;
+                g.menu_item = it;
+                g.menu_x = mx;
+                g.menu_y = y + ui_button_h() + px(4);
+            }
+            if (!ready)
+                draw_text(F_SMALL, S("GitHub may refuse the merge"), bx + px(4), y + px(6),
+                          T.faint);
+        } else {
+            draw_text(F_SMALL, S("You cannot merge into this repository."), bx, y + px(5), T.faint);
+        }
+        y += ui_button_h() + px(4);
+    }
+    y += pad - px(4);
+    draw_box((RectF){dc->x, top, dc->w, y - top}, (Color){0}, px(8), px(1), T.border);
+    dc->y = y + px(12);
+}
+
+void discussion_view(Item *it, RectF r, f32 *scroll, f32 *content_h, TextEdit *comment, Page *p,
+                     bool keys) {
+    ItemData *d = it->d;
+    if (!d) {
+        const char *msg = it->error[0]                  ? fmt("Could not fetch this: %s", it->error)
+                          : it->loading || !g.connected ? "Fetching\xe2\x80\xa6"
+                                                        : "Not fetched yet";
+        draw_text(F_UI, CS(msg), r.x + px(24), r.y + px(24), it->error[0] ? T.red : T.dim);
+        if (it->error[0]) {
+            f32 bx = r.x + px(24);
+            if (ui_button(&bx, r.y + px(52), "Try again", 0, 0, BTN_PLAIN)) {
+                it->error[0] = 0;
+                sync_item(it);
+            }
+        }
+        return;
+    }
+    clip_push(r);
+    Disc dc = {.it = it, .d = d, .p = p};
+    dc.w = MIN(r.w - px(40), px(880));
+    dc.x = r.x + px(20);
+    dc.y = r.y + px(16) - *scroll;
+    dc.reply_thread = p ? &p->reply_thread : &g.preview_thread;
+    dc.reply = p ? &p->reply : &g.preview_thread_reply;
+    f32 top = dc.y;
+
+    // Labels.
+    if (d->label_count) {
+        f32 lx = dc.x;
+        for (u32 i = 0; i < d->label_count; i++)
+            lx = label(lx, dc.y, str_cstr(g.frame, d->labels[i]), T.accent);
+        dc.y += px(28);
+    }
+    bool *shown = arena_alloc_n(g.frame, bool, d->thread_count + 1);
+    for (u32 i = 0; i < d->entry_count; i++) {
+        const Entry *e = &d->entries[i];
+        switch (e->kind) {
+        case EN_BODY:
+            disc_card(&dc, e->author,
+                      it->kind == IT_PULL ? "opened this pull request" : "opened this issue", T.dim,
+                      e->time, e->body.len ? e->body : S("_No description._"), false, NULL);
+            break;
+        case EN_COMMENT:
+            disc_card(&dc, e->author, "commented", T.dim, e->time, e->body, e->is_new, NULL);
+            break;
+        case EN_REVIEW: {
+            const char *verb = e->review_state == RV_APPROVED    ? "approved"
+                               : e->review_state == RV_CHANGES   ? "requested changes"
+                               : e->review_state == RV_DISMISSED ? "reviewed (dismissed)"
+                                                                 : "reviewed";
+            Color vc = e->review_state == RV_APPROVED  ? T.green
+                       : e->review_state == RV_CHANGES ? T.red
+                                                       : T.dim;
+            u32 threads = 0;
+            for (u32 k = 0; k < d->thread_count; k++)
+                if (d->threads[k].review_id == e->id) threads++;
+            // A review that is only a reply to a thread says nothing of its own.
+            if (!e->body.len && !threads && e->review_state == RV_COMMENTED) break;
+            if (e->body.len)
+                disc_card(&dc, e->author, verb, vc, e->time, e->body, e->is_new, NULL);
+            else
+                disc_line(&dc,
+                          e->review_state == RV_APPROVED  ? IC_CHECK
+                          : e->review_state == RV_CHANGES ? IC_X
+                                                          : IC_EYE,
+                          vc, e->author, CS(verb), e->time, e->is_new, false, S(""), NULL);
+            for (u32 k = 0; k < d->thread_count; k++)
+                if (d->threads[k].review_id == e->id) {
+                    shown[k] = true;
+                    disc_thread(&dc, &d->threads[k]);
+                }
+            break;
+        }
+        case EN_EVENT:
+            disc_line(&dc, IC_DOT, T.faint, e->author, e->text, e->time, e->is_new, false, S(""),
+                      NULL);
+            break;
+        case EN_COMMIT: {
+            bool clicked = false;
+            disc_line(&dc, IC_COMMIT, T.dim, S(""), e->text, e->time, e->is_new && it->done_at,
+                      true, str_sub(e->sha, 0, MIN(e->sha.len, 7)), &clicked);
+            if (clicked) {
+                Page *np = page_new(PG_ITEM);
+                memcpy(np->owner, it->owner, sizeof np->owner);
+                memcpy(np->repo, it->repo, sizeof np->repo);
+                np->number = it->number;
+                np->section = SEC_CHANGES;
+                snprintf(np->range_old, sizeof np->range_old, "%.*s^", STR_ARG(e->sha));
+                copy_str(np->range_new, sizeof np->range_new, e->sha);
+                snprintf(np->range_title, sizeof np->range_title, "Commit %.7s: %.*s",
+                         str_cstr(g.frame, e->sha), (int)MIN(e->text.len, 120), e->text.ptr);
+                nav_to(np, !p || nav_new_tab_click());
+                clip_pop();
+                return;
+            }
+            break;
+        }
+        }
+    }
+    for (u32 k = 0; k < d->thread_count; k++)
+        if (!shown[k]) disc_thread(&dc, &d->threads[k]);
+    // What the person wrote and is still on its way.
+    for (usize i = 0; i < g.outbox.len; i++) {
+        const OutEntry *e = g.outbox.items[i];
+        if (e->number != it->number || strcasecmp(e->owner, it->owner) != 0 ||
+            strcasecmp(e->repo, it->repo) != 0)
+            continue;
+        const char *tag = e->failed ? "Failed: see the outbox" : "Sending\xe2\x80\xa6";
+        if (e->kind == OUT_COMMENT)
+            disc_card(&dc, CS(g.login), "commented", T.dim, e->created, CS(e->body), false, tag);
+        if (e->kind == OUT_REVIEW)
+            disc_card(&dc, CS(g.login),
+                      e->event == HOST_REVIEW_APPROVE           ? "approved"
+                      : e->event == HOST_REVIEW_REQUEST_CHANGES ? "requested changes"
+                                                                : "reviewed",
+                      T.dim, e->created,
+                      CS(fmt("%s%s%u inline comment%s", e->body, e->body[0] ? "\n\n" : "",
+                             e->draft_count, e->draft_count == 1 ? "" : "s")),
+                      false, tag);
+    }
+    dc.y += px(6);
+    if (it->kind == IT_PULL) merge_card(&dc);
+
+    // The reply box.
+    u64 id = ui_id("comment", (u64)(usize)it);
+    if (keys && ui_key('r', 0)) {
+        ui_focus(id);
+        *scroll = 1e9f;
+    }
+    f32 ah;
+    bool send = te_area(comment, id, dc.x, dc.y, dc.w, 3,
+                        "Leave a comment. Markdown; Cmd P previews, Cmd Enter sends.", &ah, false);
+    dc.y += ah + px(8);
+    f32 bx = dc.x;
+    bool has_text = str_trim(te_str(comment)).len > 0;
+    if (ui_button(&bx, dc.y, "Comment", g.focus == id ? KEY_ENTER : 0, MOD_CMD, BTN_PRIMARY) ||
+        send) {
+        if (has_text) {
+            send_comment(it, te_str(comment));
+            te_set(comment, S(""));
+            comment->preview = false;
+            ui_focus(0);
+        }
+    }
+    bool closed = d->state == ST_CLOSED || d->state == ST_MERGED;
+    const char *what = it->kind == IT_PULL ? "pull request" : "issue";
+    if (d->state != ST_MERGED && (d->can_push || is_me(d->author))) {
+        const char *lbl = closed ? fmt("Reopen %s", what)
+                                 : fmt(has_text ? "Comment and close %s" : "Close %s", what);
+        if (out_pending(it, closed ? OUT_REOPEN : OUT_CLOSE)) {
+            draw_text(F_SMALL, closed ? S("Reopening\xe2\x80\xa6") : S("Closing\xe2\x80\xa6"),
+                      bx + px(4), dc.y + px(6), T.yellow);
+        } else if (ui_button(&bx, dc.y, lbl, 0, 0, BTN_PLAIN)) {
+            if (has_text) {
+                send_comment(it, te_str(comment));
+                te_set(comment, S(""));
+            }
+            send_simple(it, closed ? OUT_REOPEN : OUT_CLOSE, "", S(""));
+        }
+    }
+    if (comment->preview)
+        draw_text(F_SMALL, S("Preview \xc2\xb7 Cmd P to edit"), bx + px(8), dc.y + px(6), T.faint);
+    dc.y += ui_button_h() + px(40);
+
+    *content_h = dc.y - top + px(16);
+    if (keys) {
+        if (ui_key('j', 0) || ui_key(KEY_DOWN, 0)) *scroll += px(70);
+        if (ui_key('k', 0) || ui_key(KEY_UP, 0)) *scroll -= px(70);
+        if (ui_key('d', MOD_CTRL)) *scroll += r.h / 2;
+        if (ui_key('u', MOD_CTRL)) *scroll -= r.h / 2;
+        if (ui_key('k', MOD_CTRL)) *scroll = 0;
+        if (ui_key('j', MOD_CTRL)) *scroll = 1e9f;
+        // N and P: between what is new.
+        bool next = ui_key('n', 0), prev = !next && ui_key('p', 0);
+        if (next || prev) {
+            f32 here = r.y + px(16), found = 0;
+            bool any = false;
+            for (u32 i = 0; i < dc.new_count; i++) {
+                f32 yy = dc.new_y[i];
+                if (next && yy > here + px(4) && (!any || yy < found)) found = yy, any = true;
+                if (prev && yy < here - px(4) && (!any || yy > found)) found = yy, any = true;
+            }
+            if (any)
+                *scroll += found - here;
+            else
+                ui_toast(dc.new_count ? "No more new activity that way" : "Nothing new here");
+        }
+    }
+    ui_scroll(r, *content_h, scroll);
+    ui_scrollbar(r, *content_h, *scroll);
+    clip_pop();
+}
+
+// --- the page
+// -------------------------------------------------------------------------------------------------
+
+static f32 crumb(f32 x, f32 y, const char *text, bool last, bool *clicked) {
+    Str s = CS(text);
+    RectF r = {x - px(4), y - px(2), text_w(F_UI, s) + px(8), fm(F_UI).line_height + px(4)};
+    bool hover = ui_hover(r);
+    if (hover) draw_box(r, T.hover, px(4), 0, T.hover);
+    draw_text(F_UI, s, x, y, last ? T.text : T.dim);
+    *clicked = ui_click(r);
+    x += text_w(F_UI, s) + px(6);
+    if (!last) {
+        draw_icon(IC_CHEV_RIGHT, x, y + px(3), px(12), T.faint);
+        x += px(18);
+    }
+    return x;
+}
+
+f32 page_crumbs(RectF r, const char *root, const char *section, const char *leaf, int *clicked) {
+    f32 x = r.x + px(20), y = r.y + px(12);
+    bool c = false;
+    *clicked = -1;
+    draw_icon(IC_REPO, x, y + px(1), px(15), T.dim);
+    x += px(22);
+    x = crumb(x, y, root, false, &c);
+    if (c) *clicked = 0;
+    x = crumb(x, y, section, leaf == NULL, &c);
+    if (c) *clicked = 1;
+    x = ui_hint(x, y, 'g', 0) + px(4);
+    if (leaf) {
+        if (!g.hints) x -= px(4);
+        draw_icon(IC_CHEV_RIGHT, x - px(18), y + px(3), px(12), T.faint);
+        x = crumb(x, y, leaf, true, &c);
+    }
+    return y + fm(F_UI).line_height + px(10);
+}
+
+static void commits_section(Page *p, Item *it, RectF r) {
+    ItemData *d = it->d;
+    clip_push(r);
+    f32 row = px(40);
+    u32 n = d->commit_count;
+    if (p->cursor >= n) p->cursor = n ? n - 1 : 0;
+    bool moved = false;
+    if (ui_key('j', 0) || ui_key(KEY_DOWN, 0))
+        p->cursor = MIN(p->cursor + 1, n ? n - 1 : 0), moved = true;
+    if (ui_key('k', 0) || ui_key(KEY_UP, 0))
+        p->cursor = p->cursor ? p->cursor - 1 : 0, moved = true;
+    if (ui_key('d', MOD_CTRL)) p->scroll += r.h / 2;
+    if (ui_key('u', MOD_CTRL)) p->scroll -= r.h / 2;
+    int open = -1;
+    bool new_tab = false;
+    if (n && (ui_key(KEY_ENTER, 0) || ui_key(KEY_ENTER, MOD_CMD))) {
+        open = (int)p->cursor;
+        new_tab = g.ev.mods & MOD_CMD;
+    }
+    f32 x = r.x + px(20), w = MIN(r.w - px(40), px(880));
+    if (moved) {
+        f32 cy = (f32)p->cursor * row;
+        if (cy < p->scroll) p->scroll = cy;
+        if (cy + row > p->scroll + r.h - px(16)) p->scroll = cy + row - r.h + px(16);
+    }
+    ui_scroll(r, row * (f32)n + px(40), &p->scroll);
+    f32 y = r.y + px(12) - p->scroll;
+    if (!n) draw_text(F_UI, S("No commits."), x, y, T.dim);
+    for (u32 i = 0; i < n; i++) {
+        const CommitInfo *c = &d->commits[i];
+        RectF rr = {x, y, w, row - px(4)};
+        if (clip_visible(y, row)) {
+            if (i == p->cursor)
+                draw_box(rr, T.sel, px(8), px(1), T.accent);
+            else if (ui_hover(rr))
+                draw_box(rr, T.hover, px(8), 0, T.hover);
+            bool fresh = it->done_at && c->time > it->done_at;
+            if (fresh)
+                draw_box((RectF){rr.x + px(4), rr.y + px(15), px(6), px(6)}, T.blue, px(3), 0,
+                         T.blue);
+            draw_icon(IC_COMMIT, rr.x + px(14), rr.y + px(10), px(16), T.dim);
+            draw_text(F_MONO, str_sub(c->sha, 0, MIN(c->sha.len, 7)), rr.x + px(40), rr.y + px(9),
+                      T.accent);
+            const char *meta = fmt("%.*s \xc2\xb7 %s", STR_ARG(c->author), time_ago(c->time));
+            f32 mw = text_w(F_SMALL, CS(meta));
+            draw_text(F_UI, text_fit(F_UI, c->subject, rr.w - mw - px(140)), rr.x + px(110),
+                      rr.y + px(9), T.text);
+            draw_text(F_SMALL, CS(meta), rr.x + rr.w - mw - px(12), rr.y + px(11), T.dim);
+        }
+        if (ui_click(rr)) {
+            open = (int)i;
+            new_tab = nav_new_tab_click();
+        }
+        y += row;
+    }
+    ui_scrollbar(r, row * (f32)n + px(40), p->scroll);
+    clip_pop();
+    if (open >= 0) {
+        const CommitInfo *c = &d->commits[open];
+        Page *np = page_new(PG_ITEM);
+        memcpy(np->owner, it->owner, sizeof np->owner);
+        memcpy(np->repo, it->repo, sizeof np->repo);
+        np->number = it->number;
+        np->section = SEC_CHANGES;
+        snprintf(np->range_old, sizeof np->range_old, "%.*s^", STR_ARG(c->sha));
+        copy_str(np->range_new, sizeof np->range_new, c->sha);
+        snprintf(np->range_title, sizeof np->range_title, "Commit %.7s: %.*s",
+                 str_cstr(g.frame, c->sha), (int)MIN(c->subject.len, 120), c->subject.ptr);
+        nav_to(np, new_tab);
+    }
+}
+
+static void changes_section(Page *p, Item *it, RectF r) {
+    ItemData *d = it->d;
+    f32 x = r.x + px(24), y = r.y + px(24);
+    if (!repo_is_cloned(it->owner, it->repo)) {
+        const char *err = sync_clone_error(it->owner, it->repo);
+        bool small = d->repo_size_kb <= 100 * 1024;
+        if (sync_cloning(it->owner, it->repo)) {
+            draw_text(F_UI, CS(fmt("Fetching %s/%s\xe2\x80\xa6", it->owner, it->repo)), x, y,
+                      T.dim);
+        } else if (err[0]) {
+            text_wrap(F_UI, CS(fmt("The repository could not be fetched: %s", err)), x, y,
+                      r.w - px(48), T.red);
+            f32 bx = x;
+            if (ui_button(&bx, y + px(50), "Try again", 0, 0, BTN_PLAIN))
+                sync_fetch_pull(it->owner, it->repo, it->number, str_cstr(g.frame, d->base_ref));
+        } else if (!small && !sync_large_ok(it->owner, it->repo)) {
+            draw_text(F_UI,
+                      CS(fmt("%s/%s is %u MB. Rev keeps a copy of a repository to show its "
+                             "diffs.",
+                             it->owner, it->repo, d->repo_size_kb / 1024)),
+                      x, y, T.text);
+            f32 bx = x;
+            if (ui_button(&bx, y + px(32), "Fetch the repository", 0, 0, BTN_PRIMARY)) {
+                sync_allow_large(it->owner, it->repo);
+                sync_fetch_pull(it->owner, it->repo, it->number, str_cstr(g.frame, d->base_ref));
+            }
+        } else {
+            sync_fetch_pull(it->owner, it->repo, it->number, str_cstr(g.frame, d->base_ref));
+        }
+        return;
+    }
+    bool range = p->range_new[0] != 0;
+    DiffSpec spec = {0};
+    repo_clone_dir(it->owner, it->repo, spec.dir, sizeof spec.dir);
+    if (range) {
+        snprintf(spec.old_rev, sizeof spec.old_rev, "%s", p->range_old);
+        snprintf(spec.new_rev, sizeof spec.new_rev, "%s", p->range_new);
+    } else {
+        copy_str(spec.old_rev, sizeof spec.old_rev, d->base_sha);
+        copy_str(spec.new_rev, sizeof spec.new_rev, d->head_sha);
+        spec.merge_base = true;
+    }
+    if (!p->dv) {
+        p->dv = dv_new();
+        dv_set_spec(p->dv, &spec, fmt("%s/%s#%u", it->owner, it->repo, it->number));
+        if (p->goto_path[0]) {
+            snprintf(p->dv->pending_path, sizeof p->dv->pending_path, "%s", p->goto_path);
+            p->dv->pending_line = p->goto_line;
+            p->dv->filter = FILTER_ALL;
+            p->goto_path[0] = 0;
+        }
+    } else if (strcmp(p->dv->spec.new_rev, spec.new_rev) != 0 ||
+               strcmp(p->dv->spec.old_rev, spec.old_rev) != 0) {
+        // The branch moved: the same review, on the new commits.
+        spec.full = p->dv->spec.full;
+        dv_set_spec(p->dv, &spec, fmt("%s/%s#%u", it->owner, it->repo, it->number));
+    }
+    DiffView *dv = p->dv;
+    if (dv->error[0]) {
+        // The commits may not be here yet.
+        if (dv->seen_generation != g.repo_generation) {
+            dv->seen_generation = g.repo_generation;
+            dv_reload(dv);
+        } else if (!p->fetch_tried) {
+            p->fetch_tried = true;
+            sync_fetch_pull(it->owner, it->repo, it->number, str_cstr(g.frame, d->base_ref));
+        }
+        if (sync_cloning(it->owner, it->repo)) {
+            draw_text(F_UI, S("Fetching the commits\xe2\x80\xa6"), x, y, T.dim);
+            return;
+        }
+        if (!dv->loading) {
+            text_wrap(F_UI, CS(fmt("The diff could not be made: %s", dv->error)), x, y,
+                      r.w - px(48), T.red);
+            f32 bx = x;
+            if (ui_button(&bx, y + px(50), "Fetch again", 0, 0, BTN_PLAIN)) {
+                sync_fetch_pull(it->owner, it->repo, it->number, str_cstr(g.frame, d->base_ref));
+                dv->seen_generation = 0;
+            }
+            return;
+        }
+    }
+    if (range) {
+        f32 bh = px(34);
+        draw_rect((RectF){r.x, r.y, r.w, bh}, T.hunk_bg);
+        draw_icon(IC_DIFF, x - px(4), r.y + px(9), px(15), T.blue);
+        f32 bw = ui_button_w("Show all changes", 0, 0);
+        draw_text(F_UI, text_fit(F_UI, CS(p->range_title), r.w - bw - px(90)), x + px(18),
+                  r.y + px(8), T.text);
+        f32 bx = r.x + r.w - bw - px(16);
+        if (ui_button(&bx, r.y + px(4), "Show all changes", 0, 0, BTN_PLAIN)) {
+            p->range_old[0] = p->range_new[0] = 0;
+            return;
+        }
+        r.y += bh, r.h -= bh;
+    }
+    dv_view(dv, r, it, p);
+}
+
+void item_view(Page *p, RectF r) {
+    Item *it = item_get(p->owner, p->repo, p->number, IT_PULL);
+    if (!it->d && !it->cache_tried) {
+        it->cache_tried = true;
+        sync_item_cached(it);
+    }
+    ItemData *d = it->d;
+    bool pull = it->kind == IT_PULL;
+    if (!pull && p->section != SEC_DISCUSSION) p->section = SEC_DISCUSSION;
+
+    int clicked;
+    f32 y = page_crumbs(r, fmt("%s/%s", p->owner, p->repo), pull ? "Pull requests" : "Issues",
+                        fmt("#%u", p->number), &clicked);
+    if (clicked == 0) {
+        nav_repo(p->owner, p->repo, RS_HOME, nav_new_tab_click());
+        return;
+    }
+    if (clicked == 1) {
+        g.overlay = OV_GOTO;
+        g.goto_new_tab = false;
+    }
+    f32 x = r.x + px(20);
+
+    // The buttons on the right.
+    f32 bx = r.x + r.w - px(16);
+    f32 by = y;
+    {
+        bx -= px(30);
+        RectF mr = {bx, by, px(28), ui_button_h()};
+        if (ui_hover(mr)) draw_box(mr, T.hover, px(6), 0, T.hover);
+        draw_icon(IC_DOTS, mr.x + px(6), mr.y + px(5), px(16), T.dim);
+        ui_hint(mr.x - px(4), mr.y - px(10), 'm', 0);
+        if (ui_click(mr) || ui_key('m', 0)) {
+            g.overlay = OV_ITEM_MENU;
+            g.menu_item = it;
+            g.menu_x = r.x + r.w - px(250);
+            g.menu_y = by + ui_button_h() + px(4);
+        }
+    }
+    if (it->in_inbox) {
+        bx -= ui_button_w("Done", 'd', MOD_SHIFT) + px(6);
+        f32 t = bx;
+        if (ui_button(&t, by, "Done", 'd', MOD_SHIFT, BTN_PLAIN)) {
+            item_done(it);
+            ui_toast("Done");
+        }
+        if (ui_key('l', MOD_SHIFT)) {
+            item_later(it);
+            ui_toast(it->later ? "Saved for later" : "Back in the inbox");
+        }
+    } else {
+        bx -= ui_button_w("Add to inbox", 0, 0) + px(6);
+        f32 t = bx;
+        if (ui_button(&t, by, "Add to inbox", 0, 0, BTN_PLAIN)) {
+            item_add_to_inbox(it);
+            ui_toast("Added to the inbox");
+        }
+    }
+    if (pull && d && d->state != ST_MERGED && d->state != ST_CLOSED) {
+        u32 drafts = (u32)drafts_of(it)->len;
+        const char *lbl = drafts ? fmt("Review (%u)", drafts) : "Review";
+        bx -= ui_button_w(lbl, 'r', MOD_SHIFT | MOD_CMD) + px(6);
+        f32 t = bx;
+        bool hit = ui_button(&t, by, lbl, 0, 0, BTN_PRIMARY);
+        if (p->section != SEC_DISCUSSION && ui_key('r', 0)) hit = true;
+        if (hit) {
+            g.overlay = OV_REVIEW;
+            g.menu_item = it;
+            g.review_event = HOST_REVIEW_COMMENT;
+            ui_focus(ui_id("review-body", 0));
+        }
+    }
+
+    // The title.
+    Icon icon;
+    Color ic;
+    item_icon(it, &icon, &ic);
+    draw_icon(icon, x, y + px(3), px(20), ic);
+    Str title = CS(d ? str_cstr(g.frame, d->title) : it->title);
+    draw_text_bold(F_BIG, text_fit(F_BIG, title, bx - x - px(40)), x + px(28), y, T.text);
+    y += fm(F_BIG).line_height + px(6);
+    if (d) {
+        const char *state = d->state == ST_MERGED   ? "Merged"
+                            : d->state == ST_CLOSED ? "Closed"
+                            : d->state == ST_DRAFT  ? "Draft"
+                                                    : "Open";
+        f32 tx = label(x, y, state, ic);
+        if (pull) {
+            tx = draw_text_bold(F_SMALL, d->author, tx + px(2), y + px(1), T.dim);
+            tx = draw_text(F_SMALL, S(" wants to merge "), tx, y + px(1), T.dim);
+            tx = draw_text(F_MONO, d->head_ref, tx, y - px(1), T.accent);
+            tx = draw_text(F_SMALL, S(" into "), tx, y + px(1), T.dim);
+            tx = draw_text(F_MONO, d->base_ref, tx, y - px(1), T.accent);
+            tx = draw_text(F_SMALL, CS(fmt("+%u", d->additions)), tx + px(12), y + px(1), T.green);
+            tx = draw_text(F_SMALL, CS(fmt("\xe2\x88\x92%u", d->deletions)), tx + px(5), y + px(1),
+                           T.red);
+        } else {
+            tx = draw_text_bold(F_SMALL, d->author, tx + px(2), y + px(1), T.dim);
+            tx = draw_text(F_SMALL, CS(fmt(" opened this %s ago", time_ago(d->created))), tx,
+                           y + px(1), T.dim);
+        }
+        if (it->loading)
+            draw_text(F_SMALL, S("Refreshing\xe2\x80\xa6"), tx + px(14), y + px(1), T.faint);
+    }
+    y += px(28);
+    // The sections.
+    f32 tx = x - px(6);
+    if (ui_tab(&tx, y, "Discussion", p->section == SEC_DISCUSSION, 'd', 0, -1))
+        p->section = SEC_DISCUSSION;
+    if (pull) {
+        if (ui_tab(&tx, y, "Changes", p->section == SEC_CHANGES, 'c', 0,
+                   d ? (int)d->changed_files : -1))
+            p->section = SEC_CHANGES;
+        if (ui_tab(&tx, y, "Commits", p->section == SEC_COMMITS, 'o', 0,
+                   d ? (int)d->commit_count : -1))
+            p->section = SEC_COMMITS;
+    }
+    y += px(34);
+    draw_rect((RectF){r.x, y, r.w, MAX(1, px(1))}, T.border);
+    RectF body = {r.x, y + 1, r.w, r.y + r.h - y - 1};
+    if (p->section == SEC_DISCUSSION) {
+        discussion_view(it, body, &p->scroll, &p->scroll2, &p->comment, p, true);
+    } else if (!d) {
+        const char *msg =
+            it->error[0] ? fmt("Could not fetch this: %s", it->error) : "Fetching\xe2\x80\xa6";
+        draw_text(F_UI, CS(msg), body.x + px(24), body.y + px(24), T.dim);
+    } else if (p->section == SEC_CHANGES) {
+        changes_section(p, it, body);
+    } else {
+        commits_section(p, it, body);
+    }
+}
+
+// --- menus and dialogs
+// ------------------------------------------------------------------------------------------
+
+static bool menu_row(RectF r, f32 *y, const char *text, u32 key, u32 mods, bool danger) {
+    RectF rr = {r.x + px(5), *y, r.w - px(10), px(30)};
+    if (ui_hover(rr)) draw_box(rr, T.hover, px(6), 0, T.hover);
+    draw_text(F_UI, CS(text), rr.x + px(10), rr.y + px(6), danger ? T.red : T.text);
+    if (key) {
+        bool saved = g.hints;
+        g.hints = true;
+        ui_hint(rr.x + rr.w - ui_hint_w(key, mods) - px(4), rr.y + px(6), key, mods);
+        g.hints = saved;
+    }
+    *y += px(30);
+    return ui_click(rr) || (key && ui_key_any_focus(key, mods));
+}
+
+static bool menu_begin(RectF r) {
+    draw_box((RectF){r.x - px(1), r.y + px(3), r.w + px(2), r.h + px(3)},
+             color_alpha(T.shadow, 0.5f), px(10), 0, T.shadow);
+    draw_box(r, T.raised, px(8), px(1), T.border);
+    if (ui_key_any_focus(KEY_ESCAPE, 0) ||
+        (g.ev.kind == EV_MOUSE_DOWN && !rect_contains(r, g.ev.x, g.ev.y))) {
+        ui_use();
+        overlay_close();
+        return false;
+    }
+    return true;
+}
+
+void item_menu(void) {
+    Item *it = g.menu_item;
+    if (!it) {
+        overlay_close();
+        return;
+    }
+    u32 rows = 4;
+    RectF r = {g.menu_x, g.menu_y, px(230), px(30) * (f32)rows + px(10)};
+    if (!menu_begin(r)) return;
+    f32 y = r.y + px(5);
+    const char *url = fmt("https://github.com/%s/%s/%s/%u", it->owner, it->repo,
+                          it->kind == IT_PULL ? "pull" : "issues", it->number);
+    if (it->in_inbox) {
+        if (menu_row(r, &y, "Done", 'd', MOD_SHIFT, false)) {
+            item_done(it);
+            overlay_close();
+            return;
+        }
+        if (menu_row(r, &y, it->later ? "Back in the inbox" : "Mark for later", 'l', MOD_SHIFT,
+                     false)) {
+            item_later(it);
+            overlay_close();
+            return;
+        }
+    } else {
+        if (menu_row(r, &y, "Add to inbox", 'a', 0, false)) {
+            item_add_to_inbox(it);
+            overlay_close();
+            return;
+        }
+        if (menu_row(r, &y, "Refresh", 'r', 0, false)) {
+            sync_item(it);
+            overlay_close();
+            return;
+        }
+    }
+    if (menu_row(r, &y, "Copy GitHub link", 'l', 0, false)) {
+        clipboard_set(CS(url));
+        ui_toast("Link copied");
+        overlay_close();
+        return;
+    }
+    if (menu_row(r, &y, "Open on GitHub", 'o', 0, false)) {
+        open_url(url);
+        overlay_close();
+    }
+}
+
+void merge_menu(void) {
+    Item *it = g.menu_item;
+    if (!it || !it->d) {
+        overlay_close();
+        return;
+    }
+    u32 rows = 0;
+    for (u8 m = 0; m < 3; m++)
+        if (method_allowed(it->d, m)) rows++;
+    RectF r = {g.menu_x, g.menu_y, px(240), px(30) * (f32)rows + px(10)};
+    if (!menu_begin(r)) return;
+    f32 y = r.y + px(5);
+    for (u8 m = 0; m < 3; m++) {
+        if (!method_allowed(it->d, m)) continue;
+        if (menu_row(r, &y, method_label(m), 0, 0, false)) {
+            g.merge_method = m;
+            overlay_close();
+            return;
+        }
+    }
+}
+
+void review_dialog(void) {
+    Item *it = g.menu_item;
+    if (!it || !it->d) {
+        overlay_close();
+        return;
+    }
+    Page *p = page_cur();
+    DiffView *dv = p && p->kind == PG_ITEM && !p->range_new[0] ? p->dv : NULL;
+    Drafts *drafts = drafts_of(it);
+    f32 w = MIN(px(620), (f32)g.w - px(40));
+    f32 row = px(44);
+    u32 shown = (u32)MIN(drafts->len, 6);
+    f32 h = px(250) + row * (f32)shown + (drafts->len ? px(30) : 0);
+    RectF r = {((f32)g.w - w) / 2, MAX(px(60), ((f32)g.h - h) / 2 - px(40)), w, h};
+    draw_rect((RectF){0, 0, (f32)g.w, (f32)g.h}, T.shadow);
+    draw_box(r, T.raised, px(10), px(1), T.border);
+    u64 id = ui_id("review-body", 0);
+    if (g.focus != id && ui_key_any_focus(KEY_ESCAPE, 0)) {
+        overlay_close();
+        return;
+    }
+    if (g.ev.kind == EV_MOUSE_DOWN && !rect_contains(r, g.ev.x, g.ev.y)) {
+        ui_use();
+        overlay_close();
+        return;
+    }
+    f32 x = r.x + px(20), y = r.y + px(16), iw = w - px(40);
+    draw_text_bold(F_BIG, S("Submit review"), x, y, T.text);
+    y += px(34);
+    u32 stale = 0;
+    if (drafts->len) {
+        draw_text(F_SMALL,
+                  CS(fmt("%u DRAFT COMMENT%s", (u32)drafts->len, drafts->len == 1 ? "" : "S")), x,
+                  y, T.faint);
+        y += px(22);
+    }
+    for (usize i = 0; i < drafts->len; i++) {
+        Draft *dr = &drafts->items[i];
+        bool is_stale =
+            dv && dv->diff && !dv->loading && !dv_has_line(dv, CS(dr->path), dr->line, dr->left);
+        if (is_stale) stale++;
+        if (i >= shown) continue;
+        RectF rr = {x, y, iw, row - px(4)};
+        draw_box(rr, T.panel, px(6), px(1), is_stale ? T.red : T.border);
+        f32 dx = rr.x + rr.w - ui_button_w("Delete", 0, 0) - px(2);
+        f32 t = dx;
+        if (ui_button(&t, rr.y + px(7), "Delete", 0, 0, BTN_GHOST)) {
+            draft_remove(it, dr->id);
+            return;
+        }
+        if (is_stale && dv) {
+            dx -= ui_button_w("Reposition", 0, 0) + px(4);
+            t = dx;
+            if (ui_button(&t, rr.y + px(7), "Reposition", 0, 0, BTN_PLAIN)) {
+                dv->reposition = dr->id;
+                overlay_close();
+                ui_toast("Click the line this comment belongs to");
+                return;
+            }
+        }
+        const char *where = fmt("%s:%u", dr->path, dr->line);
+        draw_text(F_MONO, text_fit(F_MONO, CS(where), dx - rr.x - px(20)), rr.x + px(10),
+                  rr.y + px(2), is_stale ? T.red : T.dim);
+        Str body = CS(dr->body);
+        usize nl = str_find_char(body, '\n');
+        if (nl != STR_NPOS) body = str_sub(body, 0, nl);
+        draw_text(F_UI, text_fit(F_UI, body, dx - rr.x - px(20)), rr.x + px(10), rr.y + px(19),
+                  T.text);
+        y += row;
+    }
+    if (drafts->len > shown) {
+        draw_text(F_SMALL, CS(fmt("and %u more", (u32)drafts->len - shown)), x, y, T.faint);
+        y += px(20);
+    }
+    if (stale) {
+        draw_text(F_SMALL,
+                  S("Some drafts are on lines that are gone: reposition, edit or delete them."), x,
+                  y, T.red);
+        y += px(22);
+    }
+    f32 ah;
+    bool send = te_area(&g.review_body, id, x, y, iw, 4, "A summary (optional)", &ah, false);
+    y += ah + px(12);
+    // What the review says.
+    bool own = is_me(it->d->author);
+    static const char *const events[] = {"Comment", "Approve", "Request changes"};
+    f32 cx = x;
+    for (u8 e = 0; e < 3; e++) {
+        if (own && e != HOST_REVIEW_COMMENT) continue;
+        f32 cw = text_w(F_UI, CS(events[e])) + px(40);
+        RectF cr = {cx, y, cw, px(30)};
+        bool on = g.review_event == e;
+        Color c = e == HOST_REVIEW_APPROVE           ? T.green
+                  : e == HOST_REVIEW_REQUEST_CHANGES ? T.red
+                                                     : T.accent;
+        draw_box(cr, on ? color_alpha(c, 0.18f) : (Color){0}, px(6), px(1), on ? c : T.border);
+        draw_box((RectF){cr.x + px(9), cr.y + px(9), px(12), px(12)}, on ? c : (Color){0}, px(6),
+                 px(1), on ? c : T.faint);
+        draw_text(F_UI, CS(events[e]), cr.x + px(28), cr.y + px(6), on ? T.text : T.dim);
+        if (ui_click(cr)) g.review_event = e;
+        cx += cw + px(8);
+    }
+    if (own)
+        draw_text(F_SMALL, S("Your own pull request: comments only."), cx + px(4), y + px(8),
+                  T.faint);
+    y += px(46);
+    bool empty = !drafts->len && !str_trim(te_str(&g.review_body)).len &&
+                 g.review_event != HOST_REVIEW_APPROVE;
+    f32 bx = x;
+    bool hit = ui_button(&bx, y, "Submit review", KEY_ENTER, MOD_CMD,
+                         stale || empty ? BTN_PLAIN : BTN_PRIMARY);
+    if (ui_button(&bx, y, "Cancel", 0, 0, BTN_GHOST)) {
+        overlay_close();
+        return;
+    }
+    if (empty) draw_text(F_SMALL, S("Nothing to submit yet."), bx + px(4), y + px(6), T.faint);
+    if ((hit || send) && !stale && !empty) {
+        OutEntry *e = outbox_add(OUT_REVIEW, it);
+        free(e->body);
+        e->body = strdup(str_cstr(g.frame, str_trim(te_str(&g.review_body))));
+        free(e->commit);
+        e->commit = strdup(str_cstr(g.frame, it->d->head_sha));
+        e->event = g.review_event;
+        e->draft_count = (u32)drafts->len;
+        if (e->draft_count) {
+            e->drafts = calloc(e->draft_count, sizeof *e->drafts);
+            ASSERT(e->drafts);
+            for (u32 i = 0; i < e->draft_count; i++) {
+                const Draft *dr = &drafts->items[i];
+                e->drafts[i] = (OutDraft){.path = strdup(dr->path),
+                                          .body = strdup(dr->body),
+                                          .line = dr->line,
+                                          .start_line = dr->start_line,
+                                          .left = dr->left};
+            }
+        }
+        outbox_push(e);
+        while (drafts->len) draft_remove(it, drafts->items[0].id);
+        te_set(&g.review_body, S(""));
+        overlay_close();
+        ui_toast("Review submitted in the background");
+    }
+}

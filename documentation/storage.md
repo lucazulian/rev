@@ -1,0 +1,56 @@
+# Data on disk
+
+Everything Rev keeps is in one folder. Nothing is stored on any server but GitHub's.
+
+| System | Folder |
+| --- | --- |
+| macOS | `~/Library/Application Support/Rev` |
+| Linux | `$XDG_DATA_HOME/rev`, else `~/.local/share/rev` |
+| Any | The value of `REV_DATA_DIR`, when set |
+
+Settings > About shows the folder in use.
+
+## What is in it
+
+| Path | What it holds |
+| --- | --- |
+| `settings.json` | The settings, inbox groups, recent repositories. See [settings.md](settings.md) |
+| `token` | The personal access token, when you pasted one. Readable by you only. Absent when Rev uses the GitHub CLI |
+| `inbox.json` | The items of the inbox: which are in it, marked later, when each was marked Done and at which commit |
+| `outbox.json` | What is waiting to be sent to GitHub. See [sync.md](sync.md) |
+| `cache/<owner>_<repo>_<number>.json` | A pull request or issue as GitHub last described it: the discussion, threads, checks |
+| `repos/<owner>/<repo>.git` | The copy of a repository: a bare clone. See [repositories.md](repositories.md) |
+| `review/<id>.json` | What you marked as reviewed, one file per pull request, per commit page, and per local worktree and branch |
+| `drafts/` | Draft review comments, one file per pull request |
+| `threads/<id>.json` | The comments of a local review, one file per worktree. Beside it, while an agent listens, `<id>.json.agent` |
+| `ipc/` | The running application's process id, and requests from `rev review` waiting to be picked up |
+
+The files are JSON, written whole and replaced atomically.
+
+## Using it
+
+### Freeing space
+
+The copies of repositories are by far the largest part. Remove them one by one in Settings >
+Storage, or delete `repos/` while Rev is closed. They are cloned again when needed.
+
+`cache/` can be deleted too; it is fetched again.
+
+### Moving to another computer
+
+Copy `settings.json` for your groups and rules. Copy `review/`, `drafts/` and `threads/` to
+keep your progress, drafts and local comments; `threads/` and the local part of `review/` are
+tied to the path of each worktree, so they only match when the repositories are at the same
+paths.
+
+### Starting over
+
+Close Rev and delete the folder. At the next start Rev asks to connect again.
+
+## Limits
+
+- Nothing is encrypted. The token file is protected by its permissions only; prefer the GitHub
+  CLI, which keeps its token in the system's keychain.
+- The folder is not meant to be shared between two running copies of Rev, or synced between
+  machines while Rev runs.
+- Reviewed marks of a deleted branch or a closed pull request are not cleaned up.

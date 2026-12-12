@@ -1,0 +1,367 @@
+// inbox: the items that need attention, in their groups, with a preview pane.
+#include "app/app.h"
+
+#include <ctype.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+void item_icon(const Item *it, Icon *icon, Color *color) {
+    ItemState st = it->d ? it->d->state : ST_OPEN;
+    if (it->kind == IT_PULL) {
+        *icon = st == ST_MERGED   ? IC_MERGED
+                : st == ST_CLOSED ? IC_PULL_CLOSED
+                : st == ST_DRAFT  ? IC_DRAFT
+                                  : IC_PULL;
+    } else {
+        *icon = st == ST_CLOSED ? IC_ISSUE_CLOSED : IC_ISSUE;
+    }
+    *color = st == ST_MERGED   ? T.purple
+             : st == ST_CLOSED ? T.red
+             : st == ST_DRAFT  ? T.dim
+                               : T.green;
+    if (it->kind == IT_ISSUE && st == ST_CLOSED) *color = T.purple;
+}
+
+static i64 item_time(const Item *it) {
+    i64 t = it->notif_time;
+    if (it->d && it->d->updated > t) t = it->d->updated;
+    return t;
+}
+
+static int item_cmp(const void *x, const void *y) {
+    const Item *a = *(Item *const *)x, *b = *(Item *const *)y;
+    u32 ga = item_group(a), gb = item_group(b);
+    if (ga != gb) return ga < gb ? -1 : 1;
+    // Marked for later: at the end of the group.
+    if (a->later != b->later) return a->later ? 1 : -1;
+    i64 ta = a->later ? -a->later_at : item_time(a), tb = b->later ? -b->later_at : item_time(b);
+    if (ta != tb) return ta > tb ? -1 : 1;
+    return a->number < b->number ? -1 : a->number > b->number;
+}
+
+static void open_new_changes(Item *it) {
+    Page *p = page_new(PG_ITEM);
+    snprintf(p->owner, sizeof p->owner, "%s", it->owner);
+    snprintf(p->repo, sizeof p->repo, "%s", it->repo);
+    p->number = it->number;
+    p->section = SEC_CHANGES;
+    if (it->done_sha[0] && it->d && !str_eq(CS(it->done_sha), it->d->head_sha)) {
+        snprintf(p->range_old, sizeof p->range_old, "%s", it->done_sha);
+        copy_str(p->range_new, sizeof p->range_new, it->d->head_sha);
+        snprintf(p->range_title, sizeof p->range_title, "New changes since you marked this Done");
+    }
+    nav_to(p, true);
+}
+
+// Whether the item's "owner/repo" holds the text, whatever the case of the letters.
+static bool repo_matches(const Item *it, Str want) {
+    if (!want.len) return true;
+    const char *name = fmt("%s/%s", it->owner, it->repo);
+    usize len = strlen(name);
+    for (usize i = 0; i + want.len <= len; i++) {
+        usize k = 0;
+        while (k < want.len && tolower((u8)name[i + k]) == tolower((u8)want.ptr[k])) k++;
+        if (k == want.len) return true;
+    }
+    return false;
+}
+
+void inbox_filter_open(void) {
+    g.inbox_filter_open = true;
+    ui_focus(ui_id("inbox-filter", 0));
+}
+
+void inbox_view(RectF r) {
+    // What is kept on disk is read a few items at a time, so the first frame comes at once.
+    u32 loaded = 0;
+    for (usize i = 0; i < g.items.len; i++) {
+        Item *it = g.items.items[i];
+        if (!it->in_inbox || it->d) continue;
+        if (!it->cache_tried && loaded < 6) {
+            it->cache_tried = true;
+            sync_item_cached(it);
+            loaded++;
+            g.dirty = true;
+        } else if (it->cache_tried && !it->loading && !it->error[0]) {
+            sync_item(it);
+        }
+    }
+
+    Item **items = arena_alloc_n(g.frame, Item *, g.items.len + 1);
+    u32 n = 0, total = 0;
+    Str want = g.inbox_filter_open ? str_trim(te_str(&g.inbox_filter)) : S("");
+    for (usize i = 0; i < g.items.len; i++) {
+        Item *it = g.items.items[i];
+        if (!it->in_inbox) continue;
+        total++;
+        if (repo_matches(it, want)) items[n++] = it;
+    }
+    qsort(items, n, sizeof *items, item_cmp);
+    if (g.inbox_cursor >= n) g.inbox_cursor = n ? n - 1 : 0;
+    Item *sel = n ? items[g.inbox_cursor] : NULL;
+
+    bool preview = g.settings.preview && r.w > px(760);
+    f32 list_w = preview ? MAX(px(400), roundf(r.w * 0.42f)) : r.w;
+    RectF list = {r.x, r.y, list_w, r.h};
+    RectF pane = {r.x + list_w, r.y, r.w - list_w, r.h};
+    f32 row_h = px(50), head_h = px(34);
+
+    // Keys.
+    bool list_focus = !g.inbox_pane_focus || !preview;
+    if (ui_key('s', 0)) {
+        g.settings.preview = !g.settings.preview;
+        settings_save();
+    }
+    if (preview && ui_key('w', 0)) g.inbox_pane_focus = !g.inbox_pane_focus;
+    bool moved = false;
+    if (list_focus && n) {
+        if (ui_key('j', 0) || ui_key(KEY_DOWN, 0)) {
+            if (g.inbox_cursor + 1 < n) g.inbox_cursor++;
+            moved = true;
+        }
+        if (ui_key('k', 0) || ui_key(KEY_UP, 0)) {
+            if (g.inbox_cursor > 0) g.inbox_cursor--;
+            moved = true;
+        }
+        u32 page_rows = MAX(1, (u32)(r.h / row_h));
+        u32 first_vis = (u32)(g.inbox_scroll / row_h);
+        if (ui_key('k', MOD_CTRL)) g.inbox_cursor = MIN(first_vis, n - 1), moved = true;
+        if (ui_key('m', MOD_CTRL))
+            g.inbox_cursor = MIN(first_vis + page_rows / 2, n - 1), moved = true;
+        if (ui_key('j', MOD_CTRL))
+            g.inbox_cursor = MIN(first_vis + page_rows - 2, n - 1), moved = true;
+        if (ui_key('d', MOD_CTRL))
+            g.inbox_cursor = MIN(g.inbox_cursor + page_rows / 2, n - 1), moved = true;
+        if (ui_key('u', MOD_CTRL))
+            g.inbox_cursor = g.inbox_cursor > page_rows / 2 ? g.inbox_cursor - page_rows / 2 : 0,
+            moved = true;
+        if (moved) g.preview_scroll = 0;
+        sel = items[g.inbox_cursor];
+    }
+    if (sel) {
+        if (ui_key(KEY_ENTER, 0) || ui_key(KEY_ENTER, MOD_CMD))
+            nav_item(sel->owner, sel->repo, sel->number, sel->kind, SEC_DISCUSSION, true);
+        else if (sel->kind == IT_PULL && ui_key('c', 0))
+            nav_item(sel->owner, sel->repo, sel->number, sel->kind, SEC_CHANGES, true);
+        else if (ui_key('d', MOD_SHIFT)) {
+            item_done(sel);
+            ui_toast("Done");
+            return;
+        } else if (ui_key('l', MOD_SHIFT)) {
+            item_later(sel);
+            ui_toast(sel->later ? "Saved for later" : "Back in the inbox");
+            return;
+        } else if (ui_key('m', 0)) {
+            g.overlay = OV_ITEM_MENU;
+            g.menu_item = sel;
+            g.menu_x = list.x + list_w - px(230);
+            g.menu_y = list.y + px(60);
+        }
+    }
+
+    // The filter: a field above the list, which then holds only the repositories it names.
+    if (ui_key('f', 0)) inbox_filter_open();
+    if (g.inbox_filter_open) {
+        f32 bar_h = px(44);
+        f32 bx = list.x + list.w - px(12) - ui_button_w("Clear", KEY_ESCAPE, 0);
+        f32 field_w = bx - px(8) - (list.x + px(12));
+        f32 t = bx;
+        bool clear = ui_button(&t, list.y + px(8), "Clear", KEY_ESCAPE, 0, BTN_PLAIN);
+        u64 id = ui_id("inbox-filter", 0);
+        usize before = g.inbox_filter.buf.len;
+        // Enter gives the keys back to the list.
+        if (te_field(&g.inbox_filter, id, (RectF){list.x + px(12), list.y + px(7), field_w, px(30)},
+                     "Filter by repository: owner/repo, or a part of it", false))
+            ui_focus(0);
+        if (g.inbox_filter.buf.len != before) {
+            g.inbox_cursor = 0;
+            g.inbox_scroll = g.preview_scroll = 0;
+        }
+        if (want.len) {
+            Str count = CS(fmt("%u of %u", n, total));
+            draw_text(F_SMALL, count, bx - px(18) - text_w(F_SMALL, count), list.y + px(15),
+                      T.faint);
+        }
+        if (clear) {
+            g.inbox_filter_open = false;
+            te_set(&g.inbox_filter, S(""));
+            g.inbox_cursor = 0;
+            g.inbox_scroll = 0;
+            return;
+        }
+        list.y += bar_h, list.h -= bar_h;
+    }
+
+    // The list.
+    clip_push(list);
+    f32 y = list.y - g.inbox_scroll;
+    f32 content_top = y;
+    u32 group = UINT32_MAX;
+    f32 cursor_y = 0;
+    if (!n) {
+        f32 cy = list.y + list.h * 0.35f;
+        draw_icon(IC_CHECK, list.x + list.w / 2 - px(16), cy, px(32), T.green);
+        Str msg = g.syncing ? S("Checking GitHub\xe2\x80\xa6") : S("All caught up");
+        Str sub = S("Pull requests and issues that need you will show here.");
+        if (want.len && total) {
+            msg = S("Nothing matches");
+            sub = S("No item of the inbox is in a repository with that name.");
+        }
+        draw_text_bold(F_BIG, msg, list.x + (list.w - text_w(F_BIG, msg)) / 2, cy + px(44), T.text);
+        draw_text(F_UI, sub, list.x + (list.w - text_w(F_UI, sub)) / 2, cy + px(74), T.dim);
+    }
+    for (u32 i = 0; i < n; i++) {
+        Item *it = items[i];
+        u32 gi = item_group(it);
+        if (gi != group) {
+            group = gi;
+            u32 count = 0;
+            for (u32 k = i; k < n && item_group(items[k]) == gi; k++) count++;
+            if (clip_visible(y, head_h)) {
+                f32 tx = draw_text_bold(F_SMALL, CS(g.settings.groups[gi].name), list.x + px(18),
+                                        y + px(14), T.dim);
+                draw_text(F_SMALL, CS(fmt("%u", count)), tx + px(8), y + px(14), T.faint);
+            }
+            y += head_h;
+        }
+        RectF row = {list.x + px(8), y, list.w - px(16), row_h - px(2)};
+        if (i == g.inbox_cursor) cursor_y = y;
+        if (clip_visible(y, row_h)) {
+            bool active = i == g.inbox_cursor, hover = ui_hover(row);
+            if (active)
+                draw_box(row, T.sel, px(8), list_focus ? px(1) : 0, T.accent);
+            else if (hover)
+                draw_box(row, T.hover, px(8), 0, T.hover);
+            Color dim = it->later ? T.faint : T.dim, text = it->later ? T.dim : T.text;
+            Icon icon;
+            Color ic;
+            item_icon(it, &icon, &ic);
+            bool is_new = it->unread || (it->d && (it->d->new_count || it->d->new_commits));
+            if (is_new && !it->later)
+                draw_box((RectF){row.x + px(3), row.y + px(21), px(6), px(6)}, T.blue, px(3), 0,
+                         T.blue);
+            draw_icon(icon, row.x + px(14), row.y + px(8), px(16), it->later ? T.faint : ic);
+            f32 right = row.x + row.w - px(10);
+            const char *when = time_ago(item_time(it));
+            f32 ww = text_w(F_SMALL, CS(when));
+            draw_text(F_SMALL, CS(when), right - ww, row.y + px(8), dim);
+            f32 tx = row.x + px(38);
+            Str title = CS(it->d ? str_cstr(g.frame, it->d->title) : it->title);
+            draw_text_style(F_UI, text_fit(F_UI, title, right - ww - px(10) - tx), tx,
+                            row.y + px(6), text, is_new && !it->later ? FONT_BOLD : FONT_REGULAR);
+            // The second line: where it is, and what is new in it.
+            f32 sx = draw_text(F_SMALL, CS(fmt("%s/%s #%u", it->owner, it->repo, it->number)), tx,
+                               row.y + px(27), dim);
+            f32 ix = right;
+            if (it->later) {
+                ix -= px(16);
+                draw_icon(IC_CLOCK, ix, row.y + px(27), px(14), T.faint);
+                ui_tip((RectF){ix, row.y + px(25), px(16), px(18)}, "Saved for later");
+            }
+            if (it->d) {
+                if (it->d->new_commits && it->kind == IT_PULL) {
+                    ix -= px(20);
+                    RectF dr = {ix - px(2), row.y + px(24), px(20), px(20)};
+                    if (ui_hover(dr)) draw_box(dr, T.border, px(4), 0, T.border);
+                    draw_icon(IC_DIFF, ix, row.y + px(26), px(15), T.blue);
+                    ui_tip(dr, "New changes since you marked this Done");
+                    if (ui_click(dr)) {
+                        open_new_changes(it);
+                        clip_pop();
+                        return;
+                    }
+                }
+                if (it->d->new_count) {
+                    const char *num = fmt("%u", it->d->new_count);
+                    ix -= text_w(F_SMALL, CS(num)) + px(4);
+                    draw_text(F_SMALL, CS(num), ix, row.y + px(27), T.blue);
+                    ix -= px(17);
+                    draw_icon(IC_COMMENT, ix, row.y + px(27), px(14), T.blue);
+                    ix -= px(6);
+                }
+            }
+            u8 pings = 0;
+            if (item_is_new_ping(it)) pings = 1;
+            if (it->d && (it->d->new_review_request || it->d->review_requested) &&
+                it->kind == IT_PULL) {
+                ix -= px(18);
+                draw_icon(IC_EYE, ix, row.y + px(27), px(14),
+                          it->d->new_review_request || pings ? T.yellow : dim);
+                ui_tip((RectF){ix, row.y + px(25), px(16), px(18)}, "Your review is requested");
+            } else if (strcmp(it->reason, "review_requested") == 0) {
+                ix -= px(18);
+                draw_icon(IC_EYE, ix, row.y + px(27), px(14), it->unread ? T.yellow : dim);
+            }
+            if ((it->d && it->d->mentions_me) || strcmp(it->reason, "mention") == 0) {
+                ix -= px(18);
+                bool fresh = (it->d && it->d->new_mention) ||
+                             (it->unread && strcmp(it->reason, "mention") == 0);
+                draw_icon(IC_MENTION, ix, row.y + px(27), px(14), fresh ? T.yellow : dim);
+                ui_tip((RectF){ix, row.y + px(25), px(16), px(18)}, "You were mentioned");
+            }
+            UNUSED(sx);
+            if (it->loading)
+                draw_text(F_SMALL, S("\xe2\x80\xa6"), row.x + px(24), row.y + px(27), T.faint);
+            if (ui_click(row)) {
+                g.inbox_cursor = i;
+                g.inbox_pane_focus = false;
+                g.preview_scroll = 0;
+                if (g.ev.clicks >= 2 || nav_new_tab_click() || !preview) {
+                    nav_item(it->owner, it->repo, it->number, it->kind, SEC_DISCUSSION, true);
+                    clip_pop();
+                    return;
+                }
+            }
+        }
+        y += row_h;
+    }
+    f32 content_h = y - content_top + px(60);
+    if (moved) {
+        // The cursor stays in sight.
+        f32 cy = cursor_y + g.inbox_scroll - list.y;
+        if (cy < g.inbox_scroll + head_h) g.inbox_scroll = MAX(0, cy - head_h);
+        if (cy + row_h > g.inbox_scroll + list.h) g.inbox_scroll = cy + row_h - list.h + px(8);
+    }
+    ui_scroll(list, content_h, &g.inbox_scroll);
+    ui_scrollbar(list, content_h, g.inbox_scroll);
+    clip_pop();
+
+    if (!preview) return;
+    draw_rect((RectF){pane.x, pane.y, MAX(1, px(1)), pane.h}, T.border);
+    pane.x += 1, pane.w -= 1;
+    if (!sel) return;
+    // The preview: the item's discussion, with what can be done to it.
+    f32 hx = pane.x + px(20), hy = pane.y + px(14);
+    f32 bx = pane.x + pane.w - px(14);
+    bx -= ui_button_w("Open", KEY_ENTER, 0);
+    f32 t = bx;
+    if (ui_button(&t, hy - px(2), "Open", KEY_ENTER, 0, BTN_PLAIN))
+        nav_item(sel->owner, sel->repo, sel->number, sel->kind, SEC_DISCUSSION, true);
+    bx -= ui_button_w("Later", 'l', MOD_SHIFT) + px(6);
+    t = bx;
+    if (ui_button(&t, hy - px(2), sel->later ? "Unmark" : "Later", 'l', MOD_SHIFT, BTN_PLAIN)) {
+        item_later(sel);
+        return;
+    }
+    bx -= ui_button_w("Done", 'd', MOD_SHIFT) + px(6);
+    t = bx;
+    if (ui_button(&t, hy - px(2), "Done", 'd', MOD_SHIFT, BTN_PRIMARY)) {
+        item_done(sel);
+        return;
+    }
+    Icon icon;
+    Color ic;
+    item_icon(sel, &icon, &ic);
+    draw_icon(icon, hx, hy + px(2), px(18), ic);
+    Str title = CS(sel->d ? str_cstr(g.frame, sel->d->title) : sel->title);
+    draw_text_bold(F_UI, text_fit(F_UI, title, bx - hx - px(40)), hx + px(26), hy + px(2), T.text);
+    draw_text(F_SMALL, CS(fmt("%s/%s #%u", sel->owner, sel->repo, sel->number)), hx + px(26),
+              hy + px(22), T.dim);
+    f32 head = px(52);
+    draw_rect((RectF){pane.x, pane.y + head, pane.w, MAX(1, px(1))}, T.border);
+    RectF body = {pane.x, pane.y + head + 1, pane.w, pane.h - head - 1};
+    if (g.inbox_pane_focus) draw_rect((RectF){pane.x, body.y, px(2), body.h}, T.accent);
+    discussion_view(sel, body, &g.preview_scroll, &g.preview_h, &g.preview_reply, NULL,
+                    g.inbox_pane_focus);
+}

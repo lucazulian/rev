@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""A small stand-in for the GitHub API, for testing Rev without an account.
+
+Usage: fake_github.py <fixture dir> [port]
+Serves one repository, acme/widgets, with a pull request (#7), an issue (#3) and
+notifications for both. Every change asked for is written to <fixture>/requests.log.
+"""
+import json, subprocess, sys, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+FIX = sys.argv[1]
+PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 8765
+GIT = FIX + "/remotes/acme/widgets.git"
+ME = "tester"
+
+
+def git(*args):
+    return subprocess.check_output(["git", "-C", GIT] + list(args), text=True).strip()
+
+
+HEAD = git("rev-parse", "refs/pull/7/head")
+BASE = git("rev-parse", "refs/heads/main")
+COMMITS = git("rev-list", "--reverse", BASE + ".." + HEAD).split()
+
+
+def iso(ago):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - ago))
+
+
+H, D = 3600, 86400
+user = lambda login: {"login": login, "id": abs(hash(login)) % 100000}
+REPO = {"id": 1, "name": "widgets", "full_name": "acme/widgets", "private": False, "size": 120,
+        "default_branch": "main", "allow_squash_merge": True, "allow_merge_commit": True,
+        "allow_rebase_merge": False, "permissions": {"push": True, "pull": True},
+        "html_url": "https://github.com/acme/widgets"}
+
+state = {
+    "next_id": 9000,
+    "notifications": {"101": True, "102": True},
+    "pull_state": "open", "merged": False, "issue_state": "open",
+    "issue_comments": {
+        7: [{"id": 501, "user": user("grace"), "created_at": iso(20 * H),
+             "body": "Could @tester take a look? The `strdup` needs a matching `free`."}],
+        3: [{"id": 601, "user": user("linus"), "created_at": iso(2 * D),
+             "body": "I can reproduce this on Linux.\n\n```\n$ ./widgets\ngear: -3\n```"},
+            {"id": 602, "user": user("grace"), "created_at": iso(5 * H),
+             "body": "@tester do you know where the sign is lost?"}],
+    },
+    "review_comments": [
+        {"id": 701, "pull_request_review_id": 801, "user": user("linus"), "path": "src/widget.c",
+         "line": 11, "original_line": 11, "side": "RIGHT", "commit_id": HEAD,
+         "original_commit_id": HEAD, "created_at": iso(18 * H),
+         "diff_hunk": "@@ -7,7 +8,8 @@\n Widget *widget_new(const char *name, int size) {\n     Widget *w = malloc(sizeof *w);\n-    w->name = name;\n+    if (!w) return NULL;\n+    w->name = strdup(name);",
+         "body": "`strdup` can fail too: check its result."},
+        {"id": 702, "pull_request_review_id": 801, "user": user("grace"), "path": "src/widget.c",
+         "line": 11, "original_line": 11, "side": "RIGHT", "commit_id": HEAD,
+         "original_commit_id": HEAD, "in_reply_to_id": 701, "created_at": iso(17 * H),
+         "diff_hunk": "@@ -7,7 +8,8 @@", "body": "Good point, will do."},
+        {"id": 703, "pull_request_review_id": 801, "user": user("linus"), "path": "src/widget.c",
+         "line": 24, "original_line": 24, "side": "RIGHT", "commit_id": HEAD,
+         "original_commit_id": HEAD, "created_at": iso(18 * H),
+         "diff_hunk": "@@ -18,6 +20,11 @@\n+void widget_scale(Widget *w, int factor) {\n+    w->size = w->size * factor;",
+         "body": "This can overflow for large factors."},
+    ],
+    "reviews": [{"id": 801, "user": user("linus"), "state": "CHANGES_REQUESTED",
+                 "submitted_at": iso(18 * H), "commit_id": HEAD,
+                 "body": "Two things to look at before this goes in."}],
+    "resolved": {"703": True},
+}
+
+
+def issue_json(n):
+    if n == 7:
+        return {"number": 7, "title": "Own the widget's name and add scaling", "user": user("grace"),
+                "state": state["pull_state"], "node_id": "PR_7", "created_at": iso(D),
+                "updated_at": iso(H), "comments": len(state["issue_comments"][7]),
+                "labels": [{"name": "enhancement"}], "html_url": "https://github.com/acme/widgets/pull/7",
+                "pull_request": {"url": "x"}, "draft": False,
+                "body": "The widget now **owns** its name, and there is `widget_scale`.\n\n- [x] copy the name\n- [x] free it\n- [ ] tests"}
+    if n == 3:
+        return {"number": 3, "title": "Negative sizes print garbage", "user": user("linus"),
+                "state": state["issue_state"], "node_id": "I_3", "created_at": iso(3 * D),
+                "updated_at": iso(5 * H), "comments": len(state["issue_comments"][3]),
+                "labels": [{"name": "bug"}], "html_url": "https://github.com/acme/widgets/issues/3",
+                "body": "Creating a widget with a negative size prints a wrong area.\n\n1. `widget_new(\"gear\", -3)`\n2. print it"}
+    return None
+
+
+def pull_json():
+    return {"number": 7, "node_id": "PR_7", "state": state["pull_state"], "merged": state["merged"],
+            "draft": False, "title": issue_json(7)["title"], "user": user("grace"),
+            "head": {"ref": "feature/scale", "sha": HEAD, "repo": {"full_name": "acme/widgets"}},
+            "base": {"ref": "main", "sha": BASE, "repo": {"full_name": "acme/widgets"}},
+            "mergeable": True, "mergeable_state": "blocked", "additions": 14, "deletions": 2,
+            "changed_files": 4, "requested_reviewers": [user(ME)], "requested_teams": [],
+            "created_at": iso(D), "updated_at": iso(H), "html_url": "https://github.com/acme/widgets/pull/7"}
+
+
+def timeline(n):
+    out = []
+    if n == 7:
+        for sha in COMMITS:
+            msg = git("log", "-1", "--format=%B", sha)
+            out.append({"event": "committed", "sha": sha, "message": msg,
+                        "author": {"name": "Ada Lovelace", "date": iso(22 * H)}})
+        out.append({"event": "review_requested", "actor": user("grace"),
+                    "requested_reviewer": user(ME), "created_at": iso(21 * H)})
+        out.append({"event": "labeled", "actor": user("grace"), "label": {"name": "enhancement"},
+                    "created_at": iso(21 * H)})
+        for r in state["reviews"]:
+            out.append(dict(r, event="reviewed"))
+    for c in state["issue_comments"].get(n, []):
+        out.append(dict(c, event="commented", actor=c["user"]))
+    out.sort(key=lambda e: e.get("created_at") or e.get("submitted_at") or (e.get("author") or {}).get("date", ""))
+    return out
+
+
+def log(method, path, body):
+    with open(FIX + "/requests.log", "a") as f:
+        f.write("%s %s %s\n" % (method, path, json.dumps(body)))
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send(self, code, obj):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n else b""
+        try:
+            return json.loads(raw) if raw else {}
+        except ValueError:
+            return {}
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        p, q = u.path.rstrip("/"), parse_qs(u.query)
+        page = int(q.get("page", ["1"])[0])
+        parts = p.split("/")[1:]
+        if p == "/user":
+            return self.send(200, user(ME))
+        if p == "/notifications":
+            if page > 1:
+                return self.send(200, [])
+            out = []
+            if state["notifications"].get("101"):
+                out.append({"id": "101", "reason": "review_requested", "unread": True,
+                            "updated_at": iso(H), "last_read_at": None,
+                            "subject": {"title": issue_json(7)["title"], "type": "PullRequest",
+                                        "url": "https://api.github.com/repos/acme/widgets/pulls/7"},
+                            "repository": {"full_name": "acme/widgets"}})
+            if state["notifications"].get("102"):
+                out.append({"id": "102", "reason": "mention", "unread": True,
+                            "updated_at": iso(5 * H), "last_read_at": None,
+                            "subject": {"title": issue_json(3)["title"], "type": "Issue",
+                                        "url": "https://api.github.com/repos/acme/widgets/issues/3"},
+                            "repository": {"full_name": "acme/widgets"}})
+            return self.send(200, out)
+        if p == "/search/issues":
+            return self.send(200, {"total_count": 0, "items": []})
+        if parts[:3] == ["repos", "acme", "widgets"]:
+            rest = parts[3:]
+            if not rest:
+                return self.send(200, REPO)
+            if page > 1:
+                return self.send(200, [])
+            if rest == ["pulls"]:
+                return self.send(200, [dict(pull_json(), comments=1)] if state["pull_state"] == "open" else [])
+            if rest == ["issues"]:
+                return self.send(200, [i for i in (issue_json(7), issue_json(3)) if i["state"] == "open"])
+            if rest[0] == "issues" and len(rest) == 2:
+                i = issue_json(int(rest[1]))
+                return self.send(200, i) if i else self.send(404, {"message": "Not Found"})
+            if rest[0] == "issues" and rest[2:] == ["timeline"]:
+                return self.send(200, timeline(int(rest[1])))
+            if rest[:2] == ["pulls", "7"]:
+                if len(rest) == 2:
+                    return self.send(200, pull_json())
+                if rest[2] == "comments":
+                    return self.send(200, state["review_comments"])
+                if rest[2] == "reviews":
+                    return self.send(200, state["reviews"])
+                if rest[2] == "commits":
+                    return self.send(200, [{"sha": s, "commit": {
+                        "message": git("log", "-1", "--format=%B", s),
+                        "author": {"name": "Ada Lovelace", "date": iso(22 * H)}}} for s in COMMITS])
+            if rest[0] == "commits" and rest[-1] == "check-runs":
+                return self.send(200, {"total_count": 3, "check_runs": [
+                    {"name": "build", "status": "completed", "conclusion": "success", "html_url": "https://example.com/1"},
+                    {"name": "test (linux)", "status": "completed", "conclusion": "failure", "html_url": "https://example.com/2"},
+                    {"name": "lint", "status": "in_progress", "conclusion": None, "html_url": "https://example.com/3"}]})
+        self.send(404, {"message": "Not Found"})
+
+    def change(self, method):
+        u = urlparse(self.path)
+        p = u.path.rstrip("/")
+        b = self.body()
+        log(method, p, b)
+        parts = p.split("/")[1:]
+        if p == "/graphql":
+            query = b.get("query", "")
+            if "reviewThreads" in query:
+                firsts = [c for c in state["review_comments"] if not c.get("in_reply_to_id")]
+                nodes = [{"id": "T_%d" % c["id"], "isResolved": bool(state["resolved"].get(str(c["id"]))),
+                          "comments": {"nodes": [{"databaseId": c["id"]}]}} for c in firsts]
+                return self.send(200, {"data": {"repository": {"pullRequest": {"reviewThreads": {
+                    "nodes": nodes, "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}})
+            tid = str((b.get("variables") or {}).get("id", "")).replace("T_", "")
+            if "unresolveReviewThread" in query:
+                state["resolved"][tid] = False
+            elif "resolveReviewThread" in query:
+                state["resolved"][tid] = True
+            return self.send(200, {"data": {"ok": {"thread": {"id": "T_" + tid}}}})
+        if parts[:2] == ["notifications", "threads"]:
+            state["notifications"][parts[2]] = False
+            return self.send(204, {})
+        if parts[:3] == ["repos", "acme", "widgets"]:
+            rest = parts[3:]
+            state["next_id"] += 1
+            nid = state["next_id"]
+            if rest[0] == "issues" and rest[2:] == ["comments"]:
+                c = {"id": nid, "user": user(ME), "created_at": iso(0), "body": b.get("body", "")}
+                state["issue_comments"].setdefault(int(rest[1]), []).append(c)
+                return self.send(201, c)
+            if rest[0] == "issues" and len(rest) == 2 and method == "PATCH":
+                key = "pull_state" if rest[1] == "7" else "issue_state"
+                state[key] = b.get("state", state[key])
+                return self.send(200, issue_json(int(rest[1])))
+            if rest[:2] == ["pulls", "7"] and rest[2:3] == ["comments"] and rest[-1] == "replies":
+                parent = next((c for c in state["review_comments"] if c["id"] == int(rest[3])), None)
+                if not parent:
+                    return self.send(404, {"message": "Not Found"})
+                c = dict(parent, id=nid, user=user(ME), body=b.get("body", ""), created_at=iso(0),
+                         in_reply_to_id=parent.get("in_reply_to_id") or parent["id"])
+                state["review_comments"].append(c)
+                return self.send(201, c)
+            if rest == ["pulls", "7", "reviews"]:
+                ev = {"APPROVE": "APPROVED", "REQUEST_CHANGES": "CHANGES_REQUESTED"}.get(b.get("event"), "COMMENTED")
+                r = {"id": nid, "user": user(ME), "state": ev, "submitted_at": iso(0),
+                     "commit_id": HEAD, "body": b.get("body", "")}
+                state["reviews"].append(r)
+                for i, c in enumerate(b.get("comments") or []):
+                    state["review_comments"].append({
+                        "id": nid * 10 + i, "pull_request_review_id": nid, "user": user(ME),
+                        "path": c.get("path"), "line": c.get("line"), "original_line": c.get("line"),
+                        "start_line": c.get("start_line"), "side": c.get("side", "RIGHT"),
+                        "commit_id": HEAD, "original_commit_id": HEAD, "created_at": iso(0),
+                        "diff_hunk": "@@", "body": c.get("body", "")})
+                return self.send(200, r)
+            if rest == ["pulls", "7", "merge"]:
+                state["pull_state"], state["merged"] = "closed", True
+                return self.send(200, {"merged": True, "sha": HEAD})
+        self.send(404, {"message": "Not Found"})
+
+    def do_POST(self):
+        self.change("POST")
+
+    def do_PUT(self):
+        self.change("PUT")
+
+    def do_PATCH(self):
+        self.change("PATCH")
+
+    def do_DELETE(self):
+        self.change("DELETE")
+
+
+if __name__ == "__main__":
+    print("fake GitHub on http://127.0.0.1:%d (repository acme/widgets)" % PORT, flush=True)
+    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

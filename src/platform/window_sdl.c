@@ -1,0 +1,857 @@
+#include "platform/window_internal.h"
+
+#include "base/png.h"
+#include "platform/os.h"
+
+#include <SDL3/SDL.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+struct Window {
+    SDL_Window *sdl;
+#ifdef REV_METAL
+    SDL_MetalView metal;
+#else
+    SDL_GLContext gl;
+#endif
+    u32 wake_event;
+    u32 timer_event;
+    u32 action_event, open_event; // data1: a string to free
+    f32 scale;
+    SDL_Cursor *cursors[MOUSE_CURSOR_COUNT]; // made when first asked for
+    MouseCursor cursor;
+    bool hidden;
+    SDL_AudioStream *audio; // the microphone, while voice input records
+    WindowRedraw live_redraw; // see window_set_live_redraw
+    void *live_redraw_user;
+    bool in_live_redraw;
+};
+
+static u32 g_action_event;
+
+#ifdef __APPLE__
+// SDL does not say which device a wheel event came from, and the distance
+// alone cannot tell: a trackpad moving exactly ten points looks like one notch
+// of a wheel. The system knows, and is asked while the event is being queued.
+static bool g_wheel_precise;
+
+static bool SDLCALL wheel_watch(void *userdata, SDL_Event *e) {
+    UNUSED(userdata);
+    if (e->type == SDL_EVENT_MOUSE_WHEEL) g_wheel_precise = cocoa_scroll_is_precise();
+    return true;
+}
+#endif
+
+static u32 translate_mods(SDL_Keymod m) {
+    u32 mods = 0;
+    if (m & SDL_KMOD_SHIFT) mods |= MOD_SHIFT;
+    if (m & SDL_KMOD_CTRL) mods |= MOD_CTRL;
+    if (m & SDL_KMOD_ALT) mods |= MOD_ALT;
+    if (m & SDL_KMOD_GUI) mods |= MOD_SUPER;
+    return mods;
+}
+
+static u32 translate_key(SDL_Keycode k) {
+    switch (k) {
+    case SDLK_BACKSPACE:
+        return KEY_BACKSPACE;
+    case SDLK_TAB:
+        return KEY_TAB;
+    case SDLK_RETURN:
+        return KEY_ENTER;
+    case SDLK_ESCAPE:
+        return KEY_ESCAPE;
+    case SDLK_DELETE:
+        return KEY_DELETE;
+    case SDLK_LEFT:
+        return KEY_LEFT;
+    case SDLK_RIGHT:
+        return KEY_RIGHT;
+    case SDLK_UP:
+        return KEY_UP;
+    case SDLK_DOWN:
+        return KEY_DOWN;
+    case SDLK_PAGEUP:
+        return KEY_PAGE_UP;
+    case SDLK_PAGEDOWN:
+        return KEY_PAGE_DOWN;
+    case SDLK_HOME:
+        return KEY_HOME;
+    case SDLK_END:
+        return KEY_END;
+    default:
+        break;
+    }
+    if (k >= SDLK_F1 && k <= SDLK_F12) return KEY_F1 + (u32)(k - SDLK_F1);
+    if (k >= 32 && k < 127) return (u32)k;
+    return KEY_UNKNOWN;
+}
+
+// A hidden window is driven by scripts and tests: its clipboard is this variable, so a run
+// never reads or replaces what the person copied.
+static bool g_private_clipboard;
+static char *g_clipboard;
+static Str g_clipboard_image; // malloc'd
+
+Window *window_open(WindowOptions opt) {
+    // The glide after the fingers leave a trackpad is the system's, and comes
+    // as more wheel events. SDL asks macOS not to send it unless told otherwise,
+    // and reads this only while it starts.
+    SDL_SetHint(SDL_HINT_MAC_SCROLL_MOMENTUM, "1");
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        fprintf(stderr, "rev: SDL_Init failed: %s\n", SDL_GetError());
+        return NULL;
+    }
+#ifdef REV_METAL
+    SDL_WindowFlags flags = SDL_WINDOW_METAL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#else
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG);
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
+
+    SDL_WindowFlags flags =
+        SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#endif
+    if (opt.hidden) flags |= SDL_WINDOW_HIDDEN;
+    Window *w = calloc(1, sizeof *w);
+    ASSERT(w);
+    w->hidden = opt.hidden;
+    g_private_clipboard = opt.hidden;
+    w->sdl = SDL_CreateWindow(opt.title ? opt.title : "Rev", opt.width, opt.height, flags);
+    if (!w->sdl) {
+        fprintf(stderr, "rev: cannot create a window: %s\n", SDL_GetError());
+        free(w);
+        SDL_Quit();
+        return NULL;
+    }
+#ifdef REV_METAL
+    // The view covers the window and is backed by the layer the renderer
+    // draws to; SDL keeps it the size of the window.
+    w->metal = SDL_Metal_CreateView(w->sdl);
+    void *layer = w->metal ? SDL_Metal_GetLayer(w->metal) : NULL;
+    if (!layer) {
+        fprintf(stderr, "rev: cannot create a Metal view: %s\n", SDL_GetError());
+        if (w->metal) SDL_Metal_DestroyView(w->metal);
+        SDL_DestroyWindow(w->sdl);
+        free(w);
+        SDL_Quit();
+        return NULL;
+    }
+    cocoa_layer_set_vsync(layer, opt.vsync);
+#else
+    w->gl = SDL_GL_CreateContext(w->sdl);
+    if (!w->gl) {
+        fprintf(stderr, "rev: cannot create an OpenGL 3.3 context: %s\n", SDL_GetError());
+        SDL_DestroyWindow(w->sdl);
+        free(w);
+        SDL_Quit();
+        return NULL;
+    }
+    SDL_GL_MakeCurrent(w->sdl, w->gl);
+    SDL_GL_SetSwapInterval(opt.vsync ? 1 : 0);
+#endif
+    u32 base = SDL_RegisterEvents(4);
+    w->wake_event = base;
+    w->timer_event = base + 1;
+    w->action_event = g_action_event = base + 2;
+    w->open_event = base + 3;
+    SDL_StartTextInput(w->sdl);
+#ifdef __APPLE__
+    SDL_AddEventWatch(wheel_watch, NULL);
+    if (!opt.hidden) {
+        void *ns = SDL_GetPointerProperty(SDL_GetWindowProperties(w->sdl),
+                                          SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
+        if (ns) {
+            cocoa_unify_titlebar(ns);
+            // The content now covers the whole frame, which SDL is not told about: asking for
+            // the size again makes it measure the window, title bar included.
+            SDL_SetWindowSize(w->sdl, opt.width, opt.height);
+            SDL_SyncWindow(w->sdl);
+        }
+    }
+#endif
+    return w;
+}
+
+// While the person drags the window's edge the system runs a loop of its own,
+// and the application's does not get to draw until the button is released. SDL
+// sends an expose event with data1 1 from inside that loop, on the main thread,
+// to the event watches, which may draw there.
+static bool SDLCALL live_resize_watch(void *userdata, SDL_Event *e) {
+    Window *w = userdata;
+    if (e->type != SDL_EVENT_WINDOW_EXPOSED || e->window.data1 != 1) return true;
+    if (!w->live_redraw || w->in_live_redraw) return true;
+    w->in_live_redraw = true;
+    w->live_redraw(w->live_redraw_user);
+    w->in_live_redraw = false;
+    return true;
+}
+
+void window_set_live_redraw(Window *w, WindowRedraw redraw, void *user) {
+    if (!w->live_redraw && redraw) SDL_AddEventWatch(live_resize_watch, w);
+    if (w->live_redraw && !redraw) SDL_RemoveEventWatch(live_resize_watch, w);
+    w->live_redraw = redraw;
+    w->live_redraw_user = user;
+}
+
+void window_close(Window *w) {
+    if (!w) return;
+    free(g_clipboard);
+    g_clipboard = NULL;
+    free((char *)g_clipboard_image.ptr);
+    g_clipboard_image = (Str){0};
+#ifdef __APPLE__
+    SDL_RemoveEventWatch(wheel_watch, NULL);
+#endif
+    if (w->live_redraw) SDL_RemoveEventWatch(live_resize_watch, w);
+    window_audio_close(w);
+    for (u32 i = 0; i < MOUSE_CURSOR_COUNT; i++)
+        if (w->cursors[i]) SDL_DestroyCursor(w->cursors[i]);
+#ifdef REV_METAL
+    SDL_Metal_DestroyView(w->metal);
+#else
+    SDL_GL_DestroyContext(w->gl);
+#endif
+    SDL_DestroyWindow(w->sdl);
+    free(w);
+    SDL_Quit();
+}
+
+static void copy_text(Event *ev, const char *text) {
+    if (!text) text = "";
+    usize n = strlen(text);
+    if (n >= sizeof ev->text) n = sizeof ev->text - 1;
+    memcpy(ev->text, text, n);
+    ev->text[n] = 0;
+}
+
+// Fills *ev from an SDL event; false for events Rev does not care about.
+static bool translate(Window *w, const SDL_Event *e, Event *ev) {
+    // Clear everything but the (large) text buffer, which only needs a terminator.
+    ev->kind = EV_NONE;
+    ev->key = ev->key_char = 0;
+    ev->repeat = false;
+    ev->text[0] = 0;
+    ev->x = ev->y = ev->scroll_x = ev->scroll_y = 0;
+    ev->button = ev->clicks = ev->timer_id = 0;
+    ev->scroll_precise = false;
+    f32 scale = SDL_GetWindowPixelDensity(w->sdl);
+    if (scale <= 0) scale = 1;
+    ev->mods = translate_mods(SDL_GetModState());
+    switch (e->type) {
+    case SDL_EVENT_QUIT:
+    case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+        ev->kind = EV_QUIT;
+        return true;
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+    case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+    case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+        ev->kind = EV_RESIZE;
+        return true;
+    case SDL_EVENT_WINDOW_EXPOSED:
+    case SDL_EVENT_WINDOW_FOCUS_GAINED: // what shows only in a focused window, scroll bars
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+        ev->kind = EV_REDRAW;
+        return true;
+    case SDL_EVENT_SYSTEM_THEME_CHANGED:
+        ev->kind = EV_APPEARANCE;
+        return true;
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_KEY_UP:
+        // While a system dialog has the keyboard, its keys are not ours.
+        if (!(SDL_GetWindowFlags(w->sdl) & SDL_WINDOW_INPUT_FOCUS)) return false;
+        ev->kind = e->type == SDL_EVENT_KEY_DOWN ? EV_KEY_DOWN : EV_KEY_UP;
+        ev->key = translate_key(e->key.key);
+        ev->mods = translate_mods(e->key.mod);
+        if (e->key.mod & SDL_KMOD_SHIFT) {
+            SDL_Keycode c = SDL_GetKeyFromScancode(e->key.scancode, SDL_KMOD_SHIFT, false);
+            if (c > 32 && c < 127 && (u32)c != ev->key) ev->key_char = (u32)c;
+        }
+        ev->repeat = e->key.repeat;
+        return true;
+    case SDL_EVENT_TEXT_INPUT:
+        ev->kind = EV_TEXT;
+        copy_text(ev, e->text.text);
+        return true;
+    case SDL_EVENT_TEXT_EDITING:
+        ev->kind = EV_TEXT_EDITING;
+        copy_text(ev, e->edit.text);
+        return true;
+    case SDL_EVENT_MOUSE_MOTION:
+        ev->kind = EV_MOUSE_MOVE;
+        ev->x = e->motion.x * scale;
+        ev->y = e->motion.y * scale;
+        return true;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+        ev->kind = e->type == SDL_EVENT_MOUSE_BUTTON_DOWN ? EV_MOUSE_DOWN : EV_MOUSE_UP;
+        ev->x = e->button.x * scale;
+        ev->y = e->button.y * scale;
+        ev->button = e->button.button;
+        ev->clicks = e->button.clicks;
+        return true;
+    case SDL_EVENT_MOUSE_WHEEL: {
+        ev->kind = EV_SCROLL;
+        f32 dx = e->wheel.x, dy = e->wheel.y;
+        if (e->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) dx = -dx, dy = -dy;
+        // SDL reports trackpad motion as fractions of a "line" (one tenth of a
+        // point on macOS) and wheel notches as whole numbers. Give notches a
+        // useful distance and pass trackpad motion through one to one: the
+        // glide after the fingers leave is the system's, and arrives as more
+        // of the same events.
+        bool notch = dx == (f32)(int)dx && dy == (f32)(int)dy;
+#ifdef __APPLE__
+        if (g_wheel_precise) notch = false;
+#endif
+        f32 unit = (notch ? 48.0f : 10.0f) * scale;
+        ev->scroll_x = dx * unit;
+        ev->scroll_y = -dy * unit;
+        ev->scroll_precise = !notch;
+        ev->x = e->wheel.mouse_x * scale;
+        ev->y = e->wheel.mouse_y * scale;
+        return true;
+    }
+    case SDL_EVENT_DROP_FILE:
+        ev->kind = EV_FILE_DROP;
+        ev->x = e->drop.x * scale;
+        ev->y = e->drop.y * scale;
+        copy_text(ev, e->drop.data);
+        return true;
+    case SDL_EVENT_DROP_POSITION:
+        ev->kind = EV_FILE_DRAG;
+        ev->x = e->drop.x * scale;
+        ev->y = e->drop.y * scale;
+        return true;
+    case SDL_EVENT_DROP_COMPLETE: // also sent when the drag leaves the window
+        ev->kind = EV_FILE_DRAG_END;
+        return true;
+    default:
+        break;
+    }
+    if (e->type == w->wake_event) {
+        ev->kind = EV_WAKE;
+        return true;
+    }
+    if (e->type == w->action_event || e->type == w->open_event) {
+        ev->kind = e->type == w->action_event ? EV_ACTION : EV_FILE_DROP;
+        ev->x = ev->y = -1;
+        copy_text(ev, e->user.data1);
+        SDL_free(e->user.data1);
+        return true;
+    }
+    if (e->type == w->timer_event) {
+        ev->kind = EV_TIMER;
+        ev->timer_id = (u32)e->user.code;
+        return true;
+    }
+    return false;
+}
+
+bool window_poll(Window *w, Event *ev) {
+    SDL_Event e;
+    while (SDL_PollEvent(&e)) {
+        if (translate(w, &e, ev)) return true;
+    }
+    return false;
+}
+
+bool window_wait(Window *w, Event *ev, int timeout_ms) {
+    SDL_Event e;
+    if (!SDL_WaitEventTimeout(&e, timeout_ms)) return false;
+    if (translate(w, &e, ev)) return true;
+    return window_poll(w, ev);
+}
+
+void window_wake(Window *w) {
+    SDL_Event e;
+    SDL_zero(e);
+    e.type = w->wake_event;
+    SDL_PushEvent(&e);
+}
+
+void window_size(Window *w, int *width_px, int *height_px, f32 *scale) {
+    SDL_GetWindowSizeInPixels(w->sdl, width_px, height_px);
+    if (scale) {
+        *scale = SDL_GetWindowPixelDensity(w->sdl);
+        if (*scale <= 0) *scale = 1;
+    }
+}
+
+f32 window_titlebar_height(Window *w, f32 *buttons_end) {
+    if (buttons_end) *buttons_end = 0;
+#ifdef __APPLE__
+    if (w->hidden) return 0;
+    void *ns = SDL_GetPointerProperty(SDL_GetWindowProperties(w->sdl),
+                                      SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
+    return ns ? cocoa_titlebar_height(ns, buttons_end) : 0;
+#else
+    UNUSED(w);
+    return 0;
+#endif
+}
+
+f32 window_refresh_rate(Window *w) {
+    const SDL_DisplayMode *mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(w->sdl));
+    return mode && mode->refresh_rate > 1 ? mode->refresh_rate : 60.0f;
+}
+
+void *window_surface(Window *w) {
+#ifdef REV_METAL
+    return SDL_Metal_GetLayer(w->metal);
+#else
+    UNUSED(w);
+    return NULL;
+#endif
+}
+
+void window_swap(Window *w) {
+#ifdef REV_METAL
+    UNUSED(w); // the renderer presents its own frames
+#else
+    SDL_GL_SwapWindow(w->sdl);
+#endif
+}
+
+void window_set_title(Window *w, const char *title) {
+    SDL_SetWindowTitle(w->sdl, title);
+}
+
+void window_show(Window *w) {
+    SDL_ShowWindow(w->sdl);
+    SDL_RaiseWindow(w->sdl);
+}
+
+bool window_fullscreen(Window *w) {
+    return (SDL_GetWindowFlags(w->sdl) & SDL_WINDOW_FULLSCREEN) != 0;
+}
+
+void window_set_fullscreen(Window *w, bool on) {
+    SDL_SetWindowFullscreen(w->sdl, on);
+}
+
+// Runs on SDL's timer thread: forward to the event queue.
+static Uint32 SDLCALL timer_callback(void *userdata, SDL_TimerID id, Uint32 interval) {
+    SDL_Event e;
+    SDL_zero(e);
+    e.type = (Uint32)(uintptr_t)userdata;
+    e.user.code = (Sint32)id;
+    SDL_PushEvent(&e);
+    return interval;
+}
+
+void window_set_icon(Window *w, const u8 *rgba, int width, int height) {
+    SDL_Surface *surface =
+        SDL_CreateSurfaceFrom(width, height, SDL_PIXELFORMAT_RGBA32, (void *)rgba, width * 4);
+    if (!surface) return;
+    SDL_SetWindowIcon(w->sdl, surface);
+    SDL_DestroySurface(surface);
+}
+
+void window_set_cursor(Window *w, MouseCursor cursor) {
+    static const SDL_SystemCursor k_shapes[MOUSE_CURSOR_COUNT] = {
+        SDL_SYSTEM_CURSOR_DEFAULT, SDL_SYSTEM_CURSOR_EW_RESIZE, SDL_SYSTEM_CURSOR_NS_RESIZE};
+    if (cursor == w->cursor || cursor >= MOUSE_CURSOR_COUNT) return;
+    if (!w->cursors[cursor]) w->cursors[cursor] = SDL_CreateSystemCursor(k_shapes[cursor]);
+    if (!w->cursors[cursor] || !SDL_SetCursor(w->cursors[cursor])) return;
+    w->cursor = cursor;
+}
+
+void window_set_ime_rect(Window *w, f32 x, f32 y, f32 width, f32 height) {
+    f32 scale = SDL_GetWindowPixelDensity(w->sdl);
+    if (scale <= 0) scale = 1;
+    SDL_Rect r = {(int)(x / scale), (int)(y / scale), (int)(width / scale) + 1,
+                  (int)(height / scale) + 1};
+    SDL_SetTextInputArea(w->sdl, &r, 0);
+}
+
+u32 window_timer_add(Window *w, u32 interval_ms) {
+    return (u32)SDL_AddTimer(interval_ms, timer_callback, (void *)(uintptr_t)w->timer_event);
+}
+
+void window_timer_remove(Window *w, u32 timer_id) {
+    UNUSED(w);
+    SDL_RemoveTimer((SDL_TimerID)timer_id);
+}
+
+static void post_string(u32 type, const char *text) {
+    SDL_Event e;
+    SDL_zero(e);
+    e.type = type;
+    e.user.data1 = SDL_strdup(text);
+    SDL_PushEvent(&e);
+}
+
+void window_post_action(const char *action) {
+    if (g_action_event) post_string(g_action_event, action);
+}
+
+void window_set_menus(Window *w, const MenuItem *items, u32 count, MenuEnabled enabled,
+                      void *user) {
+#ifdef __APPLE__
+    void *ns = SDL_GetPointerProperty(SDL_GetWindowProperties(w->sdl),
+                                      SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
+    if (ns) cocoa_set_menus(ns, items, count, enabled, user);
+#else
+    UNUSED(w), UNUSED(items), UNUSED(count), UNUSED(enabled), UNUSED(user);
+#endif
+}
+
+int window_menu_click(Window *w, const char *path) {
+    UNUSED(w);
+#ifdef __APPLE__
+    return cocoa_menu_click(path);
+#else
+    UNUSED(path);
+    return 0;
+#endif
+}
+
+// May run on another thread: hand the paths to the event queue.
+static void SDLCALL dialog_done(void *userdata, const char *const *files, int filter) {
+    UNUSED(filter);
+    Window *w = userdata;
+    for (; files && *files; files++) post_string(w->open_event, *files);
+}
+
+static bool is_hidden(Window *w) {
+    return (SDL_GetWindowFlags(w->sdl) & SDL_WINDOW_HIDDEN) != 0;
+}
+
+bool window_has_focus(Window *w) {
+    return (SDL_GetWindowFlags(w->sdl) & SDL_WINDOW_INPUT_FOCUS) != 0;
+}
+
+bool window_dark_appearance(Window *w) {
+    UNUSED(w);
+    return SDL_GetSystemTheme() != SDL_SYSTEM_THEME_LIGHT;
+}
+
+void window_notify(Window *w, const char *title, const char *body) {
+    if (is_hidden(w)) return;
+#ifdef __APPLE__
+    // One bounce of the Dock icon; "until focused" would bounce without end.
+    SDL_FlashWindow(w->sdl, SDL_FLASH_BRIEFLY);
+    cocoa_notify(title, body);
+#else
+    UNUSED(title), UNUSED(body);
+    SDL_FlashWindow(w->sdl, SDL_FLASH_UNTIL_FOCUSED);
+#endif
+}
+
+void window_beep(Window *w) {
+    if (is_hidden(w)) return;
+#ifdef __APPLE__
+    cocoa_beep();
+#endif
+}
+
+void window_set_badge(Window *w, u32 count) {
+    if (is_hidden(w)) return;
+#ifdef __APPLE__
+    cocoa_set_badge(count);
+#else
+    UNUSED(count);
+#endif
+}
+
+void window_open_dialog(Window *w, bool folder, const char *start_dir) {
+    if (is_hidden(w)) return;
+    if (folder)
+        SDL_ShowOpenFolderDialog(dialog_done, w, w->sdl, start_dir, false);
+    else
+        SDL_ShowOpenFileDialog(dialog_done, w, w->sdl, NULL, 0, start_dir, true);
+}
+
+static const char *base_name(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+// Moves path into dir under its own name, or with a number added when the
+// name is taken. The name it got goes to `name`.
+static bool move_into(const char *path, const char *dir, char *name, usize cap) {
+    for (int n = 1; n < 1000; n++) {
+        char target[4096];
+        if (n == 1)
+            snprintf(name, cap, "%s", base_name(path));
+        else
+            snprintf(name, cap, "%s.%d", base_name(path), n);
+        snprintf(target, sizeof target, "%s/%s", dir, name);
+        if (os_file_info(target).exists) continue;
+        return rename(path, target) == 0;
+    }
+    return false;
+}
+
+#ifndef __APPLE__
+// The freedesktop.org trash: the file, and a note of where it came from.
+static bool xdg_trash(const char *path) {
+    const char *data = getenv("XDG_DATA_HOME"), *home = getenv("HOME");
+    char trash[2048], files[2100], info[2100], name[1024], note[4096];
+    if (data && *data)
+        snprintf(trash, sizeof trash, "%s/Trash", data);
+    else if (home && *home)
+        snprintf(trash, sizeof trash, "%s/.local/share/Trash", home);
+    else
+        return false;
+    snprintf(files, sizeof files, "%s/files", trash);
+    snprintf(info, sizeof info, "%s/info", trash);
+    // The folders above it may not exist yet either.
+    for (char *p = trash + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        mkdir(trash, 0700);
+        *p = '/';
+    }
+    mkdir(trash, 0700);
+    mkdir(files, 0700);
+    mkdir(info, 0700);
+    if (!move_into(path, files, name, sizeof name)) return false; // another disk, most likely
+    snprintf(note, sizeof note, "%s/%s.trashinfo", info, name);
+    FILE *f = fopen(note, "w");
+    if (f) {
+        time_t now = time(NULL);
+        struct tm tm;
+        localtime_r(&now, &tm);
+        char when[32];
+        strftime(when, sizeof when, "%Y-%m-%dT%H:%M:%S", &tm);
+        fputs("[Trash Info]\nPath=", f);
+        for (const u8 *p = (const u8 *)path; *p; p++) {
+            bool plain = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+                         (*p >= '0' && *p <= '9') || strchr("/-_.~", *p);
+            if (plain)
+                fputc(*p, f);
+            else
+                fprintf(f, "%%%02X", *p);
+        }
+        fprintf(f, "\nDeletionDate=%s\n", when);
+        fclose(f);
+    }
+    return true;
+}
+#endif
+
+u8 *platform_decode_image(Str data, int *width, int *height) {
+    if (png_is(data)) return png_decode(data, width, height);
+#ifdef __APPLE__
+    return cocoa_decode_image(data.ptr, data.len, width, height);
+#else
+    return NULL;
+#endif
+}
+
+f32 *platform_pdf_pages(Str data, u32 *count) {
+    *count = 0;
+#ifdef __APPLE__
+    return cocoa_pdf_pages(data.ptr, data.len, count);
+#else
+    return NULL;
+#endif
+}
+
+u8 *platform_pdf_render(Str data, u32 page, int width, int height) {
+#ifdef __APPLE__
+    return cocoa_pdf_render(data.ptr, data.len, page, width, height);
+#else
+    UNUSED(data);
+    UNUSED(page);
+    UNUSED(width);
+    UNUSED(height);
+    return NULL;
+#endif
+}
+
+void window_open_url(Window *w, const char *url) {
+    bool web =
+        !strncmp(url, "http://", 7) || !strncmp(url, "https://", 8) || !strncmp(url, "mailto:", 7);
+    if (web && !is_hidden(w)) SDL_OpenURL(url);
+}
+
+bool platform_trash(const char *path) {
+    const char *dir = getenv("REV_TRASH_DIR");
+    char name[1024];
+    if (dir && *dir) return move_into(path, dir, name, sizeof name);
+#ifdef __APPLE__
+    return cocoa_trash(path);
+#else
+    return xdg_trash(path);
+#endif
+}
+
+void window_reveal(Window *w, const char *path) {
+    if (is_hidden(w)) return;
+#ifdef __APPLE__
+    cocoa_reveal(path);
+#else
+    // The folder that holds it, in whatever file manager is set up.
+    char dir[4096];
+    snprintf(dir, sizeof dir, "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (slash && slash != dir && !os_file_info(path).is_dir) *slash = 0;
+    char url[4200];
+    snprintf(url, sizeof url, "file://%s", dir);
+    SDL_OpenURL(url);
+#endif
+}
+
+// Audio is started on first use: an editor that never records never opens a device.
+static bool audio_init(char *error, usize cap) {
+    if ((SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO) || SDL_InitSubSystem(SDL_INIT_AUDIO))
+        return true;
+    if (error) snprintf(error, cap, "no audio: %s", SDL_GetError());
+    return false;
+}
+
+u32 window_audio_devices(Window *w, char (*names)[WINDOW_DEVICE_NAME], u32 cap) {
+    if (w->hidden) {
+        static const char *const fake[] = {"Test Microphone", "Test Headset"};
+        u32 n = MIN(cap, (u32)ARRAY_LEN(fake));
+        for (u32 i = 0; i < n; i++) snprintf(names[i], WINDOW_DEVICE_NAME, "%s", fake[i]);
+        return n;
+    }
+    if (!audio_init(NULL, 0)) return 0;
+    int count = 0;
+    SDL_AudioDeviceID *ids = SDL_GetAudioRecordingDevices(&count);
+    u32 n = 0;
+    for (int i = 0; ids && i < count && n < cap; i++) {
+        const char *name = SDL_GetAudioDeviceName(ids[i]);
+        if (name && *name) snprintf(names[n++], WINDOW_DEVICE_NAME, "%s", name);
+    }
+    SDL_free(ids);
+    return n;
+}
+
+// The recording device of that name now, or 0. Ids change when devices come and go.
+static SDL_AudioDeviceID device_named(const char *name) {
+    int count = 0;
+    SDL_AudioDeviceID *ids = SDL_GetAudioRecordingDevices(&count), found = 0;
+    for (int i = 0; ids && i < count && !found; i++) {
+        const char *n = SDL_GetAudioDeviceName(ids[i]);
+        if (n && !strncmp(n, name, WINDOW_DEVICE_NAME - 1)) found = ids[i];
+    }
+    SDL_free(ids);
+    return found;
+}
+
+bool window_audio_open(Window *w, u32 rate, const char *device, bool *fell_back, char *error,
+                       usize cap) {
+    *fell_back = false;
+    if (w->audio) return true;
+    if (w->hidden) {
+        snprintf(error, cap, "a hidden window does not record");
+        return false;
+    }
+    if (!audio_init(error, cap)) return false;
+    SDL_AudioDeviceID id = SDL_AUDIO_DEVICE_DEFAULT_RECORDING;
+    if (device && *device) {
+        SDL_AudioDeviceID named = device_named(device);
+        if (named)
+            id = named;
+        else
+            *fell_back = true;
+    }
+    // SDL converts whatever the device gives (often 48 kHz stereo float) to this.
+    SDL_AudioSpec spec = {.format = SDL_AUDIO_S16, .channels = 1, .freq = (int)rate};
+    w->audio = SDL_OpenAudioDeviceStream(id, &spec, NULL, NULL);
+    if (!w->audio) {
+        snprintf(error, cap, "cannot open the microphone: %s", SDL_GetError());
+        return false;
+    }
+    if (!SDL_ResumeAudioStreamDevice(w->audio)) {
+        snprintf(error, cap, "cannot start the microphone: %s", SDL_GetError());
+        SDL_DestroyAudioStream(w->audio);
+        w->audio = NULL;
+        return false;
+    }
+    return true;
+}
+
+usize window_audio_read(Window *w, i16 *out, usize cap) {
+    if (!w->audio || !cap) return 0;
+    int n = SDL_GetAudioStreamData(w->audio, out, (int)MIN(cap, (usize)1 << 20) * 2);
+    return n > 0 ? (usize)n / 2 : 0;
+}
+
+void window_audio_close(Window *w) {
+    if (!w->audio) return;
+    SDL_DestroyAudioStream(w->audio); // closes the device it opened
+    w->audio = NULL;
+}
+
+bool clipboard_set(Str text) {
+    if (g_private_clipboard) {
+        free((char *)g_clipboard_image.ptr);
+        g_clipboard_image = (Str){0};
+        free(g_clipboard);
+        g_clipboard = malloc(text.len + 1);
+        ASSERT(g_clipboard);
+        if (text.len) memcpy(g_clipboard, text.ptr, text.len);
+        g_clipboard[text.len] = 0;
+        return true;
+    }
+    char *z = malloc(text.len + 1);
+    ASSERT(z);
+    if (text.len) memcpy(z, text.ptr, text.len);
+    z[text.len] = 0;
+    bool ok = SDL_SetClipboardText(z);
+    free(z);
+    return ok;
+}
+
+Str clipboard_get(Arena *arena) {
+    if (g_private_clipboard)
+        return g_clipboard ? str_dup(arena, str_from_cstr(g_clipboard)) : (Str){0};
+    char *text = SDL_GetClipboardText();
+    if (!text) return (Str){0};
+    Str out = str_dup(arena, str_from_cstr(text));
+    SDL_free(text);
+    return out;
+}
+
+Str clipboard_get_image(Arena *arena) {
+    if (g_private_clipboard) return str_dup(arena, g_clipboard_image);
+    usize len = 0;
+#ifdef __APPLE__
+    u8 *bytes = cocoa_clipboard_image(&len);
+#else
+    // Wayland and X11 offer what a program copied by type; a file manager's copy is a
+    // text/uri-list, which is not asked for.
+    u8 *bytes = SDL_HasClipboardData("image/png") ? SDL_GetClipboardData("image/png", &len) : NULL;
+#endif
+    Str out = bytes && len ? str_dup(arena, (Str){(const char *)bytes, len}) : (Str){0};
+#ifdef __APPLE__
+    free(bytes);
+#else
+    SDL_free(bytes);
+#endif
+    return out;
+}
+
+void clipboard_set_private_image(Str bytes) {
+    if (!g_private_clipboard) return;
+    free(g_clipboard);
+    g_clipboard = NULL;
+    free((char *)g_clipboard_image.ptr);
+    g_clipboard_image = (Str){0};
+    if (!bytes.len) return;
+    char *copy = malloc(bytes.len);
+    ASSERT(copy);
+    memcpy(copy, bytes.ptr, bytes.len);
+    g_clipboard_image = (Str){copy, bytes.len};
+}
+
+bool window_save_bmp(const char *path, const u8 *rgba, int width, int height) {
+    SDL_Surface *surface =
+        SDL_CreateSurfaceFrom(width, height, SDL_PIXELFORMAT_RGBA32, (void *)rgba, width * 4);
+    if (!surface) return false;
+    bool ok = SDL_SaveBMP(surface, path);
+    SDL_DestroySurface(surface);
+    return ok;
+}

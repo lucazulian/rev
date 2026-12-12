@@ -1,0 +1,10 @@
+/build/
+/compile_commands.json
+.DS_Store
+*.swp
+/fuzz/corpus/
+crash-*
+/.cache/
+/.claude/
+/result
+/result-*

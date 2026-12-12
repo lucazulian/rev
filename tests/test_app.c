@@ -1,0 +1,1087 @@
+// Examples and properties of the application's own logic (src/app): what it saves and reads
+// back, the rules of the inbox, the diffs it reads from git, the lexer, and what it makes of
+// GitHub's answers. No window is opened. Everything is written to a throwaway data folder.
+#include "prop.h"
+
+#include "app/app.h"
+#include "base/json.h"
+#include "base/utf8.h"
+#include "platform/os.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+// The application's globals, as rev_main leaves them before the window: the frame arena and a
+// data folder. Made once; the frame is emptied at every call.
+static void app_begin(void) {
+    static bool made;
+    if (!made) {
+        made = true;
+        static char dir[] = "/tmp/rev-tests-XXXXXX";
+        if (!mkdtemp(dir)) {
+            fprintf(stderr, "rev_tests: no temporary folder\n");
+            exit(2);
+        }
+        setenv("REV_DATA_DIR", dir, 1);
+        g.frame = arena_new(MB(1));
+        store_init();
+    }
+    arena_clear(g.frame);
+}
+
+// Text that fits a fixed field: valid UTF-8 without a NUL, cut at a character.
+static void gen_field(Prop *p, char *out, usize cap, u32 max_len) {
+    Str s = prop_utf8(p, max_len);
+    usize n = 0;
+    for (usize i = 0; i < s.len;) {
+        u32 cp;
+        bool valid;
+        u32 len = utf8_decode((const u8 *)s.ptr + i, s.len - i, &cp, &valid);
+        if (cp && n + len < cap) {
+            memcpy(out + n, s.ptr + i, len);
+            n += len;
+        }
+        i += len;
+    }
+    out[n] = 0;
+}
+
+static char *gen_cstr(Prop *p, u32 max_len) {
+    char *out = arena_alloc_n(prop_arena(p), char, max_len * 4 + 1);
+    gen_field(p, out, max_len * 4 + 1, max_len);
+    return out;
+}
+
+// A JSON document of any shape whose keys are the ones the readers look for, so that they meet
+// a number where they expect a list, a list where they expect text, and so on.
+static void gen_json(Prop *p, ByteBuf *out, const char *const *keys, u32 key_count, u32 depth) {
+    static const char *const k_scalars[] = {"null",
+                                            "true",
+                                            "false",
+                                            "0",
+                                            "1",
+                                            "-1",
+                                            "7",
+                                            "1e300",
+                                            "\"\"",
+                                            "\"a\"",
+                                            "\"x/y\"",
+                                            "\"closed\"",
+                                            "\"2024-05-06T07:08:09Z\""};
+    u32 kind = depth ? prop_pick(p, 5) : 0;
+    if (kind <= 2) {
+        Str s = prop_one_of(p, k_scalars, ARRAY_LEN(k_scalars));
+        array_append(out, (const u8 *)s.ptr, s.len);
+        return;
+    }
+    array_push(out, kind == 3 ? '[' : '{');
+    u32 n = 0;
+    while (prop_more(p, &n, 3, 6)) {
+        if (n > 1) array_push(out, ',');
+        if (kind == 4) {
+            Str key = prop_one_of(p, keys, key_count);
+            array_push(out, '"');
+            array_append(out, (const u8 *)key.ptr, key.len);
+            array_append(out, (const u8 *)"\":", 2);
+        }
+        gen_json(p, out, keys, key_count, depth - 1);
+    }
+    array_push(out, kind == 3 ? ']' : '}');
+}
+
+// What a file can hold when it was not written by Rev: any bytes, or JSON of the wrong shape,
+// sometimes cut short.
+static Str gen_hostile(Prop *p, const char *const *keys, u32 key_count) {
+    if (prop_chance(p, 15)) return prop_bytes(p, 80);
+    ByteBuf out = {0};
+    gen_json(p, &out, keys, key_count, 5);
+    if (out.len && prop_chance(p, 15)) out.len = prop_u32(p, (u32)out.len - 1);
+    Str s = str_dup(prop_arena(p), (Str){(char *)out.items, out.len});
+    array_free(&out);
+    return s;
+}
+
+// --- settings --------------------------------------------------------------------------------
+
+static void gen_settings(Prop *p, Settings *s) {
+    memset(s, 0, sizeof *s);
+    s->own_pulls = prop_bool(p);
+    s->own_issues = prop_bool(p);
+    s->notifications = prop_bool(p);
+    s->preview = prop_bool(p);
+    s->theme = (u8)prop_u32(p, 2);
+    gen_field(p, s->editor, sizeof s->editor, 30);
+    s->group_count = 1 + prop_u32(p, MAX_GROUPS - 1);
+    for (u32 i = 0; i < s->group_count; i++) {
+        Group *gr = &s->groups[i];
+        gen_field(p, gr->name, sizeof gr->name, 12);
+        gr->notify = prop_bool(p);
+        gr->count = prop_bool(p);
+        // The last group is the fallback: it has no rules.
+        gr->rule_count = i + 1 == s->group_count ? 0 : prop_u32(p, MAX_RULES);
+        for (u32 k = 0; k < gr->rule_count; k++) {
+            Rule *r = &gr->rules[k];
+            gen_field(p, r->repos, sizeof r->repos, 24);
+            gen_field(p, r->authors, sizeof r->authors, 16);
+            r->type = (u8)prop_u32(p, 2);
+            r->item_ping = (u8)prop_u32(p, 7);
+            r->new_ping = (u8)prop_u32(p, 7);
+        }
+    }
+    s->recent_count = prop_u32(p, ARRAY_LEN(s->recent));
+    for (u32 i = 0; i < s->recent_count; i++) gen_field(p, s->recent[i], sizeof s->recent[0], 20);
+    s->large_ok_count = prop_u32(p, 5);
+    for (u32 i = 0; i < s->large_ok_count; i++)
+        gen_field(p, s->large_ok[i], sizeof s->large_ok[0], 20);
+}
+
+static void check_settings_equal(Prop *p, const Settings *a, const Settings *b) {
+    PROP_CHECK_EQ(a->own_pulls, b->own_pulls);
+    PROP_CHECK_EQ(a->own_issues, b->own_issues);
+    PROP_CHECK_EQ(a->notifications, b->notifications);
+    PROP_CHECK_EQ(a->preview, b->preview);
+    PROP_CHECK_EQ(a->theme, b->theme);
+    PROP_CHECK_STR(CS(a->editor), CS(b->editor));
+    PROP_CHECK_EQ(a->group_count, b->group_count);
+    for (u32 i = 0; i < a->group_count && i < b->group_count; i++) {
+        const Group *x = &a->groups[i], *y = &b->groups[i];
+        PROP_CHECK_STR(CS(x->name), CS(y->name));
+        PROP_CHECK_EQ(x->notify, y->notify);
+        PROP_CHECK_EQ(x->count, y->count);
+        PROP_CHECK_EQ(x->rule_count, y->rule_count);
+        for (u32 k = 0; k < x->rule_count && k < y->rule_count; k++) {
+            PROP_CHECK_STR(CS(x->rules[k].repos), CS(y->rules[k].repos));
+            PROP_CHECK_STR(CS(x->rules[k].authors), CS(y->rules[k].authors));
+            PROP_CHECK_EQ(x->rules[k].type, y->rules[k].type);
+            PROP_CHECK_EQ(x->rules[k].item_ping, y->rules[k].item_ping);
+            PROP_CHECK_EQ(x->rules[k].new_ping, y->rules[k].new_ping);
+        }
+    }
+    PROP_CHECK_EQ(a->recent_count, b->recent_count);
+    for (u32 i = 0; i < a->recent_count && i < b->recent_count; i++)
+        PROP_CHECK_STR(CS(a->recent[i]), CS(b->recent[i]));
+    PROP_CHECK_EQ(a->large_ok_count, b->large_ok_count);
+    for (u32 i = 0; i < a->large_ok_count && i < b->large_ok_count; i++)
+        PROP_CHECK_STR(CS(a->large_ok[i]), CS(b->large_ok[i]));
+}
+
+// Settings saved are the settings read at the next start.
+PROP(settings_prop_saved_settings_load_back, 200) {
+    app_begin();
+    Settings *want = arena_alloc(prop_arena(p), Settings);
+    gen_settings(p, want);
+    g.settings = *want;
+    settings_save();
+    memset(&g.settings, 0xa5, sizeof g.settings);
+    settings_load();
+    check_settings_equal(p, want, &g.settings);
+}
+
+static bool settings_are_usable(const Settings *s) {
+    if (s->group_count < 1 || s->group_count > MAX_GROUPS) return false;
+    if (s->groups[s->group_count - 1].rule_count != 0) return false;
+    for (u32 i = 0; i < s->group_count; i++)
+        if (s->groups[i].rule_count > MAX_RULES) return false;
+    if (s->recent_count > ARRAY_LEN(s->recent)) return false;
+    if (s->large_ok_count > ARRAY_LEN(s->large_ok)) return false;
+    for (u32 i = 0; i < s->recent_count; i++)
+        if (!memchr(s->recent[i], 0, sizeof s->recent[0])) return false;
+    return memchr(s->editor, 0, sizeof s->editor) != NULL;
+}
+
+// A settings file edited by hand, cut short or of another program is read without harm: what
+// comes out always has a fallback group and counts within their arrays.
+PROP(settings_prop_any_file_gives_usable_settings, 400) {
+    app_begin();
+    static const char *const k_keys[] = {
+        "groups",  "rules",     "name",      "notify",   "count",      "repos",
+        "authors", "type",      "recent",    "large_ok", "editor",     "theme",
+        "preview", "own_pulls", "item_ping", "new_ping", "own_issues", "notifications"};
+    Str text = gen_hostile(p, k_keys, ARRAY_LEN(k_keys));
+    prop_note(p, "settings.json: %.*s", STR_ARG(text));
+    PROP_CHECK(os_write_file(store_path("settings.json"), text));
+    settings_load();
+    PROP_CHECK(settings_are_usable(&g.settings));
+    // And they survive being written and read once more.
+    Settings *first = arena_alloc(prop_arena(p), Settings);
+    *first = g.settings;
+    settings_save();
+    settings_load();
+    check_settings_equal(p, first, &g.settings);
+}
+
+TEST(settings_missing_file_gives_the_defaults) {
+    app_begin();
+    os_remove_file(store_path("settings.json"));
+    settings_load();
+    CHECK_EQ(g.settings.group_count, 2);
+    CHECK_STR(CS(g.settings.groups[0].name), S("Requires me"));
+    CHECK_EQ(g.settings.groups[0].rule_count, 1);
+    CHECK_EQ(g.settings.groups[0].rules[0].new_ping, PING_MENTION | PING_REVIEW | PING_TEAM);
+    CHECK_STR(CS(g.settings.groups[1].name), S("Everything else"));
+    CHECK_EQ(g.settings.groups[1].rule_count, 0);
+    CHECK(g.settings.own_pulls && !g.settings.own_issues);
+    CHECK(g.settings.notifications && g.settings.preview);
+    CHECK_STR(CS(g.settings.editor), S("code -g {file}:{line}"));
+}
+
+TEST(settings_recent_keeps_the_newest_first_and_once) {
+    app_begin();
+    os_remove_file(store_path("settings.json"));
+    settings_load();
+    settings_add_recent("acme/widgets");
+    settings_add_recent("acme/gears");
+    settings_add_recent("acme/widgets");
+    CHECK_EQ(g.settings.recent_count, 2);
+    CHECK_STR(CS(g.settings.recent[0]), S("acme/widgets"));
+    CHECK_STR(CS(g.settings.recent[1]), S("acme/gears"));
+    for (u32 i = 0; i < 40; i++) settings_add_recent(fmt("acme/r%u", i));
+    CHECK_EQ(g.settings.recent_count, ARRAY_LEN(g.settings.recent));
+    CHECK_STR(CS(g.settings.recent[0]), S("acme/r39"));
+}
+
+// --- the groups of the inbox -------------------------------------------------------------------
+
+static void two_groups(const Rule *rule) {
+    memset(&g.settings, 0, sizeof g.settings);
+    g.settings.group_count = 2;
+    snprintf(g.settings.groups[0].name, sizeof g.settings.groups[0].name, "First");
+    g.settings.groups[0].rule_count = 1;
+    g.settings.groups[0].rules[0] = *rule;
+    snprintf(g.settings.groups[1].name, sizeof g.settings.groups[1].name, "Rest");
+}
+
+static Item item_of(const char *owner, const char *repo, ItemKind kind) {
+    Item it = {.kind = kind, .number = 1};
+    snprintf(it.owner, sizeof it.owner, "%s", owner);
+    snprintf(it.repo, sizeof it.repo, "%s", repo);
+    return it;
+}
+
+TEST(inbox_group_repository_patterns) {
+    app_begin();
+    Item it = item_of("acme", "widgets", IT_PULL);
+    static const struct {
+        const char *repos;
+        u32 group;
+    } k_cases[] = {
+        {"acme/widgets", 0},
+        {"ACME/Widgets", 0},
+        {"acme/*", 0},
+        {"acme", 0},
+        {"other/x, acme/widgets", 0},
+        {"  other/x ,  acme/* ", 0},
+        {"acme/widget", 1},
+        {"acme/widgets2", 1},
+        {"acm", 1},
+        {"acm/*", 1},
+        {"widgets", 1},
+        {"other/widgets", 1},
+        {"other/*", 1},
+        {",, ,", 1},
+        {"", 0}, // no condition: every repository
+    };
+    for (u32 i = 0; i < ARRAY_LEN(k_cases); i++) {
+        Rule r = {0};
+        snprintf(r.repos, sizeof r.repos, "%s", k_cases[i].repos);
+        two_groups(&r);
+        if (item_group(&it) != k_cases[i].group)
+            test_fail(__FILE__, __LINE__, "repos \"%s\": group %u, expected %u", k_cases[i].repos,
+                      item_group(&it), k_cases[i].group);
+    }
+}
+
+TEST(inbox_group_type_author_and_pings) {
+    app_begin();
+    Item pull = item_of("acme", "widgets", IT_PULL), issue = item_of("acme", "widgets", IT_ISSUE);
+    Rule r = {.type = 1};
+    two_groups(&r);
+    CHECK_EQ(item_group(&pull), 0);
+    CHECK_EQ(item_group(&issue), 1);
+    r.type = 2;
+    two_groups(&r);
+    CHECK_EQ(item_group(&pull), 1);
+    CHECK_EQ(item_group(&issue), 0);
+
+    // An author is only known once the item's data is there.
+    r = (Rule){.authors = "grace, dependabot[bot]"};
+    two_groups(&r);
+    CHECK_EQ(item_group(&pull), 1);
+    ItemData d = {.author = S("Grace")};
+    pull.d = &d;
+    CHECK_EQ(item_group(&pull), 0);
+    d.author = S("linus");
+    CHECK_EQ(item_group(&pull), 1);
+    d.author = S("dependabot[bot]");
+    CHECK_EQ(item_group(&pull), 0);
+
+    // Item pings count all the activity; new pings only what came after Done.
+    r = (Rule){.item_ping = PING_MENTION};
+    two_groups(&r);
+    d = (ItemData){.mentions_me = true};
+    CHECK_EQ(item_group(&pull), 0);
+    r = (Rule){.new_ping = PING_MENTION};
+    two_groups(&r);
+    CHECK_EQ(item_group(&pull), 1);
+    d.new_mention = true;
+    CHECK_EQ(item_group(&pull), 0);
+    CHECK(item_is_new_ping(&pull));
+    d = (ItemData){.review_requested = true, .new_team_ping = true};
+    CHECK_EQ(item_group(&pull), 1);
+    r = (Rule){.new_ping = PING_TEAM | PING_REVIEW};
+    two_groups(&r);
+    CHECK_EQ(item_group(&pull), 0);
+
+    // The notification's reason counts as new while it is unread.
+    pull.d = NULL;
+    snprintf(pull.reason, sizeof pull.reason, "review_requested");
+    CHECK_EQ(item_group(&pull), 1);
+    CHECK(!item_is_new_ping(&pull));
+    pull.unread = true;
+    CHECK_EQ(item_group(&pull), 0);
+    r = (Rule){.item_ping = PING_REVIEW};
+    two_groups(&r);
+    pull.unread = false;
+    CHECK_EQ(item_group(&pull), 0);
+    snprintf(pull.reason, sizeof pull.reason, "team_mention");
+    CHECK_EQ(item_group(&pull), 1);
+}
+
+// Each ping alone, from each of the places that can say it, is the one the rule asks for.
+TEST(inbox_group_each_ping_is_told_apart) {
+    app_begin();
+    static const u8 k_pings[] = {PING_MENTION, PING_REVIEW, PING_TEAM};
+    static const char *const k_reasons[] = {"mention", "review_requested", "team_mention"};
+    for (u32 have = 0; have < 3; have++) {
+        for (u32 ask = 0; ask < 3; ask++) {
+            u32 want = have == ask ? 0 : 1;
+            // From the item's data: across all activity, and since Done.
+            ItemData all = {
+                .mentions_me = have == 0, .review_requested = have == 1, .team_ping = have == 2};
+            ItemData fresh = {.new_mention = have == 0,
+                              .new_review_request = have == 1,
+                              .new_team_ping = have == 2};
+            Item it = item_of("acme", "widgets", IT_PULL);
+            Rule r = {.item_ping = k_pings[ask]};
+            two_groups(&r);
+            it.d = &all;
+            CHECK_EQ(item_group(&it), want);
+            it.d = &fresh;
+            CHECK_EQ(item_group(&it), 1);
+            r = (Rule){.new_ping = k_pings[ask]};
+            two_groups(&r);
+            CHECK_EQ(item_group(&it), want);
+            CHECK(item_is_new_ping(&it));
+            it.d = &all;
+            CHECK_EQ(item_group(&it), 1);
+            CHECK(!item_is_new_ping(&it));
+            // From the notification's reason: new only while unread.
+            it.d = NULL;
+            snprintf(it.reason, sizeof it.reason, "%s", k_reasons[have]);
+            CHECK_EQ(item_group(&it), 1);
+            it.unread = true;
+            CHECK_EQ(item_group(&it), want);
+            r = (Rule){.item_ping = k_pings[ask]};
+            two_groups(&r);
+            it.unread = false;
+            CHECK_EQ(item_group(&it), want);
+        }
+    }
+    Item plain = item_of("acme", "widgets", IT_PULL);
+    snprintf(plain.reason, sizeof plain.reason, "subscribed");
+    plain.unread = true;
+    CHECK(!item_is_new_ping(&plain));
+}
+
+// A group takes an item when any of its rules does, and groups are tried from the top.
+TEST(inbox_group_any_rule_of_the_first_group_that_matches) {
+    app_begin();
+    Item it = item_of("acme", "widgets", IT_ISSUE);
+    Settings *s = &g.settings;
+    memset(s, 0, sizeof *s);
+    s->group_count = 4;
+    s->groups[0].rule_count = 2;
+    snprintf(s->groups[0].rules[0].repos, sizeof s->groups[0].rules[0].repos, "other/x");
+    s->groups[0].rules[1].type = 1;
+    s->groups[1].rule_count = 3;
+    snprintf(s->groups[1].rules[0].repos, sizeof s->groups[1].rules[0].repos, "other/y");
+    snprintf(s->groups[1].rules[1].repos, sizeof s->groups[1].rules[1].repos, "other/z");
+    snprintf(s->groups[1].rules[2].repos, sizeof s->groups[1].rules[2].repos, "a/*, acme/*");
+    s->groups[2].rule_count = 1; // would match too, but comes later
+    CHECK_EQ(item_group(&it), 1);
+    s->groups[1].rule_count = 2; // the matching rule is no longer counted
+    CHECK_EQ(item_group(&it), 2);
+    s->groups[2].rules[0].type = 1;
+    CHECK_EQ(item_group(&it), 3);
+    // A group without rules takes nothing, unless it is the last.
+    s->groups[2].rule_count = 0;
+    CHECK_EQ(item_group(&it), 3);
+    // An owner of one letter, and a pattern that is only the wildcard.
+    Item small = item_of("a", "b", IT_ISSUE);
+    CHECK_EQ(item_group(&small), 3);
+    s->groups[1].rule_count = 3;
+    CHECK_EQ(item_group(&small), 1);
+    snprintf(s->groups[1].rules[2].repos, sizeof s->groups[1].rules[2].repos, "/*");
+    CHECK_EQ(item_group(&small), 3);
+}
+
+static void gen_name(Prop *p, char *out, usize cap) {
+    Str s = prop_from(p, S("abcAB-_.9"), 6);
+    snprintf(out, cap, "%.*s", STR_ARG(s));
+    if (!out[0]) snprintf(out, cap, "a");
+}
+
+static void flip_case(Prop *p, char *s) {
+    for (; *s; s++)
+        if (prop_bool(p)) *s = (char)(*s >= 'a' && *s <= 'z' ? *s - 32 : *s);
+}
+
+// Whatever the rules, an item is in exactly one group, the first whose rule names its
+// repository; a rule that names another owner never takes it.
+PROP(inbox_prop_group_follows_the_repository, 400) {
+    app_begin();
+    char owner[16], repo[16], other[16];
+    gen_name(p, owner, sizeof owner);
+    gen_name(p, repo, sizeof repo);
+    gen_name(p, other, sizeof other);
+    Item it = item_of(owner, repo, prop_bool(p) ? IT_PULL : IT_ISSUE);
+    Settings *s = &g.settings;
+    memset(s, 0, sizeof *s);
+    s->group_count = 2 + prop_u32(p, 4);
+    u32 want = s->group_count - 1;
+    prop_note(p, "item %s/%s", owner, repo);
+    for (u32 i = 0; i + 1 < s->group_count; i++) {
+        Rule *r = &s->groups[i].rules[0];
+        s->groups[i].rule_count = 1;
+        char mine[64], theirs[64];
+        switch (prop_pick(p, 4)) {
+        case 0: // another owner's, with the same repository name
+            snprintf(theirs, sizeof theirs, "%s%s/%s", owner, "x", repo);
+            snprintf(r->repos, sizeof r->repos, "%s, %sx/*", theirs, owner);
+            break;
+        case 1: // this owner's other repository
+            snprintf(r->repos, sizeof r->repos, "%s/%s%s", owner, repo, other);
+            break;
+        case 2: // the repository itself, among others
+            snprintf(mine, sizeof mine, "%s/%s", owner, repo);
+            flip_case(p, mine);
+            snprintf(r->repos, sizeof r->repos, "%sx/%s ,%s", other, repo, mine);
+            if (want == s->group_count - 1) want = i;
+            break;
+        default: // every repository of the owner
+            snprintf(mine, sizeof mine, "%s", owner);
+            flip_case(p, mine);
+            snprintf(r->repos, sizeof r->repos, "%s%s", mine, prop_bool(p) ? "/*" : "");
+            if (want == s->group_count - 1) want = i;
+            break;
+        }
+        prop_note(p, "group %u: repos \"%s\"", i, r->repos);
+    }
+    PROP_CHECK_EQ(item_group(&it), want);
+}
+
+// --- local threads -----------------------------------------------------------------------------
+
+static void check_threads_equal(Prop *p, const LocalThreads *a, const LocalThreads *b) {
+    PROP_CHECK_EQ(a->next_id, b->next_id);
+    PROP_CHECK_EQ(a->review_requested, b->review_requested);
+    PROP_CHECK_STR(CS(a->request_note), CS(b->request_note));
+    PROP_CHECK_EQ(a->threads.len, b->threads.len);
+    for (usize i = 0; i < a->threads.len && i < b->threads.len; i++) {
+        const LocalThread *x = &a->threads.items[i], *y = &b->threads.items[i];
+        PROP_CHECK_EQ(x->id, y->id);
+        PROP_CHECK_STR(CS(x->path), CS(y->path));
+        PROP_CHECK_EQ(x->line, y->line);
+        PROP_CHECK_EQ(x->start_line, y->start_line);
+        PROP_CHECK_EQ(x->left, y->left);
+        PROP_CHECK_EQ(x->resolved, y->resolved);
+        PROP_CHECK_EQ(x->resolved_at, y->resolved_at);
+        PROP_CHECK_STR(CS(x->commit), CS(y->commit));
+        PROP_CHECK_STR(CS(x->quote), CS(y->quote));
+        PROP_CHECK_EQ(x->comments.len, y->comments.len);
+        for (usize k = 0; k < x->comments.len && k < y->comments.len; k++) {
+            const LocalComment *c = &x->comments.items[k], *e = &y->comments.items[k];
+            PROP_CHECK_EQ(c->id, e->id);
+            PROP_CHECK_STR(CS(c->author), CS(e->author));
+            PROP_CHECK_STR(CS(c->body), CS(e->body));
+            PROP_CHECK_EQ(c->time, e->time);
+            PROP_CHECK_EQ(c->delivered, e->delivered);
+        }
+    }
+}
+
+// The comments of a local review are what Rev and `rev agent` exchange through a file: what
+// one writes, the other reads, whatever the text.
+PROP(threads_prop_saved_threads_load_back, 200) {
+    app_begin();
+    const char *top = "/tmp/rev-tests-worktree";
+    char path[1024];
+    local_threads_path(top, path, sizeof path);
+    os_remove_file(path);
+    LocalThreads t = {0};
+    local_threads_load(&t, top);
+    u32 n = 0;
+    while (prop_more(p, &n, 3, 8)) {
+        LocalThread *th =
+            local_thread_add(&t, gen_cstr(p, 12), prop_u32(p, 5000), prop_u32(p, 5000),
+                             prop_bool(p), gen_cstr(p, 10), prop_bool(p) ? gen_cstr(p, 40) : NULL);
+        th->resolved = prop_bool(p);
+        th->resolved_at = prop_i64(p, 0, 4000000000ll);
+        u32 c = 0;
+        while (prop_more(p, &c, 2, 5)) {
+            local_thread_reply(&t, th, prop_bool(p) ? "you" : "agent", gen_cstr(p, 60));
+            array_last(&th->comments).delivered = prop_bool(p);
+        }
+    }
+    t.review_requested = prop_bool(p);
+    gen_field(p, t.request_note, sizeof t.request_note, 40);
+    local_threads_save(&t);
+
+    LocalThreads back = {0};
+    PROP_CHECK(local_threads_load(&back, top));
+    check_threads_equal(p, &t, &back);
+    // Nothing changed on disk: a second look reads nothing.
+    PROP_CHECK(!local_threads_load(&back, top));
+    for (usize i = 0; i < t.threads.len; i++)
+        PROP_CHECK(local_thread_find(&back, t.threads.items[i].id) == &back.threads.items[i]);
+    PROP_CHECK(local_thread_find(&back, t.next_id + 7) == NULL);
+    local_threads_free(&t);
+    local_threads_free(&back);
+}
+
+// The threads file is written by a program Rev does not control. Anything in it is read
+// without harm, and what was read can be written and read again unchanged.
+PROP(threads_prop_any_file_is_read_without_harm, 400) {
+    app_begin();
+    static const char *const k_keys[] = {"threads",
+                                         "comments",
+                                         "id",
+                                         "path",
+                                         "line",
+                                         "left",
+                                         "resolved",
+                                         "commit",
+                                         "quote",
+                                         "author",
+                                         "body",
+                                         "time",
+                                         "next_id",
+                                         "delivered",
+                                         "start_line",
+                                         "resolved_at",
+                                         "review_requested",
+                                         "request_note"};
+    const char *top = "/tmp/rev-tests-hostile";
+    char path[1024];
+    local_threads_path(top, path, sizeof path);
+    Str text = gen_hostile(p, k_keys, ARRAY_LEN(k_keys));
+    prop_note(p, "threads file: %.*s", STR_ARG(text));
+    PROP_CHECK(os_write_file(path, text));
+    LocalThreads t = {0};
+    PROP_CHECK(local_threads_load(&t, top));
+    for (usize i = 0; i < t.threads.len; i++) {
+        const LocalThread *th = &t.threads.items[i];
+        PROP_CHECK(th->path && th->commit && th->quote);
+        for (usize k = 0; k < th->comments.len; k++)
+            PROP_CHECK(th->comments.items[k].author && th->comments.items[k].body);
+    }
+    local_threads_save(&t);
+    LocalThreads back = {0};
+    PROP_CHECK(local_threads_load(&back, top));
+    check_threads_equal(p, &t, &back);
+    local_threads_free(&t);
+    local_threads_free(&back);
+    os_remove_file(path);
+}
+
+// --- the outbox --------------------------------------------------------------------------------
+
+static void outbox_empty(void) {
+    while (g.outbox.len) {
+        g.outbox.items[0]->sending = false;
+        outbox_discard(g.outbox.items[0]);
+    }
+}
+
+// What waits to be sent to GitHub survives a restart: every entry, in order, with its drafts.
+PROP(outbox_prop_saved_entries_load_back, 150) {
+    app_begin();
+    outbox_empty();
+    typedef struct Want {
+        OutEntry e;
+        OutDraft drafts[4];
+    } Want;
+    Want *want = arena_alloc_n(prop_arena(p), Want, 6);
+    u32 n = 0;
+    Item it = item_of("acme", "widgets", IT_PULL);
+    while (prop_more(p, &n, 3, 6)) {
+        Want *w = &want[n - 1];
+        gen_name(p, it.owner, sizeof it.owner);
+        gen_name(p, it.repo, sizeof it.repo);
+        it.number = 1 + prop_u32(p, 9000);
+        OutEntry *e = outbox_add((OutKind)prop_u32(p, OUT_READY), &it);
+        // Straight into the list: outbox_push would also start sending.
+        array_push(&g.outbox, e);
+        free(e->body), free(e->node_id), free(e->commit);
+        e->body = strdup(gen_cstr(p, 60));
+        e->target = prop_u64(p, 1ull << 40);
+        e->node_id = strdup(gen_cstr(p, 12));
+        e->commit = strdup(gen_cstr(p, 12));
+        e->event = (u8)prop_u32(p, 3);
+        gen_field(p, e->thread_id, sizeof e->thread_id, 10);
+        e->failed = prop_bool(p);
+        gen_field(p, e->error, sizeof e->error, 30);
+        e->draft_count = prop_u32(p, 4);
+        if (e->draft_count) e->drafts = calloc(e->draft_count, sizeof *e->drafts);
+        for (u32 k = 0; k < e->draft_count; k++) {
+            e->drafts[k] = (OutDraft){.path = strdup(gen_cstr(p, 12)),
+                                      .body = strdup(gen_cstr(p, 40)),
+                                      .line = prop_u32(p, 9000),
+                                      .start_line = prop_u32(p, 9000),
+                                      .left = prop_bool(p)};
+            w->drafts[k] = e->drafts[k];
+            w->drafts[k].path = str_cstr(prop_arena(p), CS(e->drafts[k].path));
+            w->drafts[k].body = str_cstr(prop_arena(p), CS(e->drafts[k].body));
+        }
+        w->e = *e;
+        w->e.body = str_cstr(prop_arena(p), CS(e->body));
+        w->e.node_id = str_cstr(prop_arena(p), CS(e->node_id));
+        w->e.commit = str_cstr(prop_arena(p), CS(e->commit));
+    }
+    u64 next_id = g.out_next_id;
+    outbox_save();
+    Str saved;
+    PROP_CHECK(os_read_file(prop_arena(p), store_path("outbox.json"), &saved));
+    outbox_empty();
+    PROP_CHECK(os_write_file(store_path("outbox.json"), saved));
+    outbox_load();
+
+    PROP_CHECK_EQ(g.out_next_id, next_id);
+    PROP_CHECK_EQ(g.outbox.len, n);
+    for (u32 i = 0; i < n && i < g.outbox.len; i++) {
+        const OutEntry *x = &want[i].e, *y = g.outbox.items[i];
+        PROP_CHECK_EQ(x->id, y->id);
+        PROP_CHECK_EQ(x->kind, y->kind);
+        PROP_CHECK_STR(CS(x->owner), CS(y->owner));
+        PROP_CHECK_STR(CS(x->repo), CS(y->repo));
+        PROP_CHECK_EQ(x->number, y->number);
+        PROP_CHECK_STR(CS(x->body), CS(y->body));
+        PROP_CHECK_EQ(x->target, y->target);
+        PROP_CHECK_STR(CS(x->node_id), CS(y->node_id));
+        PROP_CHECK_STR(CS(x->commit), CS(y->commit));
+        PROP_CHECK_EQ(x->event, y->event);
+        PROP_CHECK_STR(CS(x->thread_id), CS(y->thread_id));
+        PROP_CHECK_EQ(x->failed, y->failed);
+        PROP_CHECK_STR(CS(x->error), CS(y->error));
+        PROP_CHECK_EQ(x->created, y->created);
+        PROP_CHECK(!y->sending);
+        PROP_CHECK_EQ(x->draft_count, y->draft_count);
+        for (u32 k = 0; k < x->draft_count && k < y->draft_count; k++) {
+            PROP_CHECK_STR(CS(want[i].drafts[k].path), CS(y->drafts[k].path));
+            PROP_CHECK_STR(CS(want[i].drafts[k].body), CS(y->drafts[k].body));
+            PROP_CHECK_EQ(want[i].drafts[k].line, y->drafts[k].line);
+            PROP_CHECK_EQ(want[i].drafts[k].start_line, y->drafts[k].start_line);
+            PROP_CHECK_EQ(want[i].drafts[k].left, y->drafts[k].left);
+        }
+    }
+    outbox_empty();
+}
+
+// An outbox file of any content is read without harm, and every entry read has its texts.
+PROP(outbox_prop_any_file_is_read_without_harm, 400) {
+    app_begin();
+    outbox_empty();
+    static const char *const k_keys[] = {
+        "entries", "drafts",  "id",      "kind",   "owner",      "repo",   "number",
+        "body",    "target",  "node_id", "commit", "event",      "failed", "thread_id",
+        "error",   "created", "path",    "line",   "start_line", "left",   "next_id"};
+    Str text = gen_hostile(p, k_keys, ARRAY_LEN(k_keys));
+    prop_note(p, "outbox.json: %.*s", STR_ARG(text));
+    PROP_CHECK(os_write_file(store_path("outbox.json"), text));
+    outbox_load();
+    PROP_CHECK(g.out_next_id >= 1);
+    for (usize i = 0; i < g.outbox.len; i++) {
+        const OutEntry *e = g.outbox.items[i];
+        PROP_CHECK(e->body && e->node_id && e->commit);
+        PROP_CHECK(memchr(e->owner, 0, sizeof e->owner) && memchr(e->repo, 0, sizeof e->repo));
+        PROP_CHECK(!e->draft_count || e->drafts);
+        for (u32 k = 0; k < e->draft_count; k++) PROP_CHECK(e->drafts[k].path && e->drafts[k].body);
+    }
+    outbox_empty();
+}
+
+// --- diffs -------------------------------------------------------------------------------------
+
+typedef Array(Str) LineList;
+
+static void lines_of(Str text, LineList *out) {
+    usize start = 0;
+    for (usize i = 0; i < text.len; i++)
+        if (text.ptr[i] == '\n') {
+            array_push(out, str_sub(text, start, i));
+            start = i + 1;
+        }
+}
+
+static bool git_ok(const char *dir, const char *const *args) {
+    Str out, err;
+    return repo_git(g.frame, dir, &out, &err, args);
+}
+
+// A repository with one commit, made once and committed to again by each case.
+static const char *diff_repo(void) {
+    static char dir[] = "/tmp/rev-tests-repo-XXXXXX";
+    static bool made;
+    if (made) return dir;
+    made = true;
+    if (!mkdtemp(dir)) return NULL;
+    const char *init[] = {"init", "-q", "-b", "main", NULL};
+    const char *name[] = {"config", "user.name", "Ada Lovelace", NULL};
+    const char *mail[] = {"config", "user.email", "ada@example.com", NULL};
+    const char *sign[] = {"config", "commit.gpgsign", "false", NULL};
+    if (!git_ok(dir, init) || !git_ok(dir, name) || !git_ok(dir, mail) || !git_ok(dir, sign))
+        return NULL;
+    return dir;
+}
+
+// Lines that end with a line break and hold no carriage return, which git may treat apart.
+static Str gen_text(Prop *p, u32 max_lines) {
+    Str s = prop_lines(p, max_lines, 12);
+    char *out = arena_alloc_n(prop_arena(p), char, s.len + 2);
+    usize n = 0;
+    for (usize i = 0; i < s.len; i++)
+        if (s.ptr[i] != '\r') out[n++] = s.ptr[i];
+    if (n && out[n - 1] != '\n') out[n++] = '\n';
+    return (Str){out, n};
+}
+
+// The diff Rev shows is the change that was made: its hunks, applied to the old text, give the
+// new text; its line numbers are the lines' places in the two files; its counts are the lines
+// added and removed; and each hunk is a patch that git can take back out of the worktree.
+PROP(diff_prop_hunks_turn_the_old_text_into_the_new, 40) {
+    app_begin();
+    const char *dir = diff_repo();
+    PROP_CHECK(dir != NULL);
+    if (prop_failed(p)) return;
+    Str old_text = gen_text(p, 24), new_text = gen_text(p, 24);
+    bool full = prop_bool(p);
+    prop_note(p, "old:\n%.*snew:\n%.*s%s", STR_ARG(old_text), STR_ARG(new_text),
+              full ? "with the unchanged lines" : "");
+    const char *file = fmt("%s/f.txt", dir);
+    const char *add[] = {"add", "-A", NULL};
+    const char *commit[] = {"commit", "-q", "--allow-empty", "-m", "case", NULL};
+    PROP_CHECK(os_write_file(file, old_text));
+    PROP_CHECK(git_ok(dir, add) && git_ok(dir, commit));
+    PROP_CHECK(os_write_file(file, new_text));
+    if (prop_failed(p)) return;
+
+    DiffSpec spec = {.full = full};
+    snprintf(spec.dir, sizeof spec.dir, "%s", dir);
+    snprintf(spec.old_rev, sizeof spec.old_rev, "HEAD");
+    Diff *d = diff_load(&spec);
+    PROP_CHECK(d && !d->error.len);
+    if (!d || prop_failed(p)) {
+        diff_free(d);
+        return;
+    }
+    if (str_eq(old_text, new_text)) {
+        PROP_CHECK_EQ(d->file_count, 0);
+        diff_free(d);
+        return;
+    }
+    PROP_CHECK_EQ(d->file_count, 1);
+    if (prop_failed(p)) {
+        diff_free(d);
+        return;
+    }
+    const DFile *f = &d->files[0];
+    PROP_CHECK_STR(f->path, S("f.txt"));
+    PROP_CHECK_EQ(f->status, 'M');
+    PROP_CHECK(!f->binary);
+
+    LineList olds = {0}, news = {0};
+    lines_of(old_text, &olds);
+    lines_of(new_text, &news);
+    u32 at_old = 0, at_new = 0, added = 0, removed = 0;
+    for (u32 h = 0; h < f->hunk_count && !prop_failed(p); h++) {
+        const DHunk *hk = &f->hunks[h];
+        // What lies between two hunks is unchanged.
+        u32 first_old = hk->old_count ? hk->old_start - 1 : hk->old_start;
+        PROP_CHECK(first_old >= at_old && first_old <= olds.len);
+        if (prop_failed(p)) break;
+        for (; at_old < first_old; at_old++, at_new++) {
+            PROP_CHECK(at_new < news.len);
+            if (prop_failed(p)) break;
+            PROP_CHECK_STR(olds.items[at_old], news.items[at_new]);
+        }
+        u32 hunk_old = 0, hunk_new = 0;
+        for (u32 i = 0; i < hk->line_count && !prop_failed(p); i++) {
+            const DLine *l = &hk->lines[i];
+            if (l->kind != '+') {
+                PROP_CHECK(at_old < olds.len);
+                if (prop_failed(p)) break;
+                PROP_CHECK_STR(l->text, olds.items[at_old]);
+                PROP_CHECK_EQ(l->old_no, at_old + 1);
+                at_old++, hunk_old++;
+            } else {
+                PROP_CHECK_EQ(l->old_no, 0);
+            }
+            if (l->kind != '-') {
+                PROP_CHECK(at_new < news.len);
+                if (prop_failed(p)) break;
+                PROP_CHECK_STR(l->text, news.items[at_new]);
+                PROP_CHECK_EQ(l->new_no, at_new + 1);
+                at_new++, hunk_new++;
+            } else {
+                PROP_CHECK_EQ(l->new_no, 0);
+            }
+            PROP_CHECK(l->kind == ' ' || l->kind == '+' || l->kind == '-');
+            added += l->kind == '+';
+            removed += l->kind == '-';
+        }
+        PROP_CHECK_EQ(hunk_old, hk->old_count);
+        PROP_CHECK_EQ(hunk_new, hk->new_count);
+
+        // The hunk alone is a patch that takes its change back, as Revert does.
+        char tmp[] = "/tmp/rev-tests-patch-XXXXXX";
+        int fd = mkstemp(tmp);
+        PROP_CHECK(fd >= 0);
+        if (fd >= 0) close(fd);
+        PROP_CHECK(os_write_file(tmp, diff_hunk_patch(g.frame, f, hk)));
+        const char *check[] = {"apply", "-R", "--check", "--whitespace=nowarn", tmp, NULL};
+        PROP_CHECK(git_ok(dir, check));
+        os_remove_file(tmp);
+    }
+    if (!prop_failed(p)) {
+        for (; at_old < olds.len; at_old++, at_new++) {
+            PROP_CHECK(at_new < news.len);
+            if (prop_failed(p)) break;
+            PROP_CHECK_STR(olds.items[at_old], news.items[at_new]);
+        }
+        PROP_CHECK_EQ(at_new, news.len);
+        PROP_CHECK_EQ(added, f->added);
+        PROP_CHECK_EQ(removed, f->removed);
+        PROP_CHECK_EQ(d->added, f->added);
+        PROP_CHECK_EQ(d->removed, f->removed);
+        PROP_CHECK(f->hunk_count >= 1);
+        // With the unchanged lines, the one hunk is the whole of both files.
+        if (full) {
+            PROP_CHECK_EQ(f->hunk_count, 1);
+            PROP_CHECK_EQ(f->hunks[0].old_count, olds.len);
+            PROP_CHECK_EQ(f->hunks[0].new_count, news.len);
+        }
+    }
+    array_free(&olds);
+    array_free(&news);
+    diff_free(d);
+}
+
+TEST(diff_new_deleted_and_untracked_files) {
+    app_begin();
+    const char *dir = diff_repo();
+    CHECK(dir != NULL);
+    if (!dir) return;
+    const char *add[] = {"add", "-A", NULL};
+    const char *commit[] = {"commit", "-q", "--allow-empty", "-m", "files", NULL};
+    CHECK(os_write_file(fmt("%s/f.txt", dir), S("one\ntwo\n")));
+    CHECK(os_write_file(fmt("%s/gone.txt", dir), S("bye\n")));
+    CHECK(git_ok(dir, add) && git_ok(dir, commit));
+    os_remove_file(fmt("%s/gone.txt", dir));
+    CHECK(os_write_file(fmt("%s/new.txt", dir), S("hello\nworld\n")));
+
+    DiffSpec spec = {0};
+    snprintf(spec.dir, sizeof spec.dir, "%s", dir);
+    snprintf(spec.old_rev, sizeof spec.old_rev, "HEAD");
+    Diff *d = diff_load(&spec);
+    CHECK(d && !d->error.len);
+    if (d && d->file_count == 2) {
+        // In the order of their paths.
+        CHECK_STR(d->files[0].path, S("gone.txt"));
+        CHECK_EQ(d->files[0].status, 'D');
+        CHECK_EQ(d->files[0].removed, 1);
+        CHECK_STR(d->files[1].path, S("new.txt"));
+        CHECK_EQ(d->files[1].status, 'A');
+        CHECK_EQ(d->files[1].added, 2);
+        CHECK_EQ(d->files[1].hunk_count, 1);
+        CHECK_STR(d->files[1].hunks[0].lines[1].text, S("world"));
+        CHECK_EQ(d->added, 2);
+        CHECK_EQ(d->removed, 1);
+    } else {
+        CHECK_EQ(d ? d->file_count : 0, 2);
+    }
+    diff_free(d);
+    os_remove_file(fmt("%s/new.txt", dir));
+
+    // A revision that does not exist is an error to show, not a diff.
+    snprintf(spec.old_rev, sizeof spec.old_rev, "no-such-revision");
+    d = diff_load(&spec);
+    CHECK(d && d->error.len > 0);
+    CHECK_EQ(d ? d->file_count : 1, 0);
+    diff_free(d);
+}
+
+// --- the lexer ---------------------------------------------------------------------------------
+
+// Any line of any file gets one known color for each of its bytes, and none beyond them.
+PROP(syntax_prop_every_byte_gets_a_color, 500) {
+    static const char *const k_paths[] = {"a.c",      "x.py",  "m.go",    "lib.rs",
+                                          "app.js",   "q.sql", "t.md",    "core.clj",
+                                          "Makefile", "",      "a/b.d/c", ".h"};
+    Str path = prop_chance(p, 80) ? prop_one_of(p, k_paths, ARRAY_LEN(k_paths)) : prop_ascii(p, 12);
+    Str line =
+        prop_chance(p, 60) ? prop_from(p, S("ab \"'/*#-`\\(0x1f.{}\n"), 60) : prop_bytes(p, 80);
+    prop_note(p, "path \"%.*s\" line \"%.*s\"", STR_ARG(path), STR_ARG(line));
+    // Exactly as long as the line, so that a write past it is caught by the sanitizer.
+    u8 *out = malloc(line.len ? line.len : 1);
+    char *copy = malloc(line.len ? line.len : 1);
+    memcpy(copy, line.ptr, line.len);
+    memset(out, 0xee, line.len);
+    syntax_line(path, (Str){copy, line.len}, out);
+    for (usize i = 0; i < line.len; i++) PROP_CHECK(out[i] <= SYN_FUNC);
+    free(copy);
+    free(out);
+}
+
+TEST(syntax_colors_of_a_c_line) {
+    Str line = S("if (x == 42) return \"no\"; // done");
+    u8 out[64];
+    syntax_line(S("src/main.c"), line, out);
+    CHECK_EQ(out[0], SYN_KEYWORD);
+    CHECK_EQ(out[1], SYN_KEYWORD);
+    CHECK_EQ(out[2], SYN_NONE);
+    CHECK_EQ(out[9], SYN_NUMBER);
+    CHECK_EQ(out[13], SYN_KEYWORD);
+    CHECK_EQ(out[20], SYN_STRING);
+    CHECK_EQ(out[23], SYN_STRING);
+    CHECK_EQ(out[24], SYN_NONE);
+    CHECK_EQ(out[26], SYN_COMMENT);
+    CHECK_EQ(out[line.len - 1], SYN_COMMENT);
+    // Prose is left alone, and a script's comment starts with its own sign.
+    syntax_line(S("notes.md"), line, out);
+    for (usize i = 0; i < line.len; i++) CHECK_EQ(out[i], SYN_NONE);
+    Str py = S("x = 1 # one // two");
+    syntax_line(S("a.py"), py, out);
+    CHECK_EQ(out[4], SYN_NUMBER);
+    CHECK_EQ(out[6], SYN_COMMENT);
+    CHECK_EQ(out[py.len - 1], SYN_COMMENT);
+}
+
+// --- GitHub's answers --------------------------------------------------------------------------
+
+// The combined document of an item comes from the network and from a cache on disk. Whatever
+// it holds, reading it gives nothing or an item whose lists can be walked.
+PROP(gh_prop_any_document_is_read_without_harm, 600) {
+    app_begin();
+    static const char *const k_keys[] = {"issue",
+                                         "pull",
+                                         "repo",
+                                         "number",
+                                         "title",
+                                         "user",
+                                         "login",
+                                         "labels",
+                                         "name",
+                                         "state",
+                                         "body",
+                                         "comments",
+                                         "reviews",
+                                         "timeline",
+                                         "commits",
+                                         "checks",
+                                         "event",
+                                         "actor",
+                                         "label",
+                                         "id",
+                                         "path",
+                                         "line",
+                                         "side",
+                                         "head",
+                                         "base",
+                                         "sha",
+                                         "ref",
+                                         "created_at",
+                                         "commit",
+                                         "author",
+                                         "date",
+                                         "message",
+                                         "merged",
+                                         "draft",
+                                         "check_runs",
+                                         "review_comments",
+                                         "thread_states",
+                                         "in_reply_to_id",
+                                         "requested_reviewers",
+                                         "requested_teams",
+                                         "diff_hunk",
+                                         "submitted_at",
+                                         "conclusion",
+                                         "status",
+                                         "rename",
+                                         "from",
+                                         "to",
+                                         "source",
+                                         "pull_request_review_id",
+                                         "original_line",
+                                         "start_line",
+                                         "commit_id"};
+    Str doc = gen_hostile(p, k_keys, ARRAY_LEN(k_keys));
+    // Often with the one thing a document must have, so that the rest is read.
+    if (prop_chance(p, 70))
+        doc =
+            str_fmt(prop_arena(p), "{\"issue\":{\"number\":3,\"x\":%.*s},\"pull\":%.*s,\"x\":%.*s",
+                    STR_ARG(gen_hostile(p, k_keys, ARRAY_LEN(k_keys))),
+                    STR_ARG(gen_hostile(p, k_keys, ARRAY_LEN(k_keys))),
+                    STR_ARG(str_sub(doc, doc.len ? 1 : 0, doc.len)));
+    prop_note(p, "document: %.*s", STR_ARG(doc));
+    ItemKind kind = IT_ISSUE;
+    ItemData *d = gh_parse_item(doc, &kind, prop_i64(p, 0, 2000000000), "tester");
+    if (d) {
+        PROP_CHECK(kind == IT_PULL || kind == IT_ISSUE);
+        PROP_CHECK(!d->label_count || d->labels);
+        usize total = d->title.len + d->author.len + d->body.len;
+        for (u32 i = 0; i < d->label_count; i++) total += d->labels[i].len;
+        PROP_CHECK(total < doc.len + 1);
+    }
+    item_data_free(d);
+}
+
+TEST(gh_parse_reads_an_issue_and_a_pull_request) {
+    app_begin();
+    ItemKind kind = IT_PULL;
+    Str issue = S("{\"issue\":{\"number\":3,\"title\":\"Negative sizes\",\"state\":\"closed\","
+                  "\"user\":{\"login\":\"linus\"},\"body\":\"It prints garbage.\",\"comments\":2,"
+                  "\"labels\":[{\"name\":\"bug\"},{\"name\":\"good first issue\"}]}}");
+    ItemData *d = gh_parse_item(issue, &kind, 0, "tester");
+    CHECK(d != NULL);
+    if (d) {
+        CHECK_EQ(kind, IT_ISSUE);
+        CHECK_STR(d->title, S("Negative sizes"));
+        CHECK_STR(d->author, S("linus"));
+        CHECK_STR(d->body, S("It prints garbage."));
+        CHECK_EQ(d->state, ST_CLOSED);
+        CHECK_EQ(d->comment_count, 2);
+        CHECK_EQ(d->label_count, 2);
+        if (d->label_count == 2) CHECK_STR(d->labels[1], S("good first issue"));
+    }
+    item_data_free(d);
+
+    Str pull = S("{\"issue\":{\"number\":7,\"title\":\"Add scaling\",\"state\":\"open\"},"
+                 "\"pull\":{\"node_id\":\"PR_1\",\"draft\":false}}");
+    d = gh_parse_item(pull, &kind, 0, "tester");
+    CHECK(d != NULL);
+    if (d) {
+        CHECK_EQ(kind, IT_PULL);
+        CHECK_EQ(d->state, ST_OPEN);
+        CHECK_STR(d->node_id, S("PR_1"));
+    }
+    item_data_free(d);
+
+    // Not a document of an item: no issue, an issue without a number, not JSON at all.
+    CHECK(gh_parse_item(S("{\"pull\":{}}"), &kind, 0, "tester") == NULL);
+    CHECK(gh_parse_item(S("{\"issue\":{\"title\":\"x\"}}"), &kind, 0, "tester") == NULL);
+    CHECK(gh_parse_item(S("{\"issue\":[1,2]}"), &kind, 0, "tester") == NULL);
+    CHECK(gh_parse_item(S("not json"), &kind, 0, "tester") == NULL);
+    CHECK(gh_parse_item(S(""), &kind, 0, "tester") == NULL);
+}

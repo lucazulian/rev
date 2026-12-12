@@ -1,0 +1,93 @@
+# Changes
+
+The Changes of a pull request are its diff, read change by change. The same view shows the diff
+of one commit, the "New changes" since you last marked a pull request Done, and the changes of
+a [local repository](local-review.md).
+
+## Using it
+
+### The repository's copy
+
+To show a diff Rev keeps a copy of the repository (see [repositories.md](repositories.md)).
+Repositories up to 100 MB are copied without asking, as soon as a pull request of theirs is in
+the inbox. For a larger one the Changes show its size and **Fetch the repository**, once.
+
+### The layout
+
+On the left, the changed files as a tree, with `A`, `M`, `D` or `R` for added, modified,
+deleted, renamed, and a check for files wholly reviewed (a dot for partly). On the right, the
+files one after the other, each with its hunks. `W` moves the keys between the two; in the
+tree, `J` and `K` choose a file and Enter jumps to it.
+
+The header of the file at the top of the view stays in sight while its lines scroll. A click on
+a header folds the file.
+
+Inside a changed line, the words that changed are marked. Code is colored by its language.
+
+`E`, or "Show unchanged lines", shows each file whole instead of three lines around each
+change; `E` again goes back.
+
+### Reviewed
+
+Every hunk has **Mark as reviewed**, and every file a **Reviewed** box that marks all its hunks
+(Shift `R` with the pointer or the cursor anywhere in the file). The bar at the top filters:
+
+| Tab | Key | Shows |
+| --- | --- | --- |
+| Unreviewed | `1` | What is left to read. Marking something makes it leave the list |
+| Reviewed | `2` | What you marked |
+| All | `3` | Everything |
+
+Each tab shows its count. When nothing is left, Unreviewed says "All changes reviewed".
+
+What is reviewed is remembered by the content of the change, not by its position or commit. So
+after a rebase or a force-push, the changes you read are still marked, and only what is really
+new shows as unreviewed. A hunk that was edited counts as new.
+
+The marks are kept on this computer (see [storage.md](storage.md)); they are not GitHub's
+"Viewed" checkboxes.
+
+### Moving
+
+| Key | What it does |
+| --- | --- |
+| `J`, `K` | Next, previous line, thread or file header |
+| Ctrl `K`, Ctrl `M`, Ctrl `J` | The cursor to the top, middle, bottom of the view |
+| Ctrl `D`, Ctrl `U` | Half a page |
+| `N`, `P` | Next, previous thread |
+
+Contextual keys act on the line under the pointer, when the pointer moved last, else on the
+cursor's line.
+
+### Comments on lines
+
+Shift `C` on a line, or the `+` that appears at its left, opens a box under it. To comment on
+several lines, hold Shift `C` and move the pointer to the last line, then release.
+
+On a pull request such a comment is a draft of your [review](reviews.md). Threads already on
+the pull request are shown under their lines, with Reply (Shift `C`) and Resolve (Shift `S`).
+
+### The whole file
+
+Cmd Click on a line opens the file at that line in a new tab, at the pull request's head, with
+its blame and history (see [files-and-search.md](files-and-search.md)). Cmd Shift `F` searches
+all files at that revision.
+
+### One commit, and New changes
+
+A commit opened from the Commits section, and the "New changes" opened from the inbox, use the
+same view with a banner saying what is compared, and **Show all changes** to return to the
+whole pull request. Reviewed marks are shared: a hunk read in a commit is read in the whole.
+
+In the diff of one commit, only the threads that sit exactly on its lines are shown.
+
+## Limits
+
+- One column only: no side-by-side view.
+- Whole files that are binary are named but not shown; images are not rendered.
+- Lines longer than 600 bytes are cut.
+- Whitespace changes cannot be hidden.
+- Syntax colors come from a small built-in lexer (keywords, strings, comments, numbers), not a
+  grammar per language.
+- Renames are detected by git; a file both renamed and heavily edited may show as a deletion
+  and an addition.

@@ -1,0 +1,847 @@
+// sync: everything that talks to GitHub or to a remote, off the main thread: who the token
+// belongs to, the notifications, the items, the clones, and the outbox of what the person did.
+#include "app/app.h"
+
+#include "base/base64.h"
+#include "platform/os.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <time.h>
+
+static void run_job(const char *name, JobFn fn, void *arg) {
+    g.jobs++;
+    pool_submit_named(g.pool, name, fn, arg);
+}
+
+static void job_end(void) {
+    if (g.jobs) g.jobs--;
+    g.dirty = true;
+}
+
+// --- connecting
+// -----------------------------------------------------------------------------------
+
+typedef struct ConnectJob {
+    char token[HOST_MAX_TOKEN + 1];
+    char login[64];
+    char error[300];
+    bool ok, from_cli;
+} ConnectJob;
+
+static void connect_run(void *arg) {
+    ConnectJob *j = arg;
+    Arena *a = arena_new(KB(64));
+    Str error = S("");
+    if (!j->token[0]) {
+        HostTokenSource src = {.use_cli = true};
+        Str token;
+        if (hosting_token(a, &src, &token, &error)) {
+            copy_str(j->token, sizeof j->token, token);
+            j->from_cli = true;
+        }
+    }
+    if (j->token[0]) {
+        HostClient c = {.api_base = str_from_cstr(g.api_base),
+                        .token = str_from_cstr(j->token),
+                        .owner = S("x"), // asked of no repository: the names only have to be names
+                        .repo = S("x"),
+                        .timeout_ms = 20000};
+        Str login;
+        if (hosting_fetch_user(a, &c, &login, &error)) {
+            copy_str(j->login, sizeof j->login, login);
+            j->ok = true;
+        }
+    } else if (!error.len) {
+        error = S("no token: sign in with the GitHub CLI or paste a personal access token");
+    }
+    if (!j->ok) copy_str(j->error, sizeof j->error, error);
+    arena_free(a);
+}
+
+static void git_auth_env(void) {
+    Arena *a = arena_new(KB(8));
+    Str pair = str_fmt(a, "x-access-token:%s", g.token);
+    Str b64 = base64_encode(a, pair);
+    setenv("GIT_CONFIG_COUNT", "1", 1);
+    setenv("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader", 1);
+    setenv("GIT_CONFIG_VALUE_0", str_fmt(a, "Authorization: Basic %.*s", STR_ARG(b64)).ptr, 1);
+    setenv("GIT_TERMINAL_PROMPT", "0", 1);
+    arena_free(a);
+}
+
+static void connect_done(void *arg) {
+    ConnectJob *j = arg;
+    g.connecting = false;
+    if (j->ok) {
+        snprintf(g.token, sizeof g.token, "%s", j->token);
+        snprintf(g.login, sizeof g.login, "%s", j->login);
+        g.connected = true;
+        g.connect_error[0] = 0;
+        if (!j->from_cli && !getenv("REV_TOKEN")) token_save();
+        git_auth_env();
+        g.next_poll_ns = 0;
+    } else {
+        snprintf(g.connect_error, sizeof g.connect_error, "%s", j->error);
+    }
+    free(j);
+    job_end();
+}
+
+static void connect_job(void *arg) {
+    connect_run(arg);
+    pool_post_main(g.pool, connect_done, arg);
+}
+
+void sync_connect(void) {
+    if (g.connecting) return;
+    ConnectJob *j = calloc(1, sizeof *j);
+    ASSERT(j);
+    const char *env = getenv("REV_TOKEN");
+    if (env && *env)
+        snprintf(j->token, sizeof j->token, "%s", env);
+    else
+        snprintf(j->token, sizeof j->token, "%s", g.token);
+    g.connecting = true;
+    run_job("Connect", connect_job, j);
+}
+
+// --- one item
+// -----------------------------------------------------------------------------------------
+
+static void cache_path(const char *owner, const char *repo, u32 number, char *out, usize cap) {
+    snprintf(out, cap, "%s/cache/%s_%s_%u.json", g.data_dir, owner, repo, number);
+}
+
+typedef struct ItemJob {
+    Item *it;
+    char owner[64], repo[104], login[64];
+    u32 number;
+    ItemKind kind;
+    i64 done_at;
+    ItemData *d;
+    char error[200];
+} ItemJob;
+
+static void maybe_prefetch(Item *it);
+
+static void item_apply(Item *it, ItemData *d, ItemKind kind) {
+    if (!d) return;
+    item_data_free(it->d);
+    it->d = d;
+    it->kind = kind;
+    it->generation++;
+    copy_str(it->title, sizeof it->title, d->title);
+    d->fetched = (i64)time(NULL);
+}
+
+static void item_job_done(void *arg) {
+    ItemJob *j = arg;
+    Item *it = j->it;
+    it->loading = false;
+    if (j->d) {
+        item_apply(it, j->d, j->kind);
+        it->error[0] = 0;
+        // Tell the person, once per notification, when the group asks for it.
+        if (it->in_inbox && !it->notified) {
+            it->notified = true;
+            const Group *gr = &g.settings.groups[item_group(it)];
+            if (g.settings.notifications && gr->notify && !window_has_focus(g.window))
+                window_notify(g.window, fmt("%s/%s #%u", it->owner, it->repo, it->number),
+                              it->title);
+        }
+        maybe_prefetch(it);
+    } else {
+        snprintf(it->error, sizeof it->error, "%s", j->error);
+    }
+    free(j);
+    job_end();
+}
+
+static void item_job_run(void *arg) {
+    ItemJob *j = arg;
+    Arena *a = arena_new(MB(1));
+    Str doc, error = S("");
+    ItemKind kind = j->kind;
+    if (gh_fetch_item(a, j->owner, j->repo, j->number, &kind, &doc, &error)) {
+        char path[1200];
+        cache_path(j->owner, j->repo, j->number, path, sizeof path);
+        os_write_file(path, doc);
+        j->d = gh_parse_item(doc, &kind, j->done_at, j->login);
+        j->kind = kind;
+        if (!j->d) snprintf(j->error, sizeof j->error, "the answer could not be read");
+    } else {
+        copy_str(j->error, sizeof j->error, error);
+    }
+    arena_free(a);
+    pool_post_main(g.pool, item_job_done, j);
+}
+
+void sync_item(Item *it) {
+    if (it->loading || !g.connected) return;
+    ItemJob *j = calloc(1, sizeof *j);
+    ASSERT(j);
+    j->it = it;
+    snprintf(j->owner, sizeof j->owner, "%s", it->owner);
+    snprintf(j->repo, sizeof j->repo, "%s", it->repo);
+    snprintf(j->login, sizeof j->login, "%s", g.login);
+    j->number = it->number;
+    j->kind = it->kind;
+    j->done_at = it->done_at;
+    it->loading = true;
+    run_job("Item", item_job_run, j);
+}
+
+void sync_item_cached(Item *it) {
+    char path[1200];
+    cache_path(it->owner, it->repo, it->number, path, sizeof path);
+    Arena *a = arena_new(MB(1));
+    Str doc;
+    if (os_read_file(a, path, &doc)) {
+        ItemKind kind = it->kind;
+        ItemData *d = gh_parse_item(doc, &kind, it->done_at, g.login);
+        if (d) {
+            i64 fetched = os_file_info(path).mtime_ns / 1000000000ll;
+            item_apply(it, d, kind);
+            d->fetched = fetched;
+        }
+    }
+    arena_free(a);
+}
+
+// --- clones: one git network operation at a time
+// ---------------------------------------------------------
+
+typedef struct RepoTask {
+    char owner[64], repo[104];
+    u32 number; // a pull request whose commits are wanted; 0: the branches
+    char base_ref[200];
+    bool ok;
+    char error[240];
+} RepoTask;
+
+typedef struct RepoState {
+    char owner[64], repo[104];
+    char error[240];
+    i64 fetched;
+} RepoState;
+
+static Array(RepoTask *) g_tasks;
+static bool g_task_running;
+static char g_running_owner[64], g_running_repo[104];
+static Array(RepoState) g_repos;
+
+static RepoState *repo_state(const char *owner, const char *repo) {
+    for (usize i = 0; i < g_repos.len; i++)
+        if (strcasecmp(g_repos.items[i].owner, owner) == 0 &&
+            strcasecmp(g_repos.items[i].repo, repo) == 0)
+            return &g_repos.items[i];
+    RepoState s = {0};
+    snprintf(s.owner, sizeof s.owner, "%s", owner);
+    snprintf(s.repo, sizeof s.repo, "%s", repo);
+    array_push(&g_repos, s);
+    return &array_last(&g_repos);
+}
+
+static void remote_url(const char *owner, const char *repo, char *out, usize cap) {
+    const char *base = getenv("REV_CLONE_BASE"); // tests: a folder of bare repositories
+    if (base && *base)
+        snprintf(out, cap, "%s/%s/%s.git", base, owner, repo);
+    else
+        snprintf(out, cap, "https://github.com/%s/%s.git", owner, repo);
+}
+
+bool sync_fetch_pull_refs(Arena *arena, const char *owner, const char *repo, u32 number,
+                          const char *base_ref, Str *error) {
+    char dir[1024];
+    repo_clone_dir(owner, repo, dir, sizeof dir);
+    Str out, err;
+    const char *args[10];
+    u32 n = 0;
+    args[n++] = "fetch";
+    args[n++] = "--quiet";
+    args[n++] = "--no-tags";
+    args[n++] = "origin";
+    if (number) {
+        args[n++] = str_fmt(arena, "+refs/pull/%u/head:refs/rev/pull/%u", number, number).ptr;
+        if (base_ref && *base_ref)
+            args[n++] = str_fmt(arena, "+refs/heads/%s:refs/heads/%s", base_ref, base_ref).ptr;
+    } else {
+        args[n++] = "+refs/heads/*:refs/heads/*";
+    }
+    args[n] = NULL;
+    if (!repo_git_auth(arena, dir, &out, &err, args)) {
+        *error = err.len ? err : S("git fetch failed");
+        return false;
+    }
+    return true;
+}
+
+static void task_start_next(void);
+
+static void task_done(void *arg) {
+    RepoTask *t = arg;
+    RepoState *s = repo_state(t->owner, t->repo);
+    snprintf(s->error, sizeof s->error, "%s", t->ok ? "" : t->error);
+    if (t->ok) s->fetched = (i64)time(NULL);
+    g.repo_generation++;
+    free(t);
+    g_task_running = false;
+    job_end();
+    task_start_next();
+}
+
+static void task_run(void *arg) {
+    RepoTask *t = arg;
+    Arena *a = arena_new(KB(256));
+    char dir[1024], url[600];
+    repo_clone_dir(t->owner, t->repo, dir, sizeof dir);
+    remote_url(t->owner, t->repo, url, sizeof url);
+    Str out, err = S("");
+    t->ok = true;
+    if (!repo_is_cloned(t->owner, t->repo)) {
+        char parent[1024];
+        snprintf(parent, sizeof parent, "%s", dir);
+        char *slash = strrchr(parent, '/');
+        if (slash) *slash = 0;
+        mkdir(parent, 0700);
+        const char *args[] = {"clone", "--bare", "--quiet", url, dir, NULL};
+        if (!repo_git_auth(a, parent, &out, &err, args)) {
+            t->ok = false;
+            copy_str(t->error, sizeof t->error, err.len ? err : S("git clone failed"));
+        }
+    }
+    if (t->ok) {
+        Str error = S("");
+        if (!sync_fetch_pull_refs(a, t->owner, t->repo, t->number, t->base_ref, &error)) {
+            t->ok = false;
+            copy_str(t->error, sizeof t->error, error);
+        }
+    }
+    arena_free(a);
+    pool_post_main(g.pool, task_done, t);
+}
+
+static void task_start_next(void) {
+    if (g_task_running || !g_tasks.len) return;
+    RepoTask *t = g_tasks.items[0];
+    array_remove(&g_tasks, 0);
+    g_task_running = true;
+    snprintf(g_running_owner, sizeof g_running_owner, "%s", t->owner);
+    snprintf(g_running_repo, sizeof g_running_repo, "%s", t->repo);
+    run_job("Git", task_run, t);
+}
+
+static void task_add(const char *owner, const char *repo, u32 number, const char *base_ref) {
+    for (usize i = 0; i < g_tasks.len; i++) {
+        RepoTask *t = g_tasks.items[i];
+        if (t->number == number && strcasecmp(t->owner, owner) == 0 &&
+            strcasecmp(t->repo, repo) == 0)
+            return;
+    }
+    RepoTask *t = calloc(1, sizeof *t);
+    ASSERT(t);
+    snprintf(t->owner, sizeof t->owner, "%s", owner);
+    snprintf(t->repo, sizeof t->repo, "%s", repo);
+    snprintf(t->base_ref, sizeof t->base_ref, "%s", base_ref ? base_ref : "");
+    t->number = number;
+    array_push(&g_tasks, t);
+    task_start_next();
+}
+
+void sync_ensure_clone(const char *owner, const char *repo, bool force) {
+    RepoState *s = repo_state(owner, repo);
+    bool cloned = repo_is_cloned(owner, repo);
+    // The branches again every few minutes, when asked.
+    if (cloned && !force && (i64)time(NULL) - s->fetched < 300) return;
+    task_add(owner, repo, 0, NULL);
+}
+
+void sync_fetch_pull(const char *owner, const char *repo, u32 number, const char *base_ref) {
+    task_add(owner, repo, number, base_ref);
+}
+
+bool sync_cloning(const char *owner, const char *repo) {
+    if (g_task_running && strcasecmp(g_running_owner, owner) == 0 &&
+        strcasecmp(g_running_repo, repo) == 0)
+        return true;
+    for (usize i = 0; i < g_tasks.len; i++)
+        if (strcasecmp(g_tasks.items[i]->owner, owner) == 0 &&
+            strcasecmp(g_tasks.items[i]->repo, repo) == 0)
+            return true;
+    return false;
+}
+
+const char *sync_clone_error(const char *owner, const char *repo) {
+    return repo_state(owner, repo)->error;
+}
+
+bool sync_large_ok(const char *owner, const char *repo) {
+    char full[170];
+    snprintf(full, sizeof full, "%s/%s", owner, repo);
+    for (u32 i = 0; i < g.settings.large_ok_count; i++)
+        if (strcasecmp(g.settings.large_ok[i], full) == 0) return true;
+    return false;
+}
+
+void sync_allow_large(const char *owner, const char *repo) {
+    Settings *s = &g.settings;
+    if (sync_large_ok(owner, repo) || s->large_ok_count == ARRAY_LEN(s->large_ok)) return;
+    snprintf(s->large_ok[s->large_ok_count++], sizeof s->large_ok[0], "%s/%s", owner, repo);
+    settings_save();
+}
+
+// Pull requests are fetched ahead of time, so that their diff opens at once. Repositories
+// over 100 MB wait for the person to agree, once.
+static void maybe_prefetch(Item *it) {
+    if (it->kind != IT_PULL || !it->d) return;
+    bool small = it->d->repo_size_kb <= 100 * 1024;
+    if (!small && !repo_is_cloned(it->owner, it->repo) && !sync_large_ok(it->owner, it->repo))
+        return;
+    sync_fetch_pull(it->owner, it->repo, it->number, str_cstr(g.frame, it->d->base_ref));
+}
+
+// --- notifications
+// ---------------------------------------------------------------------------------------
+
+typedef struct Notif {
+    char owner[64], repo[104], thread_id[32], reason[32], title[300];
+    u32 number;
+    ItemKind kind;
+    i64 updated, last_read;
+    bool own;
+} Notif;
+
+typedef struct PollJob {
+    Array(Notif) notifs;
+    char login[64];
+    bool own_pulls, own_issues;
+    bool ok;
+    char error[300];
+} PollJob;
+
+static u32 trailing_number(Str url) {
+    usize i = url.len;
+    while (i > 0 && url.ptr[i - 1] >= '0' && url.ptr[i - 1] <= '9') i--;
+    u32 n = 0;
+    for (usize k = i; k < url.len && k < i + 9; k++) n = n * 10 + (u32)(url.ptr[k] - '0');
+    return n;
+}
+
+static bool split_full_name(Str full, char *owner, usize ocap, char *repo, usize rcap) {
+    usize slash = str_find_char(full, '/');
+    if (slash == STR_NPOS) return false;
+    copy_str(owner, ocap, str_sub(full, 0, slash));
+    copy_str(repo, rcap, str_sub(full, slash + 1, full.len));
+    return owner[0] && repo[0];
+}
+
+static void poll_own(PollJob *j, Arena *a, const char *what, ItemKind kind) {
+    Str body, error;
+    Str url = str_fmt(a, "/search/issues?q=is:open+is:%s+author:%s+archived:false&per_page=50",
+                      what, j->login);
+    if (!gh_call(a, "GET", url, S(""), &body, NULL, &error)) return;
+    JsonValue *v = json_parse(a, body, NULL);
+    JsonValue *items = json_get(v, "items");
+    for (u32 i = 0; items && i < items->item_count; i++) {
+        JsonValue *iv = items->items[i];
+        Notif n = {.kind = kind, .own = true};
+        Str repo_url = json_str(json_get(iv, "repository_url"), S(""));
+        usize at = str_find(repo_url, S("/repos/"));
+        if (at == STR_NPOS) continue;
+        if (!split_full_name(str_sub(repo_url, at + 7, repo_url.len), n.owner, sizeof n.owner,
+                             n.repo, sizeof n.repo))
+            continue;
+        n.number = (u32)json_int(json_get(iv, "number"), 0);
+        copy_str(n.title, sizeof n.title, json_str(json_get(iv, "title"), S("")));
+        hosting_time_parse(json_str(json_get(iv, "updated_at"), S("")), &n.updated);
+        if (n.number) array_push(&j->notifs, n);
+    }
+}
+
+static void poll_run(void *arg) {
+    PollJob *j = arg;
+    Arena *a = arena_new(MB(1));
+    ByteBuf pages = {0};
+    Str error = S("");
+    if (gh_pages(a, S("/notifications?all=false"), 4, &pages, &error)) {
+        j->ok = true;
+        JsonValue *v = json_parse(a, (Str){(char *)pages.items, pages.len}, NULL);
+        for (u32 p = 0; v && p < v->item_count; p++) {
+            JsonValue *page = v->items[p];
+            for (u32 i = 0; page->type == JSON_ARRAY && i < page->item_count; i++) {
+                JsonValue *nv = page->items[i];
+                Str type = json_str(json_path(nv, "subject.type"), S(""));
+                Notif n = {0};
+                if (str_eq(type, S("PullRequest")))
+                    n.kind = IT_PULL;
+                else if (str_eq(type, S("Issue")))
+                    n.kind = IT_ISSUE;
+                else
+                    continue;
+                if (!split_full_name(json_str(json_path(nv, "repository.full_name"), S("")),
+                                     n.owner, sizeof n.owner, n.repo, sizeof n.repo))
+                    continue;
+                n.number = trailing_number(json_str(json_path(nv, "subject.url"), S("")));
+                if (!n.number) continue;
+                copy_str(n.thread_id, sizeof n.thread_id, json_str(json_get(nv, "id"), S("")));
+                copy_str(n.reason, sizeof n.reason, json_str(json_get(nv, "reason"), S("")));
+                copy_str(n.title, sizeof n.title, json_str(json_path(nv, "subject.title"), S("")));
+                hosting_time_parse(json_str(json_get(nv, "updated_at"), S("")), &n.updated);
+                hosting_time_parse(json_str(json_get(nv, "last_read_at"), S("")), &n.last_read);
+                array_push(&j->notifs, n);
+            }
+        }
+        if (j->own_pulls) poll_own(j, a, "pr", IT_PULL);
+        if (j->own_issues) poll_own(j, a, "issue", IT_ISSUE);
+    } else {
+        copy_str(j->error, sizeof j->error, error);
+    }
+    array_free(&pages);
+    arena_free(a);
+}
+
+static void poll_done(void *arg) {
+    PollJob *j = arg;
+    g.syncing = false;
+    g.last_sync = (i64)time(NULL);
+    if (j->ok) {
+        g.last_sync_ok = g.last_sync;
+        g.sync_error[0] = 0;
+        bool changed = false;
+        for (usize i = 0; i < j->notifs.len; i++) {
+            const Notif *n = &j->notifs.items[i];
+            Item *it = item_get(n->owner, n->repo, n->number, n->kind);
+            if (n->own) {
+                // The person's own: in the inbox when it moved since it was marked Done.
+                bool fresh = !it->done_at && !it->in_inbox && !it->thread_id[0];
+                bool moved = it->done_at && n->updated > it->done_at && !it->in_inbox;
+                if (!fresh && !moved) continue;
+                it->own = true;
+                it->in_inbox = true;
+                if (!it->title[0]) snprintf(it->title, sizeof it->title, "%s", n->title);
+                if (fresh) it->done_at = n->updated; // nothing in it is new yet
+                changed = true;
+                sync_item(it);
+                continue;
+            }
+            if (n->updated <= it->notif_time && it->thread_id[0]) continue;
+            snprintf(it->thread_id, sizeof it->thread_id, "%s", n->thread_id);
+            snprintf(it->reason, sizeof it->reason, "%s", n->reason);
+            if (!it->d) snprintf(it->title, sizeof it->title, "%s", n->title);
+            if (!it->done_at && n->last_read) it->done_at = n->last_read;
+            it->notif_time = n->updated;
+            it->unread = true;
+            it->in_inbox = true;
+            it->later = false;
+            it->notified = false;
+            changed = true;
+            sync_item(it);
+        }
+        if (changed) inbox_save();
+    } else {
+        snprintf(g.sync_error, sizeof g.sync_error, "%s", j->error);
+    }
+    array_free(&j->notifs);
+    free(j);
+    job_end();
+}
+
+static void poll_job(void *arg) {
+    poll_run(arg);
+    pool_post_main(g.pool, poll_done, arg);
+}
+
+static void poll_start(void) {
+    if (g.syncing || !g.connected) return;
+    PollJob *j = calloc(1, sizeof *j);
+    ASSERT(j);
+    snprintf(j->login, sizeof j->login, "%s", g.login);
+    j->own_pulls = g.settings.own_pulls;
+    j->own_issues = g.settings.own_issues;
+    g.syncing = true;
+    run_job("Notifications", poll_job, j);
+}
+
+void sync_now(void) {
+    g.next_poll_ns = 0;
+    Page *p = page_cur();
+    if (p && p->kind == PG_ITEM) {
+        Item *it = item_find(p->owner, p->repo, p->number);
+        if (it) sync_item(it);
+    }
+    if (p && p->kind == PG_REPO) sync_ensure_clone(p->owner, p->repo, true);
+    sync_tick();
+}
+
+// --- the outbox
+// ---------------------------------------------------------------------------------------------
+
+OutEntry *outbox_add(OutKind kind, const Item *it) {
+    OutEntry *e = calloc(1, sizeof *e);
+    ASSERT(e);
+    e->id = g.out_next_id++;
+    e->kind = kind;
+    snprintf(e->owner, sizeof e->owner, "%s", it->owner);
+    snprintf(e->repo, sizeof e->repo, "%s", it->repo);
+    e->number = it->number;
+    e->created = (i64)time(NULL);
+    e->body = strdup("");
+    e->node_id = strdup("");
+    e->commit = strdup("");
+    return e;
+}
+
+void outbox_push(OutEntry *e) {
+    array_push(&g.outbox, e);
+    outbox_save();
+    sync_tick();
+    g.dirty = true;
+}
+
+static void out_free(OutEntry *e) {
+    free(e->body);
+    free(e->node_id);
+    free(e->commit);
+    for (u32 i = 0; i < e->draft_count; i++) {
+        free(e->drafts[i].path);
+        free(e->drafts[i].body);
+    }
+    free(e->drafts);
+    free(e);
+}
+
+static void out_remove(OutEntry *e) {
+    for (usize i = 0; i < g.outbox.len; i++)
+        if (g.outbox.items[i] == e) {
+            array_remove(&g.outbox, i);
+            break;
+        }
+    out_free(e);
+    outbox_save();
+}
+
+void outbox_retry(OutEntry *e) {
+    e->failed = false;
+    e->retry_at_ns = 0;
+    e->error[0] = 0;
+    outbox_save();
+    sync_tick();
+}
+
+void outbox_discard(OutEntry *e) {
+    if (e->sending) return;
+    out_remove(e);
+}
+
+typedef struct OutJob {
+    OutEntry *e; // not touched by the main thread while sending
+    bool ok, temporary;
+    char error[240];
+} OutJob;
+
+static Str json_body1(Arena *a, const char *key, const char *value) {
+    ByteBuf out = {0};
+    JsonWriter w = json_writer(&out);
+    json_begin_object(&w);
+    json_key(&w, key);
+    json_write_str(&w, str_from_cstr(value));
+    json_end_object(&w);
+    Str s = str_dup(a, (Str){(char *)out.items, out.len});
+    array_free(&out);
+    return s;
+}
+
+static void out_run(void *arg) {
+    OutJob *j = arg;
+    OutEntry *e = j->e;
+    Arena *a = arena_new(KB(256));
+    Str base = str_fmt(a, "/repos/%s/%s", e->owner, e->repo);
+    Str body = S(""), error = S("");
+    int status = 0;
+    bool ok = false;
+    HostClient c = gh_client(a, e->owner, e->repo);
+    switch (e->kind) {
+    case OUT_COMMENT:
+        ok = gh_call(a, "POST", str_fmt(a, "%.*s/issues/%u/comments", STR_ARG(base), e->number),
+                     json_body1(a, "body", e->body), &body, &status, &error);
+        break;
+    case OUT_REPLY:
+        ok = gh_call(a, "POST",
+                     str_fmt(a, "%.*s/pulls/%u/comments/%llu/replies", STR_ARG(base), e->number,
+                             (unsigned long long)e->target),
+                     json_body1(a, "body", e->body), &body, &status, &error);
+        break;
+    case OUT_REVIEW: {
+        HostDraftComment *drafts = arena_alloc_n(a, HostDraftComment, e->draft_count + 1);
+        for (u32 i = 0; i < e->draft_count; i++)
+            drafts[i] =
+                (HostDraftComment){.path = str_from_cstr(e->drafts[i].path),
+                                   .body = str_from_cstr(e->drafts[i].body),
+                                   .line = e->drafts[i].line,
+                                   .start_line = e->drafts[i].start_line,
+                                   .side = e->drafts[i].left ? HOST_SIDE_LEFT : HOST_SIDE_RIGHT};
+        HostReview review = {.commit_id = str_from_cstr(e->commit),
+                             .body = str_from_cstr(e->body),
+                             .event = (HostReviewEvent)e->event,
+                             .comments = drafts,
+                             .comment_count = e->draft_count};
+        HostRequest req;
+        HostResponse res = {0};
+        if (!hosting_req_review(a, &c, e->number, &review, &req, &error)) {
+            status = 422; // nothing the service would take: not worth trying again
+        } else if (hosting_send(a, &c, &req, &res, &error)) {
+            status = res.status;
+            ok = status >= 200 && status <= 299;
+            if (!ok) error = hosting_error_message(a, status, res.body, c.token);
+        }
+        break;
+    }
+    case OUT_MERGE:
+        ok = gh_call(a, "PUT", str_fmt(a, "%.*s/pulls/%u/merge", STR_ARG(base), e->number),
+                     json_body1(a, "merge_method", e->body), &body, &status, &error);
+        break;
+    case OUT_CLOSE:
+    case OUT_REOPEN:
+        ok = gh_call(a, "PATCH", str_fmt(a, "%.*s/issues/%u", STR_ARG(base), e->number),
+                     json_body1(a, "state", e->kind == OUT_CLOSE ? "closed" : "open"), &body,
+                     &status, &error);
+        break;
+    case OUT_RESOLVE:
+    case OUT_UNRESOLVE: {
+        HostRequest req;
+        HostResponse res = {0};
+        if (!hosting_req_thread_resolve(a, &c, str_from_cstr(e->node_id), e->kind == OUT_RESOLVE,
+                                        &req)) {
+            status = 422;
+            error = S("the thread cannot be resolved");
+        } else if (hosting_send(a, &c, &req, &res, &error)) {
+            status = res.status;
+            ok = status == 200 && hosting_parse_done(a, res.body, &error);
+            if (!ok && !error.len) error = hosting_error_message(a, status, res.body, c.token);
+        }
+        break;
+    }
+    case OUT_DONE:
+        ok = gh_call(a, "DELETE", str_fmt(a, "/notifications/threads/%s", e->thread_id), S(""),
+                     &body, &status, &error);
+        if (status == 404) ok = true; // already gone
+        break;
+    case OUT_READY: {
+        Str query = str_fmt(a,
+                            "mutation{markPullRequestReadyForReview(input:{pullRequestId:\"%s\"})"
+                            "{clientMutationId}}",
+                            e->node_id);
+        ok = gh_call(a, "POST", S("/graphql"), json_body1(a, "query", query.ptr), &body, &status,
+                     &error);
+        if (ok && str_find(body, S("\"errors\"")) != STR_NPOS) {
+            ok = false;
+            status = 422;
+            error = S("GitHub refused to mark the pull request as ready");
+        }
+        break;
+    }
+    }
+    j->ok = ok;
+    j->temporary = !ok && (status == 0 || status >= 500 || status == 429);
+    if (!ok) copy_str(j->error, sizeof j->error, error.len ? error : S("failed"));
+    arena_free(a);
+}
+
+static void out_done(void *arg) {
+    OutJob *j = arg;
+    OutEntry *e = j->e;
+    e->sending = false;
+    g.out_busy = false;
+    if (j->ok) {
+        Item *it = item_find(e->owner, e->repo, e->number);
+        bool refresh = e->kind != OUT_DONE;
+        out_remove(e);
+        if (it && refresh) sync_item(it);
+    } else {
+        snprintf(e->error, sizeof e->error, "%s", j->error);
+        e->tries++;
+        if (j->temporary && e->tries < 8) {
+            u64 wait = 2ull << MIN(e->tries, 5);
+            e->retry_at_ns = os_now_ns() + wait * 1000000000ull;
+        } else {
+            e->failed = true;
+        }
+        outbox_save();
+    }
+    free(j);
+    job_end();
+    sync_tick();
+}
+
+static void out_job(void *arg) {
+    out_run(arg);
+    pool_post_main(g.pool, out_done, arg);
+}
+
+static void outbox_tick(void) {
+    if (g.out_busy || !g.connected) return;
+    u64 now = os_now_ns();
+    for (usize i = 0; i < g.outbox.len; i++) {
+        OutEntry *e = g.outbox.items[i];
+        if (e->failed || e->sending || e->retry_at_ns > now) continue;
+        OutJob *j = calloc(1, sizeof *j);
+        ASSERT(j);
+        j->e = e;
+        e->sending = true;
+        g.out_busy = true;
+        run_job("Outbox", out_job, j);
+        return;
+    }
+}
+
+void sync_tick(void) {
+    if (!g.connected) return;
+    u64 now = os_now_ns();
+    if (now >= g.next_poll_ns) {
+        g.next_poll_ns = now + 60ull * 1000000000ull;
+        poll_start();
+    }
+    outbox_tick();
+}
+
+// --- what the person does to an inbox item
+// --------------------------------------------------------------------
+
+void item_done(Item *it) {
+    it->in_inbox = false;
+    it->later = false;
+    it->unread = false;
+    it->done_at = (i64)time(NULL);
+    if (it->d) copy_str(it->done_sha, sizeof it->done_sha, it->d->head_sha);
+    if (it->thread_id[0]) {
+        OutEntry *e = outbox_add(OUT_DONE, it);
+        snprintf(e->thread_id, sizeof e->thread_id, "%s", it->thread_id);
+        outbox_push(e);
+    }
+    // What is new is counted from now on.
+    if (it->d) sync_item_cached(it);
+    inbox_save();
+}
+
+void item_later(Item *it) {
+    it->later = !it->later;
+    it->later_at = (i64)time(NULL);
+    inbox_save();
+}
+
+void item_add_to_inbox(Item *it) {
+    it->in_inbox = true;
+    it->later = false;
+    inbox_save();
+}
+
+u32 inbox_count(void) {
+    u32 n = 0;
+    for (usize i = 0; i < g.items.len; i++) {
+        const Item *it = g.items.items[i];
+        if (it->in_inbox && !it->later && g.settings.groups[item_group(it)].count) n++;
+    }
+    return n;
+}

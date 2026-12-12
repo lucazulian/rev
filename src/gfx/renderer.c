@@ -1,0 +1,307 @@
+// The OpenGL backend of gfx.h. Needs a current OpenGL 3.3 core context, which
+// the window makes; the window also shows the frame, in window_swap.
+#include "gfx/batch.h"
+
+#include "gfx/gl.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct Pipeline {
+    GLuint program;
+    GLuint vao, vbo;
+    GLint u_viewport, u_atlas_size, u_atlas;
+} Pipeline;
+
+struct Renderer {
+    DrawList list;
+    Pipeline pipes[BATCH_KINDS];
+    GLuint atlas_tex;
+    int atlas_w, atlas_h;
+};
+
+static const char *k_vertex_common =
+    "#version 330 core\n"
+    "layout(location = 0) in vec4 a_rect;\n"
+    "layout(location = 1) in vec4 a_a;\n"
+    "layout(location = 2) in vec4 a_b;\n"
+    "layout(location = 3) in vec4 a_c;\n"
+    "uniform vec2 u_viewport;\n"
+    "vec2 corner() { return vec2(gl_VertexID & 1, (gl_VertexID >> 1) & 1); }\n"
+    "vec4 to_clip(vec2 px) {\n"
+    "    vec2 ndc = px / u_viewport * 2.0 - 1.0;\n"
+    "    return vec4(ndc.x, -ndc.y, 0.0, 1.0);\n"
+    "}\n";
+
+// Rectangle: the quad is grown by one pixel so the antialiased edge fits.
+static const char *k_rect_vs = "out vec2 v_pos;\n"
+                               "flat out vec2 v_half;\n"
+                               "flat out vec4 v_fill;\n"
+                               "flat out vec4 v_border;\n"
+                               "flat out vec2 v_params;\n"
+                               "void main() {\n"
+                               "    vec2 size = a_rect.zw + 2.0;\n"
+                               "    vec2 c = corner();\n"
+                               "    v_pos = (c - 0.5) * size;\n"
+                               "    v_half = a_rect.zw * 0.5;\n"
+                               "    v_fill = a_a;\n"
+                               "    v_border = a_b;\n"
+                               "    v_params = a_c.xy;\n"
+                               "    gl_Position = to_clip(a_rect.xy - 1.0 + c * size);\n"
+                               "}\n";
+
+static const char *k_rect_fs = "#version 330 core\n"
+                               "in vec2 v_pos;\n"
+                               "flat in vec2 v_half;\n"
+                               "flat in vec4 v_fill;\n"
+                               "flat in vec4 v_border;\n"
+                               "flat in vec2 v_params;\n"
+                               "out vec4 frag;\n"
+                               "// Signed distance to a box with rounded corners (Inigo Quilez).\n"
+                               "float sd_round_box(vec2 p, vec2 b, float r) {\n"
+                               "    vec2 q = abs(p) - b + r;\n"
+                               "    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;\n"
+                               "}\n"
+                               "void main() {\n"
+                               "    float radius = min(v_params.x, min(v_half.x, v_half.y));\n"
+                               "    float d = sd_round_box(v_pos, v_half, radius);\n"
+                               "    float coverage = clamp(0.5 - d, 0.0, 1.0);\n"
+                               "    vec4 color = v_fill;\n"
+                               "    if (v_params.y > 0.0) {\n"
+                               "        float inside = clamp(0.5 - (d + v_params.y), 0.0, 1.0);\n"
+                               "        color = mix(v_border, v_fill, inside);\n"
+                               "    }\n"
+                               "    frag = vec4(color.rgb * color.a, color.a) * coverage;\n"
+                               "}\n";
+
+static const char *k_glyph_vs = "uniform vec2 u_atlas_size;\n"
+                                "out vec2 v_uv;\n"
+                                "flat out vec4 v_tint;\n"
+                                "flat out float v_is_color;\n"
+                                "void main() {\n"
+                                "    vec2 c = corner();\n"
+                                "    v_uv = (a_a.xy + c * a_a.zw) / u_atlas_size;\n"
+                                "    v_tint = a_b;\n"
+                                "    v_is_color = a_c.x;\n"
+                                "    gl_Position = to_clip(a_rect.xy + c * a_rect.zw);\n"
+                                "}\n";
+
+static const char *k_glyph_fs = "#version 330 core\n"
+                                "in vec2 v_uv;\n"
+                                "flat in vec4 v_tint;\n"
+                                "flat in float v_is_color;\n"
+                                "uniform sampler2D u_atlas;\n"
+                                "out vec4 frag;\n"
+                                "void main() {\n"
+                                "    vec4 texel = texture(u_atlas, v_uv);\n"
+                                "    vec4 mask = vec4(v_tint.rgb, 1.0) * (v_tint.a * texel.a);\n"
+                                "    vec4 colored = texel * v_tint.a;\n"
+                                "    frag = mix(mask, colored, v_is_color);\n"
+                                "}\n";
+
+static GLuint compile(GLenum type, const char *a, const char *b) {
+    GLuint shader = glCreateShader(type);
+    const char *sources[2] = {a, b ? b : ""};
+    glShaderSource(shader, 2, sources, NULL);
+    glCompileShader(shader);
+    GLint ok = 0;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[2048];
+        glGetShaderInfoLog(shader, sizeof log, NULL, log);
+        fprintf(stderr, "rev: shader compile error:\n%s\n", log);
+        glDeleteShader(shader);
+        return 0;
+    }
+    return shader;
+}
+
+static bool pipeline_init(Pipeline *p, const char *vs_body, const char *fs) {
+    GLuint vs = compile(GL_VERTEX_SHADER, k_vertex_common, vs_body);
+    GLuint fsh = compile(GL_FRAGMENT_SHADER, fs, NULL);
+    if (!vs || !fsh) return false;
+    p->program = glCreateProgram();
+    glAttachShader(p->program, vs);
+    glAttachShader(p->program, fsh);
+    glLinkProgram(p->program);
+    glDeleteShader(vs);
+    glDeleteShader(fsh);
+    GLint ok = 0;
+    glGetProgramiv(p->program, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[2048];
+        glGetProgramInfoLog(p->program, sizeof log, NULL, log);
+        fprintf(stderr, "rev: shader link error:\n%s\n", log);
+        return false;
+    }
+    p->u_viewport = glGetUniformLocation(p->program, "u_viewport");
+    p->u_atlas_size = glGetUniformLocation(p->program, "u_atlas_size");
+    p->u_atlas = glGetUniformLocation(p->program, "u_atlas");
+    glGenVertexArrays(1, &p->vao);
+    glGenBuffers(1, &p->vbo);
+    glBindVertexArray(p->vao);
+    glBindBuffer(GL_ARRAY_BUFFER, p->vbo);
+    for (GLuint i = 0; i < 4; i++) {
+        glEnableVertexAttribArray(i);
+        glVertexAttribDivisor(i, 1);
+    }
+    glBindVertexArray(0);
+    return true;
+}
+
+Renderer *gfx_new(void *surface) {
+    UNUSED(surface);
+    Renderer *r = calloc(1, sizeof *r);
+    ASSERT(r);
+    if (!pipeline_init(&r->pipes[BATCH_RECT], k_rect_vs, k_rect_fs) ||
+        !pipeline_init(&r->pipes[BATCH_GLYPH], k_glyph_vs, k_glyph_fs)) {
+        free(r);
+        return NULL;
+    }
+    glGenTextures(1, &r->atlas_tex);
+    glBindTexture(GL_TEXTURE_2D, r->atlas_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    return r;
+}
+
+void gfx_free(Renderer *r) {
+    if (!r) return;
+    for (int i = 0; i < BATCH_KINDS; i++) {
+        glDeleteProgram(r->pipes[i].program);
+        glDeleteBuffers(1, &r->pipes[i].vbo);
+        glDeleteVertexArrays(1, &r->pipes[i].vao);
+    }
+    glDeleteTextures(1, &r->atlas_tex);
+    draw_list_free(&r->list);
+    free(r);
+}
+
+void gfx_begin(Renderer *r, int width, int height, Color clear) {
+    draw_list_begin(&r->list, width, height);
+    glViewport(0, 0, width, height);
+    glDisable(GL_SCISSOR_TEST);
+    glClearColor(clear.r, clear.g, clear.b, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+}
+
+DrawList *gfx_draw_list(Renderer *r) {
+    return &r->list;
+}
+
+u32 gfx_texture_new(Renderer *r, const u8 *rgba, int width, int height) {
+    UNUSED(r);
+    GLint max = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max);
+    if (width > max || height > max) return 0;
+    GLuint tex;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    return tex;
+}
+
+void gfx_texture_free(Renderer *r, u32 texture) {
+    UNUSED(r);
+    GLuint tex = texture;
+    if (tex) glDeleteTextures(1, &tex);
+}
+
+void gfx_atlas_update(Renderer *r, const u8 *rgba, int width, int height, int y0, int y1) {
+    glBindTexture(GL_TEXTURE_2D, r->atlas_tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    if (width != r->atlas_w || height != r->atlas_h) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        r->atlas_w = width;
+        r->atlas_h = height;
+        return;
+    }
+    if (y1 <= y0) return;
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y0, width, y1 - y0, GL_RGBA, GL_UNSIGNED_BYTE,
+                    rgba + (usize)y0 * (usize)width * 4);
+}
+
+void gfx_end(Renderer *r) {
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA); // premultiplied alpha
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, r->atlas_tex);
+
+    DrawList *list = &r->list;
+    for (int i = 0; i < BATCH_KINDS; i++) {
+        if (list->instances[i].len == 0) continue;
+        glBindBuffer(GL_ARRAY_BUFFER, r->pipes[i].vbo);
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(list->instances[i].len * sizeof(Instance)),
+                     list->instances[i].items, GL_STREAM_DRAW);
+    }
+
+    for (usize i = 0; i < list->batches.len; i++) {
+        const Batch *b = &list->batches.items[i];
+        Pipeline *p = &r->pipes[b->kind];
+        if (b->clipped) {
+            glEnable(GL_SCISSOR_TEST);
+            glScissor((GLint)b->clip.x, (GLint)((f32)list->height - b->clip.y - b->clip.h),
+                      (GLsizei)MAX(b->clip.w, 0), (GLsizei)MAX(b->clip.h, 0));
+        } else {
+            glDisable(GL_SCISSOR_TEST);
+        }
+        glUseProgram(p->program);
+        glUniform2f(p->u_viewport, (f32)list->width, (f32)list->height);
+        if (b->kind == BATCH_GLYPH) {
+            // A texture's coordinates run from 0 to 1, the atlas's are texels.
+            glBindTexture(GL_TEXTURE_2D, b->texture ? b->texture : r->atlas_tex);
+            glUniform2f(p->u_atlas_size, b->texture ? 1 : (f32)MAX(r->atlas_w, 1),
+                        b->texture ? 1 : (f32)MAX(r->atlas_h, 1));
+            glUniform1i(p->u_atlas, 0);
+        }
+        glBindVertexArray(p->vao);
+        glBindBuffer(GL_ARRAY_BUFFER, p->vbo);
+        // OpenGL 3.3 has no base-instance draw: point the attributes at the batch.
+        usize base = (usize)b->first * sizeof(Instance);
+        for (GLuint a = 0; a < 4; a++)
+            glVertexAttribPointer(a, 4, GL_FLOAT, GL_FALSE, sizeof(Instance),
+                                  (const void *)(base + a * 4 * sizeof(f32)));
+        glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, (GLsizei)b->count);
+        list->stats.draw_calls++;
+    }
+    glBindVertexArray(0);
+    glDisable(GL_SCISSOR_TEST);
+}
+
+void gfx_finish(Renderer *r) {
+    UNUSED(r);
+    glFinish();
+}
+
+void gfx_present(Renderer *r) {
+    UNUSED(r); // the window owns the back buffer: window_swap shows it
+}
+
+void gfx_present_resizing(Renderer *r) {
+    gfx_present(r);
+}
+
+void gfx_read_pixels(Renderer *r, u8 *out) {
+    int width = r->list.width, height = r->list.height;
+    usize row = (usize)width * 4;
+    u8 *tmp = malloc(row * (usize)height);
+    ASSERT(tmp);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadBuffer(GL_BACK);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
+    // OpenGL returns the bottom row first.
+    for (int y = 0; y < height; y++)
+        memcpy(out + (usize)y * row, tmp + (usize)(height - 1 - y) * row, row);
+    free(tmp);
+}
