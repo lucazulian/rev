@@ -26,6 +26,7 @@ macOS and OpenGL elsewhere.
 | `make run` | Builds the optimised program and opens it; `make run ARGS="review ."` passes arguments |
 | `make demo` | Opens Rev against a stand-in for GitHub, with a pull request, an issue and a local repository. No account is needed and none of your data is touched (everything is in `build/demo`) |
 | `make unit` | Unit tests and property tests under ASan and UBSan. No display needed. See [testing.md](testing.md) |
+| `make headless` | The layers under the application and their tests, without the application: no SDL3, FreeType or HarfBuzz needed. Optimised, with ASan and UBSan, in `build/headless`. `WERROR=ON` makes warnings errors. This is what builds on Linux |
 | `make properties` | Every property test with `PROP_SCALE` times its cases (default 20), on an optimised build with sanitizers, `build/sanopt`. See [property-and-mutation-tests.md](property-and-mutation-tests.md) |
 | `make mutate SRC=file.c FILTER=word` | Mutation testing of a source file, in `build/mutate` |
 | `make test` | `make unit`, then drives the application with scripts and checks what it did. Needs a display. See [testing.md](testing.md) |
@@ -48,7 +49,8 @@ cmake --build build/release
 build/release/rev
 ```
 
-`-DREV_SANITIZE=address,undefined` turns the sanitizers on.
+`-DREV_SANITIZE=address,undefined` turns the sanitizers on. `-DREV_APP=OFF` leaves the
+application, its window and its renderer out: what `make headless` builds.
 
 ## Nix
 
@@ -87,8 +89,10 @@ the Finder, and lets it show notifications. The icon is drawn by the program its
 | --- | --- |
 | `src/app` | Rev itself: the interface, the model, sync, the command line |
 | `src/base`, `src/platform`, `src/gfx`, `src/net`, `src/text`, `src/workspace` | The layers under the application: strings and JSON, the window, rendering, HTTP and the GitHub requests, diff and Markdown, git |
+| `src/ai` | The agent, without a window: talking to a model (`provider.c`), Rev Agent and its conversation (`agent.c`), its three read-only tools (`tools.c`), external agents (`acp.c`, `mcp.c`), a repository's rules file (`rules.c`), finding or downloading Claude Agent (`install.c`) |
+| `src/telemetry` | What Rev measures about itself, without a window: series and events (`telemetry.c`), crash and hang reports (`diagnostics.c`), who uses the processor (`cpu.c`) and the memory (`memory.c`) |
 | `assets`, `icons` | The logo, and icons embedded in the program |
-| `tests` | Unit and property tests, the stand-ins for GitHub, the fixture and the scripts of `make test` |
+| `tests` | Unit and property tests, the stand-ins for GitHub, for a model and for an external agent, the fixture and the scripts of `make test` |
 | `tools` | `mutate.py`, the mutation testing tool |
 | `cmake` | `version.cmake`, run at every build: it writes `generated/version.h` in the build folder with the commit being built |
 | `packaging/macos` | `Info.plist` of the bundle; `embedded.plist`, linked into the program so that the menu bar says Rev when it is started outside the bundle |
@@ -104,11 +108,13 @@ In `src/app`:
 | `ui.c` | The theme, text, icons, buttons, text fields, Markdown, the logo |
 | `store.c` | Settings, the inbox, the outbox, drafts and local comments on disk |
 | `keymap.c` | The default keys, `keymap.json` |
-| `config.c` | `settings.json` and `keymap.json` in a tab, and their defaults |
+| `config.c` | `settings.json` and `keymap.json` in a tab, with colors and a check of the text, and their defaults |
 | `gh.c` | Requests to GitHub and reading their answers |
 | `sync.c` | Connecting, polling, clones, the outbox worker |
 | `repo.c` | git, reading diffs, syntax colors |
 | `inbox.c`, `pull.c`, `diffview.c`, `files.c`, `launcher.c` | The views |
+| `agentpanel.c` | The agent's panel: the conversation, the proposals, an external agent's choices, the line of figures, its width, what is kept of them |
+| `statusbar.c` | The status bar and its meters, the performance panel, the telemetry panel |
 | `menus.c` | The menu bar of macOS |
 | `cli.c` | `rev review`, `rev open`, `rev agent`, installing the command |
 

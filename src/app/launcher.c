@@ -334,6 +334,24 @@ void sync_indicator(RectF r) {
     bool hover = ui_hover(r);
     u32 failed = outbox_failed();
     Color c = failed || g.sync_error[0] ? T.red : (g.outbox.len || g.jobs) ? T.accent : T.dim;
+    const char *tip = failed   ? "Some changes could not be sent"
+                      : g.jobs ? "Syncing"
+                               : "Sync status";
+    if (r.h < px(30)) {
+        // In the status bar: a small box, with what waits to be sent beside the cloud.
+        draw_box(r, hover ? T.hover : T.raised, px(5), px(1), T.border);
+        f32 size = px(14), ty = r.y + (r.h - fm(F_SMALL).line_height) / 2;
+        draw_icon(IC_CLOUD, r.x + px(6), r.y + (r.h - size) / 2, size, c);
+        if (g.outbox.len)
+            draw_text(F_SMALL, CS(fmt("%u", (u32)g.outbox.len)), r.x + px(6) + size + px(4), ty,
+                      failed ? T.red : T.accent);
+        if (hover) {
+            ui_tip(r, tip);
+            g.tip_y = r.y - fm(F_SMALL).line_height - px(14);
+        }
+        if (ui_click(r)) g.overlay = OV_SYNC;
+        return;
+    }
     draw_box(r, hover ? T.hover : T.raised, r.h / 2, px(1), T.border);
     draw_icon(IC_CLOUD, r.x + px(8), r.y + px(8), px(18), c);
     if (g.outbox.len) {
@@ -345,7 +363,7 @@ void sync_indicator(RectF r) {
                        r.x + r.w - nw + px(3) + (nw - text_w(F_SMALL, CS(num))) / 2, r.y - px(4),
                        T.on_accent);
     }
-    ui_tip(r, failed ? "Some changes could not be sent" : g.jobs ? "Syncing" : "Sync status");
+    ui_tip(r, tip);
     if (ui_click(r)) g.overlay = OV_SYNC;
 }
 
@@ -384,7 +402,11 @@ void sync_overlay(void) {
     f32 w = px(400), row = px(46);
     u32 n = (u32)g.outbox.len;
     f32 h = px(150) + (n ? row * (f32)MIN(n, 8) : px(30)) + (g.sync_error[0] ? px(40) : 0);
+    // Above the cloud that opens it: at the left over the status bar, or at the bottom right
+    // when the bar is hidden.
+    f32 bar = status_bar_h();
     RectF r = {(f32)g.w - w - px(12), (f32)g.h - h - px(56), w, h};
+    if (bar > 0) r.x = px(8), r.y = (f32)g.h - bar - h - px(6);
     if (!panel_begin(r, false)) return;
     f32 x = r.x + px(16), y = r.y + px(14);
     draw_text(F_SMALL, S("FROM GITHUB"), x, y, T.faint);
@@ -909,6 +931,14 @@ void settings_view(Page *p, RectF r) {
                 apply_theme();
             }
         y += px(50);
+        y += setting_row(x, y, w, "Download Claude Agent",
+                         "When claude-agent-acp is not in the PATH, the agent's panel downloads "
+                         "it from its releases on GitHub, checked against their SHA-256.",
+                         &s->download_agents);
+        y += setting_row(x, y, w, "Status bar",
+                         "The bar at the bottom: the time of the frames, the processor and the "
+                         "memory Rev uses. A click on a meter opens the performance panel.",
+                         &s->status_bar);
         draw_text(F_UI, S("GitHub account"), x, y, T.text);
         y += px(22);
         draw_text(F_SMALL, CS(fmt("Connected as %s", g.login)), x, y, T.dim);

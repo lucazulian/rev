@@ -1,0 +1,207 @@
+// ai/agent: the built-in agent. A conversation with a model that may ask for
+// tools; their results go back to it until it has nothing more to ask.
+// Headless: the tools reach the project through a ToolEnv, so the whole loop
+// runs in tests against a scripted model.
+#ifndef REV_AI_AGENT_H
+#define REV_AI_AGENT_H
+
+#include "ai/mcp.h"
+#include "ai/provider.h"
+#include "ai/tools.h"
+
+#define AGENT_MAX_STEPS 60 // requests for one message of the person
+
+// What a person reads of a conversation, whoever the agent is.
+typedef enum NoteKind {
+    NOTE_USER,
+    NOTE_ASSISTANT,
+    NOTE_THOUGHT, // an external agent thinking aloud
+    NOTE_TOOL,    // one line per call
+    NOTE_ERROR,
+    NOTE_INFO,
+} NoteKind;
+
+typedef enum NoteStatus { NOTE_PLAIN, NOTE_RUNNING, NOTE_DONE, NOTE_FAILED } NoteStatus;
+
+typedef struct Note {
+    NoteKind kind;
+    NoteStatus status;
+    ByteBuf text;
+    ByteBuf detail; // Markdown shown under a tool call's line: its output, its diffs
+    char id[80];    // of a tool call
+} Note;
+
+void note_free(Note *n);
+
+typedef struct Transcript {
+    Array(Note) notes;
+    u64 revision; // changes with every change
+} Transcript;
+
+Note *transcript_add(Transcript *t, NoteKind kind, Str text);
+// Continues the last note when it is of this kind, or starts one.
+void transcript_append(Transcript *t, NoteKind kind, Str text);
+Note *transcript_find(Transcript *t, Str id);
+// A setting of the agent the person changed (`what`: "model", "mode", "opt:ID"), marked where
+// it happened as a NOTE_INFO saying `text`. The note keeps the value from `before`, to go back
+// to. While nothing is said after it, another change of the same setting rewrites the mark
+// instead of adding one, and going back to the first value removes it. Nothing is marked in
+// a conversation that has not begun, or when `before` and `now` are the same.
+void transcript_change(Transcript *t, const char *what, Str before, Str now, Str text);
+bool note_is_change(const Note *n);
+// The change the last note marks, which can still be taken back; false when there is none.
+// `what` and `before` point into the note.
+bool transcript_last_change(const Transcript *t, Str *what, Str *before);
+// Removes note i, keeping the order of the others.
+void transcript_remove(Transcript *t, usize i);
+void transcript_clear(Transcript *t);
+// About how many bytes the transcript holds: its notes, their text and details.
+usize transcript_memory(const Transcript *t);
+
+// A place in a transcript: a note, and a byte offset in its text.
+typedef struct TranscriptPoint {
+    u32 note, offset;
+} TranscriptPoint;
+
+// The text between two places, in either order, as the panel shows it: notes
+// apart by a blank line, tool lines by a line break, no trailing blanks. A place
+// past the end is taken as the end: an answer may have been taken back since.
+Str transcript_text(const Transcript *t, Arena *arena, TranscriptPoint from, TranscriptPoint to);
+// The whole conversation as Markdown: the person's messages and the agent's
+// under headings of their own, tool calls as a list, thoughts as quotes.
+Str transcript_markdown(const Transcript *t, Arena *arena);
+
+// What a thread has used, for the panel. Counts are 0 when nobody said.
+typedef struct AiUsage {
+    u64 input, output;           // tokens, the whole thread
+    u64 cache_read, cache_write; // of the input
+    u64 context;                 // tokens of the conversation the model last read
+    u64 window;                  // the most it can read, when known
+    f64 cost;                    // what it cost so far, when the agent says
+    char currency[8];
+    f64 rate;              // output tokens a second, of the answer streaming or the last one
+    bool estimated;        // the rate is guessed from the length of the text
+    bool output_estimated; // so is the output count
+    bool streaming;
+} AiUsage;
+
+typedef struct AiAgent AiAgent;
+
+// config and env belong to the caller and outlive the agent.
+AiAgent *ai_agent_new(const AiConfig *config, const ToolEnv *env, void (*wake)(void *user),
+                      void *user);
+void ai_agent_free(AiAgent *a);
+// Servers whose tools are offered too, under "<server>__<tool>". Not owned.
+void ai_agent_set_mcp(AiAgent *a, McpServer **servers, u32 count);
+// What the person says next; `shown` is what the transcript keeps of it (empty:
+// all of it). While the agent is busy the message waits in the queue (see
+// below) and goes when the turn ends. False when it is empty or the queue is full.
+bool ai_agent_send(AiAgent *a, Str text, Str shown);
+// The same, with images before the text: type ("image/png") and base64 bytes.
+// Anthropic only: other providers get no images, and false is returned.
+typedef struct AiImage {
+    const char *mime;
+    Str data;
+} AiImage;
+bool ai_agent_send_with(AiAgent *a, Str text, Str shown, const AiImage *images, u32 count);
+
+#define QUEUE_MAX 32 // messages waiting in one thread
+
+// A message written while the agent was at work. It joins the conversation,
+// and the transcript, only when its turn comes. Everything in it is owned.
+typedef struct Queued {
+    Str text, shown; // shown is never empty unless the message is images alone
+    AiImage *images;
+    u32 image_count;
+} Queued;
+
+// The messages waiting, the first to go first, whoever the agent is. One goes
+// each time a turn ends well. After a turn that failed or was stopped the queue
+// is held: nothing goes until the person sends or resumes.
+typedef struct MessageQueue {
+    Array(Queued) items;
+    bool held;
+    u64 revision; // changes with every change
+} MessageQueue;
+
+// Copies the message in at the end. False when the queue is full.
+bool queue_push(MessageQueue *q, Str text, Str shown, const AiImage *images, u32 count);
+// Takes the first one out; the caller frees it with queued_free.
+bool queue_pop(MessageQueue *q, Queued *out);
+void queued_free(Queued *m);
+bool queue_remove(MessageQueue *q, u32 index);
+// Puts one in front of the others, which keep their order.
+bool queue_move_first(MessageQueue *q, u32 index);
+void queue_clear(MessageQueue *q);
+void queue_hold(MessageQueue *q, bool held);
+
+// The agent's queue. Messages are taken out of it with queue_remove and
+// queue_clear; they go in through ai_agent_send alone.
+MessageQueue *ai_agent_queue(AiAgent *a);
+// A conversation from before (a thread kept on disk): what the model is sent, what the
+// transcript shows and the messages waiting, all taken over and left empty. Only while
+// nothing is under way. What waits stays held until the person sends or resumes.
+void ai_agent_restore(AiAgent *a, AiConversation *conversation, Transcript *transcript,
+                      MessageQueue *queue);
+// Sends the first message waiting, when the agent is idle and the queue held.
+bool ai_agent_resume(AiAgent *a);
+// Gives up the turn under way, if any, and sends this message at once; the
+// others wait behind it in their order.
+bool ai_agent_send_now(AiAgent *a, u32 index);
+// What the person sent as note `note` of the transcript, all of it (attached
+// text included), to be edited and sent again. False when that note is not a
+// message of theirs, or it carried images.
+bool ai_agent_sent_text(const AiAgent *a, u32 note, Arena *arena, Str *out);
+// Sends this message in place of the person's at `note`: the turn under way
+// is given up, and that message and everything after it leave the transcript
+// and the conversation. The messages waiting stay, behind this one. False, and
+// nothing changes, when the note is not a message of the person's or the
+// message could not be sent (empty, images to a provider without them, the
+// queue full).
+bool ai_agent_resend(AiAgent *a, u32 note, Str text, Str shown, const AiImage *images, u32 count);
+// Main thread, whenever woken and while ai_agent_busy.
+void ai_agent_poll(AiAgent *a);
+// Gives up the request and the tools under way.
+void ai_agent_stop(AiAgent *a);
+bool ai_agent_busy(const AiAgent *a);
+// Waiting to try again: poll again soon even if nothing wakes.
+bool ai_agent_waiting(const AiAgent *a);
+Transcript *ai_agent_transcript(AiAgent *a);
+const AiConversation *ai_agent_conversation(const AiAgent *a);
+void ai_agent_usage(const AiAgent *a, u64 *input_tokens, u64 *output_tokens);
+void ai_agent_stats(const AiAgent *a, AiUsage *out);
+// The rules file (ai/rules.h) the last request quoted in its system prompt; "" for none.
+const char *ai_agent_rules(const AiAgent *a);
+
+// A call that waits for the person's yes: run_command in ask mode (ai/tools.h).
+typedef struct AiQuestion {
+    u64 request; // 0: nothing is asked
+    char title[240];
+    char command[1024]; // what would run, cut when long
+    bool unconfined;    // it would run without the sandbox
+} AiQuestion;
+
+const AiQuestion *ai_agent_question(const AiAgent *a);
+// The person's answer to the question with this request number; anything else is ignored.
+// Saying no answers the call with a refusal the model reads.
+void ai_agent_answer(AiAgent *a, u64 request, bool allow);
+// The question shown is set aside (the thread stops, or the person moved on) as a no.
+
+// What a thread did that is worth telling a person who is looking elsewhere.
+typedef enum AiNotice {
+    AI_NOTICE_NONE,
+    AI_NOTICE_DONE,   // it was working and no longer is: finished, failed or stopped
+    AI_NOTICE_ASKING, // it began to wait for an answer of the person
+} AiNotice;
+
+// One per thread, zeroed at first, whoever the agent is.
+typedef struct AiWatch {
+    bool busy, asking;
+} AiWatch;
+
+// Called with the thread's state whenever it may have changed; says what happened
+// since the call before. A thread that asks is still at work: the answer it then
+// gets is not a notice, the end of its turn is.
+AiNotice ai_watch_step(AiWatch *w, bool busy, bool asking);
+
+#endif

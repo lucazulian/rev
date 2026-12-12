@@ -7,6 +7,7 @@
 #ifndef REV_APP_H
 #define REV_APP_H
 
+#include "ai/provider.h"
 #include "base/arena.h"
 #include "base/array.h"
 #include "base/base.h"
@@ -18,7 +19,11 @@
 #include "gfx/font.h"
 #include "gfx/gfx.h"
 #include "net/hosting.h"
+#include "platform/os.h"
 #include "platform/window.h"
+#include "telemetry/cpu.h"
+#include "telemetry/memory.h"
+#include "telemetry/telemetry.h"
 #include "text/diff.h"
 #include "workspace/review.h"
 
@@ -244,14 +249,33 @@ typedef struct Settings {
     u32 group_count;
     bool own_pulls, own_issues;
     bool notifications;
+    bool download_agents; // Claude Agent may be downloaded when it is not in the PATH
+    bool status_bar;      // the bar at the bottom, with the meters
+    struct {
+        bool metrics;     // latencies, counts and gauges, in memory for the session
+        bool diagnostics; // the event log, and crash and hang reports in the data folder
+        u32 hang_ms;      // the main thread busy this long is a hang; 0: no hang reports
+        bool status_bar;  // its button beside the CPU meter, while either is on
+    } telemetry;
     char editor[200]; // "code -g {file}:{line}"
     u8 theme;         // THEME_*
     bool preview;     // the inbox's preview pane
+    f32 agent_width;  // of the agent's panel, in points; 0: a third of the page
     char recent[12][300];
     u32 recent_count;
     char large_ok[64][170]; // repositories over 100 MB the person agreed to clone
     u32 large_ok_count;
 } Settings;
+
+// An external agent, a program that speaks the Agent Client Protocol: an entry of "agents" in
+// settings.json, or Claude Agent, which is always there.
+typedef struct AgentDef {
+    char name[64];
+    char **argv, **env; // each ends with NULL
+    // Claude Agent as Rev knows it: found in the PATH, among the programs downloaded before,
+    // or downloaded (ai/install.h). Its argv is only the program's name.
+    bool builtin;
+} AgentDef;
 
 // --- the outbox (sync.c) ---------------------------------------------------------------------
 
@@ -364,6 +388,7 @@ bool repo_is_cloned(const char *owner, const char *repo);
 bool repo_top(const char *path, char *out, usize cap);
 // Colors of one line of code, by a small lexer: out[i] is a SYN_* for byte i.
 void syntax_line(Str path, Str line, u8 *out);
+Color syn_color(u8 s);
 enum { SYN_NONE, SYN_KEYWORD, SYN_STRING, SYN_COMMENT, SYN_NUMBER, SYN_TYPE, SYN_FUNC };
 
 // --- local threads (store.c): the comments of a local review, shared with `rev agent` ---------
@@ -451,6 +476,7 @@ typedef struct DiffView {
     // Lines being selected with the pointer, from select_row to the row under it: while
     // Shift C is held, or while the button pressed on a line's + is (select_drag).
     bool selecting, select_drag;
+    u8 select_for; // what the held key asks of the lines: 0 a comment, 1 explain, 2 ask
     u32 select_row;
     u64 reposition;    // a stale draft waiting for its new line
     u64 show_original; // a thread whose original lines are shown
@@ -557,6 +583,9 @@ typedef struct Page {
     bool readme_loaded;
     bool was_listening;
     bool request_seen;
+    // The agent's panel (agentpanel.c): kept while the page is.
+    struct AgentPanel *agent;
+    bool agent_open;
     // PG_CONFIG: the text is in `comment`
     bool config_loaded;
     f32 config_h;
@@ -588,7 +617,82 @@ typedef enum Overlay {
     OV_ABOUT,
 } Overlay;
 
+// --- the status bar: what Rev uses, and what it measures about itself (statusbar.c) ---------
+
+#define FRAME_BUDGET_MS 8.0f
+#define METER_SAMPLES 120
+
+typedef struct FrameMeter {
+    f32 work_ms[METER_SAMPLES]; // time spent producing each frame
+    u32 head, count;
+    f32 shown_work_ms, shown_fps; // refreshed a few times per second
+    u32 frames_since_refresh;
+    f64 interval_sum_ms;
+    // Since the last usage sample: how many frames, their total and longest time.
+    u32 period_frames;
+    f32 period_work_ms, period_max_ms;
+} FrameMeter;
+
+// What the application itself uses, sampled twice a second: the status bar shows the last
+// half minute, the performance panel all of it.
+#define USAGE_SAMPLES 60
+#define USAGE_HISTORY 240
+#define USAGE_PERIOD_S 0.5
+// The shares of the processor are taken over this many samples (two seconds), so they read
+// steadily.
+#define USAGE_PARTS_SPAN 4
+typedef struct UsageMeter {
+    f32 cpu[USAGE_HISTORY];    // percent of one core; above 100 with several threads busy
+    f32 memory[USAGE_HISTORY]; // megabytes
+    f32 fps[USAGE_HISTORY];    // frames drawn per second: few when nothing moves
+    f32 frame_ms[USAGE_HISTORY], frame_max_ms[USAGE_HISTORY]; // mean and longest frame
+    u32 head, count;                                          // ring over USAGE_HISTORY
+    u64 last_ns, last_cpu_ns;
+    // Who used the processor, while the performance panel is open: a sample of each part's
+    // time every period, the shares over the last USAGE_PARTS_SPAN of them.
+    u64 draw_cpu_ns; // the main thread's time spent drawing frames
+    CpuSample parts[USAGE_PARTS_SPAN + 1];
+    u32 parts_head, parts_count;
+    CpuShare shares[CPU_PARTS_MAX];
+    u32 share_count;
+    f32 rev_percent, processes_percent; // over the same span
+    // What holds the memory, sampled with the parts.
+    u64 last_memory;           // bytes: Rev's footprint at the last sample
+    OsChildUsage children[24]; // the programs it started, at the last sample of the parts
+    u32 child_count;
+    MemoryPart memory_parts[MEMORY_PARTS_MAX + 1];
+    u32 memory_count;
+    u64 memory_programs; // bytes the programs it started hold
+} UsageMeter;
+
+// The two panels above the status bar, and what the application measures for them.
+typedef struct StatusView {
+    bool perf_open, tel_open;
+    RectF perf_rect, tel_rect; // of the last pass
+    RectF pills[3];            // the frame meter, the usage meter, the telemetry button
+    u8 page;                   // of the telemetry panel
+    u8 sel_group;              // the series shown in the chart, by name: the list is re-sorted
+    char sel_name[TEL_NAME_MAX];
+    f32 scroll; // of the page's list
+    // Refreshed at most twice a second, for the status bar: warnings and errors logged since
+    // the panel was last open, and the 95th percentile of input to frame.
+    u64 seen_uptime, problem_uptime;
+    u32 unseen;
+    f64 input_p95;
+    u64 checked_generation, checked_ns, usage_ns;
+    u64 input_ns;              // the first input not yet answered by a frame, from tel_now
+    bool configured;           // the settings below were applied once
+    bool metrics, diagnostics; // as last applied
+    u32 hang_ms;               // as last applied
+    TelReport previous[4];     // sessions that did not end cleanly, found at start
+    u32 previous_count;
+    u64 last_frame_ns; // when the last frame began
+} StatusView;
+
 typedef struct App {
+    FrameMeter meter;
+    UsageMeter usage;
+    StatusView status;
     Window *window;
     Renderer *r;
     FontSet *fonts[F_COUNT];
@@ -633,6 +737,10 @@ typedef struct App {
     // the model
     Array(Item *) items;
     Settings settings;
+    // The agent: the model of "ai" in settings.json, and the external agents of "agents".
+    AiConfig ai;
+    Array(AgentDef) agents;
+    char *agents_json; // "agents" as the person wrote it, to write it back
     Array(OutEntry *) outbox;
     u64 out_next_id;
     bool out_busy;
@@ -743,6 +851,16 @@ bool te_field(TextEdit *t, u64 id, RectF r, const char *placeholder, bool secret
 // *h is its height.
 bool te_area(TextEdit *t, u64 id, f32 x, f32 y, f32 w, int min_lines, const char *placeholder,
              f32 *h, bool mono);
+// A line of a field of code that has something to say: a warning, or an error.
+typedef struct CodeMark {
+    u32 line; // from 1
+    bool error;
+} CodeMark;
+// A field of code as wide as w: numbers of the lines, the bytes colored by styles (SYN_*, one
+// for each byte of the text; NULL for none), the marked lines. cursor_y gets the top of the
+// line the cursor is on.
+void te_code(TextEdit *t, u64 id, f32 x, f32 y, f32 w, bool readonly, const u8 *styles,
+             const CodeMark *marks, u32 mark_count, f32 *h_out, f32 *cursor_y);
 
 // Markdown, wrapped to w. Returns its height; draws when painting. Links can be clicked.
 f32 md_draw(Str text, f32 x, f32 y, f32 w);
@@ -874,11 +992,24 @@ typedef struct ThreadView {
     bool show_snippet; // the lines it was made on
     bool target;       // the cursor is on it
     bool can_resolve, local;
+    bool proposal; // a comment the agent proposes: accepted, discussed or dismissed
     Str hunk;
     TComment *comments;
     u32 count;
 } ThreadView;
-enum { TA_NONE, TA_REPLY, TA_RESOLVE, TA_EDIT, TA_DELETE, TA_REPOSITION, TA_OPEN, TA_ORIGINAL };
+enum {
+    TA_NONE,
+    TA_REPLY,
+    TA_RESOLVE,
+    TA_EDIT,
+    TA_DELETE,
+    TA_REPOSITION,
+    TA_OPEN,
+    TA_ORIGINAL,
+    TA_ACCEPT,
+    TA_DISCUSS,
+    TA_DISMISS,
+};
 f32 thread_draw(const ThreadView *tv, f32 x, f32 y, f32 w, int *action);
 void item_send_resolve(Item *it, const Thread *t);
 void item_send_reply(Item *it, u64 thread, Str body);
@@ -937,6 +1068,57 @@ void about_version(char *out, usize cap);
 // main.c
 int rev_main(int argc, char **argv); // the whole program; main (entry.c) only calls it
 
+// agentpanel.c: a conversation with an agent beside a pull request or a local review, the
+// comments it proposes, and the lines it is asked to explain.
+enum { AP_OPEN, AP_ACCEPTED, AP_DISMISSED };
+typedef struct AgentProposal {
+    u32 id;          // from 1, in the order they were proposed
+    Str path;        // "" for the summary of the review
+    u32 line, start; // line 0: about the file as a whole
+    bool left, summary;
+    Str body;      // as the agent last wrote it
+    u32 revisions; // how many times it rewrote it
+    u8 state;      // AP_*
+} AgentProposal;
+// Reads the proposals out of what an agent said: <rev-comment path=".." line="N"> blocks and
+// <rev-summary>. A block with id="N" rewrites proposal N. Adds to list (at most cap), and
+// returns the text with each block replaced by "\x1f<id>\x1f" on a line of its own; a block
+// that is not closed yet is left out. Everything is in the arena.
+Str agent_scan(Arena *arena, Str said, AgentProposal *list, u32 *count, u32 cap);
+// What the agent is told first: how to answer, and how to propose comments.
+const char *agent_brief(bool local);
+// The pull request as text for the agent: title, description, discussion, threads and the
+// diff (cut at a line when long). In the arena.
+Str agent_context(Arena *arena, const Item *it, Str diff);
+
+// The page's panel beside r: returns what is left for the page, and the panel's place.
+RectF agent_split(Page *p, RectF r, RectF *panel);
+void agent_view(Page *p, RectF r);
+void agent_toggle(Page *p);
+void agent_free(struct AgentPanel *ap);
+void agent_poll_all(void); // main thread: lets every agent at work go on
+// Asks about a part of the changes: `label` names it ("src/a.c:10-12"), `text` is its lines.
+// With a question it is sent at once; without, it waits in the field for the person's.
+void agent_ask(Page *p, const char *label, Str text, const char *question);
+// The proposals of the page's agent, in the frame's arena.
+u32 agent_proposals(Page *p, AgentProposal **out);
+#define AGENT_THREAD_ID 0xa9e0000000000000ull // + a proposal's id: its thread in the diff
+void agent_accept(Page *p, u32 id);
+void agent_dismiss(Page *p, u32 id);
+void agent_discuss(Page *p, u32 id, Str text);
+// What the person answered to a proposal, in order, in the frame's arena.
+// What was said about the proposals since they were made, in order: the person's answers
+// and the agent's. In the frame's arena.
+typedef struct AgentSaid {
+    u32 id; // of the proposal
+    bool agent;
+    Str text;
+} AgentSaid;
+u32 agent_said(Page *p, AgentSaid **out);
+void app_wake(void *user); // main.c: wakes the event loop from any thread
+// diffview.c: the lines a comment would be on, as text; false when the diff shows no such line.
+bool dv_lines(DiffView *dv, Str path, u32 line, u32 start, bool left, Str *quote);
+
 // keymap.c
 // "cmd-shift-p" as a key and its modifiers. False when it names no key.
 bool keymap_parse_keys(Str s, u32 *key, u32 *mods);
@@ -954,6 +1136,16 @@ void keymap_template_text(ByteBuf *out); // what a new keymap.json holds
 // config.c
 void config_open(u32 which); // CFG_*: in a tab, creating the file when there is none
 void config_view(Page *p, RectF r);
+// What is wrong with the text of settings.json (which 0) or keymap.json (1): where it stops
+// being JSON, and the keys Rev does not know. Allocated in arena.
+typedef struct ConfigNote {
+    u32 line; // from 1
+    bool error;
+    Str text;
+} ConfigNote;
+u32 config_check(Arena *arena, u32 which, Str text, ConfigNote **out);
+// The colors of JSON with comments: out[i] is a SYN_* for byte i of text.
+void config_colors(Str text, u8 *out);
 void config_reload(void); // reads settings.json and keymap.json again and applies them
 void config_poll(void);   // the same when one of the two changed on disk
 void apply_theme(void);   // main.c
@@ -968,5 +1160,17 @@ int cli_main(int argc, char **argv, bool *run_app);
 void ipc_poll(void);
 void ipc_listen(void);
 bool cli_install(char *where, usize cap, char *error, usize ecap);
+
+// statusbar.c: the bar at the bottom with the meters, the performance and telemetry panels.
+f32 status_bar_h(void); // 0 when the bar is hidden
+void status_bar(RectF r);
+// The panel that is open: hears its events before the page, and is drawn over it.
+void status_panels(void);
+void status_toggle(bool telemetry); // opens or closes the performance or the telemetry panel
+bool status_covers(f32 x, f32 y);
+void status_input(void);                          // an event of the person arrived
+void status_frame(u64 start_ns, u64 draw_cpu_ns); // a frame was drawn
+void status_tick(void);
+void status_shutdown(void);
 
 #endif

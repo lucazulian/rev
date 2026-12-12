@@ -27,7 +27,7 @@ in about 15 seconds, with no window, so it works on a machine without a display.
 | `tests/test_git.c`, `test_review.c` | Reading git's output; the store of reviewed changes |
 | `tests/test_hosting.c`, `test_tls.c` | The GitHub requests against `fake_github` (a stand-in in C, started as a child process); TLS |
 | `tests/test_properties.c` | Properties of those layers |
-| `tests/test_app.c` | The application's own logic: settings, the two themes, the keymap, the tabs of `settings.json` and `keymap.json`, the inbox's groups, local threads, the outbox, diffs read from git, syntax colors, reading GitHub's answers; examples and properties |
+| `tests/test_app.c` | The application's own logic: settings, the two themes, the keymap, the tabs of `settings.json` and `keymap.json` with their colors and their check, the inbox's groups, local threads, the outbox, diffs read from git, syntax colors, reading GitHub's answers; examples and properties |
 | `tests/test_prop.c` | The property framework itself |
 
 Property tests and mutation testing have their own page:
@@ -45,9 +45,11 @@ runs `make unit` first, then `tests/smoke.sh` on the debug program, which checks
 | --- | --- |
 | Command line | `--help`, `--version`, an unknown command fails, the agent's instructions, the icon written as a PNG |
 | GitHub | The inbox is drawn; a pull request is opened; a comment made on a line becomes a draft; the review reaches the server with its summary, the comment's file, line and side, and the right kind; Done, pressed with a key given by a `keymap.json`, deletes the notification; a second Done empties the inbox, whose Open Settings row opens `settings.json` in the dark theme, and saving other text in it writes the file and turns the application light; on macOS Open Keymap leaves the `keymap.json` there is and the default keymap is opened and drawn; the outbox ends empty; the repository was cloned; the reviewed mark is saved |
-| Menu bar (macOS only) | An item can be chosen; Back is grey with no history |
+| Menu bar (macOS only) | An item can be chosen; Back is grey with no history; Telemetry of the View menu is chosen, and Agent Panel is grey on the inbox |
 | Local review | A new file is reverted (and deleted); another change is left alone; a comment is saved on its file; a comment made by dragging from the `+` of a line is on the three lines dragged over |
 | Agent | `wait` returns the comments with their place, the one on several lines with its lines; `reply`, `resolve`, `request-review`; a reply to a thread that does not exist fails |
+| The agent's panel | With a scripted model in place of a real one and a fixture of its own: the panel is opened on a pull request and a review asked; a proposal is accepted from the panel; another is discussed from the diff, written again by the model and accepted; the proposed summary is used; the review reaches the server once, with the two comments on their lines and the summary; the conversation is kept on disk; the model's key is in no file. In a local review: an accepted proposal is a comment of the person, a line is explained, the panel is made wider by dragging its edge and the width is kept; from the field of a new comment a written question and then a review of the line are asked, and no comment is left; the worktree is as it was |
+| The status bar | With telemetry on and a fixture of its own: the performance panel and the telemetry panel are drawn; Export writes the file, with the delay from an input to its frame and the requests to the server in it; the session leaves no lock in `diagnostics`; the other runs, without telemetry, wrote neither folder |
 | Sanitizers | No report in the logs of the runs |
 
 It needs a display: the window is hidden, but it is a real window. Each check prints `ok` or
@@ -73,7 +75,11 @@ opens Rev, visible, against the same stand-in: an inbox with a pull request and 
 | `tests/make_fixture.sh <dir>` | Makes `<dir>/remotes/acme/widgets.git` (a bare repository with a `main` branch and pull request 7) and `<dir>/work` (a worktree on a branch, with a commit, a modified file and an untracked file) |
 | `tests/fake_github.py <dir> [port]` | Serves the API for that repository: the user, notifications, the pull request with its comments, reviews, commits and checks, an issue, lists, and the changes Rev sends. Every change is appended to `<dir>/requests.log` |
 | `tests/run.sh <dir> <script> [arguments]` | Starts the server, runs Rev with the script and the right environment, stops the server |
-| `tests/github.script`, `tests/local.script` | The two scripts of `make test` |
+| `tests/github.script`, `tests/review.script`, `tests/agent.script`, `tests/agent-local.script`, `tests/agent-compose.script`, `tests/telemetry.script` | The scripts of `make test` |
+| `tests/fake_model.c` | A scripted model: an HTTP server that speaks Anthropic's Messages API and the chat completions format. It answers by what the last message says ("say hello", "use tool", "Review these changes", "About proposal N", "Explain what"). It was written for a larger program and also answers requests Rev never makes |
+| `tests/fake_acp.c` | A scripted external agent: the Agent Client Protocol on its standard input and output |
+| `tests/test_telemetry.c` | Unit tests of `src/telemetry`: counters, gauges and latencies with their percentiles; recording from several threads; the event log; a snapshot written and read back, and a hostile one; a crash report and a hang report written by a child process; sessions that did not end cleanly; the shares of the processor and of the memory |
+| `tests/test_ai.c` | Unit tests of `src/ai`: the tools of Rev Agent on a repository made for the test, read from the worktree and from a commit; the paths they refuse; a conversation with the scripted model in both formats; the scripted external agent started, answering, and refused a write; a program that is not there; which release of a program is picked (settled, final, with a digest), and that without leave to download only a copy already there is used |
 | `tests/smoke.sh <rev> <work dir>` | Runs everything and checks the results |
 
 ### Writing a script
@@ -115,23 +121,48 @@ notifications, so it does not disturb a Rev you have open.
 
 | Job | What it runs |
 | --- | --- |
+| Linux clang, Linux gcc | `make headless`: the layers under the application and their unit and property tests under ASan and UBSan, without a window (no SDL3, FreeType or HarfBuzz). With clang, warnings are errors |
 | macOS | `make werror`, `make unit`, `make test`, `make release`, `make app`, and a build with the OpenGL renderer and warnings as errors |
 | Format | `make format-check`, with clang-format 23.1.4 |
+| Properties | Every night and by hand only: `make properties` |
 
-What `make test` left (logs, requests, pictures) is kept as the artifact `test-output`.
+A failure of `make test` fails the run. What it left (logs, requests, pictures) is kept as
+the artifact `test-output`.
+
+`make headless` is the same build on any machine: `build/headless`, optimised, with the
+sanitizers; `CC=gcc make headless` chooses the compiler, `WERROR=ON` makes warnings errors.
+It leaves out `tests/test_app.c`, which needs the application.
 
 ## Limits
 
-- The workflow has never run: this folder is not yet a repository on GitHub. In it, a failure
-  of `make test` does not fail the run, because the test needs the runner's window server;
-  read that step's result, or make it required once it has been seen to pass.
-- There is no Linux job: Rev has not been built on Linux, and the runners' Ubuntu has no SDL3
-  package.
+- On GitHub the workflow ran three times before the Linux job, the agent's panel and the
+  nightly run were added. In those runs the scripted test of the local review failed without
+  failing the run, because its script was missing from the repository; the part against the
+  stand-in for GitHub passed. The workflow as it is now has not run yet: the Linux job was
+  only run in a container (Ubuntu 24.04, arm64, clang and gcc), and whether the scripts of
+  the local review and of the agent pass on the runner is not known.
+- `src/telemetry` and its tests were added after the last run in a container: on Linux they
+  have not been built or run, with clang or with gcc. Two of its tests start a child process
+  that crashes or hangs on purpose.
+- The Linux job builds and tests the layers only. The application has not been built on
+  Linux, and the runners' Ubuntu has no SDL3 package.
+- gcc reports warnings (possible truncation in `snprintf`) that clang does not: with gcc
+  they are not errors.
 - The unit tests of `src/app` cover what needs no window: `store.c`, the diffs and the lexer
   of `repo.c`, the parser of `gh.c`. The views, `sync.c` and `cli.c` are only covered by the
   scripted run.
 - The unit tests of the layers cover the modules listed above. HTTP, spawning programs,
   Markdown, SVG, PNG, the window and the renderer have none here.
+- The agent was only run against the two stand-ins: no check asks Anthropic, Ollama or a real
+  external agent. The stand-in for a model answers fixed text; whether a real model follows
+  the format of proposals is not tested. Not covered by a check in the panel: choosing
+  another agent, the controls of an external agent (model, mode, options; tried by hand
+  against the scripted agent), the line of figures, Stop, New, Dismiss and Restore, the
+  question of an external agent, Shift Q, the selection of several lines for the agent, an
+  external agent's worktree of a pull request, issues. The buttons for the agent under a
+  comment's field are checked in a local review only, not on a pull request. Which notes of a
+  conversation belong to the discussion of a proposal is a unit test; that they are drawn
+  under the comment and left out of the panel was only looked at in a picture.
 - Scripts click at coordinates: a change of layout can break them without a real bug.
 - Pictures are only checked for being there and not empty, not compared.
 - Not covered by a check: merging, closing and reopening, resolving threads on GitHub,

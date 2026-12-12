@@ -1233,6 +1233,13 @@ void local_view(Page *p, RectF r) {
     {
         f32 bx = r.x + r.w - px(16);
         f32 by = r.y + px(8);
+        bx -= ui_button_w("Agent", 'a', MOD_SHIFT);
+        f32 at = bx;
+        if (ui_button(&at, by, "Agent", 'a', MOD_SHIFT, p->agent_open ? BTN_PLAIN : BTN_GHOST)) {
+            agent_toggle(p);
+            return;
+        }
+        bx -= px(8);
         if (listening) {
             bx -= ui_button_w("Disconnect", 0, 0);
             f32 t = bx;

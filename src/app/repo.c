@@ -18,7 +18,15 @@ bool repo_git(Arena *arena, const char *dir, Str *out, Str *err, const char *con
     argv[0] = "-c";
     argv[1] = "core.quotepath=false";
     memcpy(argv + 2, args, n * sizeof *args);
+    // Measured by the command's first word (diff, fetch...), never by a path.
+    char name[TEL_NAME_MAX] = "git";
+    bool word = n > 0 && args[0][0] && strlen(args[0]) < 24;
+    for (const char *c = n ? args[0] : ""; word && *c; c++) word = *c == '-' || islower((u8)*c);
+    if (word) snprintf(name, sizeof name, "git %s", args[0]);
+    u64 began = tel_now();
     GitResult r = git_run(arena, dir, argv);
+    tel_record_since(TEL_GIT, name, began);
+    if (r.code != 0) tel_count(TEL_GIT, "commands that failed", 1);
     if (out) *out = r.out;
     if (err) *err = r.err;
     return r.code == 0;

@@ -118,6 +118,7 @@ void page_free(Page *p) {
         free(p->lv);
     }
     if (p->readme_arena) arena_free(p->readme_arena);
+    agent_free(p->agent);
     te_free(&p->comment);
     te_free(&p->reply);
     local_threads_free(&p->threads);
@@ -511,24 +512,44 @@ static void root(void) {
             g.ev.kind = EV_NONE;
             g.mx = g.my = -1e6f;
         }
+        // A panel of the status bar hears the event before the page under it.
+        if (!g.painting && !modal) status_panels();
         global_keys();
         f32 top = tab_bar();
-        RectF r = {0, top, (f32)g.w, (f32)g.h - top};
+        f32 bar = status_bar_h();
+        RectF r = {0, top, (f32)g.w, (f32)g.h - top - bar};
         Page *p = page_cur();
+        // Nor does the page feel the pointer while it is over such a panel.
+        f32 pmx = g.mx, pmy = g.my;
+        if (!modal && status_covers(g.mx, g.my)) g.mx = g.my = -1e6f;
+        // Without the bar the state of the sync floats over the page, at the bottom right. It
+        // hears the event first and keeps the pointer: otherwise what is under it (a
+        // scrollbar, the agent's panel) takes the click.
+        RectF cloud = {(f32)g.w - px(46), (f32)g.h - px(46), px(34), px(34)};
+        if (!bar && !modal) {
+            if (!g.painting) sync_indicator(cloud);
+            if (ui_hover(cloud)) g.mx = g.my = -1e6f;
+        }
         clip_push(r);
         if (p) switch (p->kind) {
             case PG_INBOX:
                 inbox_view(r);
                 break;
-            case PG_ITEM:
-                item_view(p, r);
+            case PG_ITEM: {
+                RectF side, left = agent_split(p, r, &side);
+                item_view(p, left);
+                if (p->agent_open && page_cur() == p) agent_view(p, side);
                 break;
+            }
             case PG_REPO:
                 repo_view(p, r);
                 break;
-            case PG_LOCAL:
-                local_view(p, r);
+            case PG_LOCAL: {
+                RectF side, left = agent_split(p, r, &side);
+                local_view(p, left);
+                if (p->agent_open && page_cur() == p) agent_view(p, side);
                 break;
+            }
             case PG_SETTINGS:
                 settings_view(p, r);
                 break;
@@ -537,7 +558,16 @@ static void root(void) {
                 break;
             }
         clip_pop();
-        sync_indicator((RectF){(f32)g.w - px(46), (f32)g.h - px(46), px(34), px(34)});
+        if (!modal) g.mx = pmx, g.my = pmy;
+        if (!bar && (g.painting || modal)) sync_indicator(cloud);
+        status_bar((RectF){0, (f32)g.h - bar, (f32)g.w, bar});
+        // With the bar, the state of the sync is in it, at the left.
+        if (bar) {
+            f32 sw = px(26) +
+                     (g.outbox.len ? text_w(F_SMALL, CS(fmt("%u", (u32)g.outbox.len))) + px(6) : 0);
+            sync_indicator((RectF){px(8), (f32)g.h - bar + px(2), sw, bar - px(4)});
+        }
+        if (g.painting) status_panels();
         if (modal) {
             g.ev = saved;
             g.mx = smx, g.my = smy;
@@ -596,7 +626,10 @@ static void pass(const Event *ev, bool paint) {
         generation = fontset_atlas_generation(g.fonts[F_UI]);
         gfx_begin(g.r, g.w, g.h, T.bg);
     }
+    // The pointer is an arrow unless what is under it says otherwise during the pass.
+    g.cursor_shape = MOUSE_ARROW;
     root();
+    window_set_cursor(g.window, g.cursor_shape);
     if (ev && ev->kind == EV_KEY_DOWN && g.ev_used && !focus_before) g.swallow_text = true;
     if (g.focus_req) g.focus = g.focus_next;
     if (paint) {
@@ -621,9 +654,12 @@ static void resize(void) {
 }
 
 static void paint(void) {
+    u64 start = os_now_ns(), cpu = os_thread_cpu_ns();
+    tel_set_activity("frame");
     g.dirty = false;
     pass(NULL, true);
     gfx_present(g.r);
+    status_frame(start, os_thread_cpu_ns() - cpu);
     window_swap(g.window);
 }
 
@@ -642,6 +678,11 @@ static void handle(const Event *given) {
     Event translated = *given;
     const Event *ev = &translated;
     if (!g_untranslated && !keymap_translate(&translated)) return;
+    if (ev->kind == EV_KEY_DOWN || ev->kind == EV_TEXT || ev->kind == EV_MOUSE_DOWN ||
+        ev->kind == EV_SCROLL)
+        status_input();
+    status_tick();
+    agent_poll_all();
     switch (ev->kind) {
     case EV_QUIT:
         g.quit = true;
@@ -695,6 +736,10 @@ static void live_redraw(void *user) {
 }
 
 static void wake_main(void *user) {
+    window_wake(user);
+}
+
+void app_wake(void *user) {
     window_wake(user);
 }
 
@@ -893,7 +938,15 @@ int rev_main(int argc, char **argv) {
         window_set_live_redraw(g.window, live_redraw, NULL);
         while (!g.quit) {
             Event ev;
+            // Waiting for an event is not being busy: the watchdog of hangs is told.
+            tel_main_busy();
+            if (!g.dirty) {
+                tel_set_activity("waiting for input");
+                tel_main_idle();
+            }
             bool got = window_wait(g.window, &ev, g.dirty ? 0 : -1);
+            tel_main_busy();
+            tel_set_activity("input");
             while (got) {
                 handle(&ev);
                 got = window_poll(g.window, &ev);
@@ -904,6 +957,7 @@ int rev_main(int argc, char **argv) {
     }
     inbox_save();
     settings_save();
+    status_shutdown();
     pool_free(g.pool);
     window_close(g.window);
     return 0;

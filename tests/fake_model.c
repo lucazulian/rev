@@ -1,0 +1,1146 @@
+// A scripted model for the tests: an HTTP server on 127.0.0.1 that speaks
+// Anthropic's Messages API and the chat completions format, both as streams,
+// and a few plain pages for the HTTP client itself.
+//
+//   fake_model [--port-file PATH] [--stay]
+//
+// It prints "PORT n" and serves until its stdin closes (--stay: until killed).
+// What it answers depends on what the last message of the person says:
+// "say hello", "edit three", "edit again", "bad path", "bad json", "use mcp", "which tools",
+// "run inside", "run outside", "show rules", "delete one", "rename one", "escape files",
+// "search", "refuse", "max tokens", "overloaded", "busy once", "status 400",
+// "hang", "slow", "markdown". For Rev's panel: "Review these changes" proposes two comments on
+// the first hunk of the diff it was shown and a summary, "About proposal N" rewrites that
+// proposal, "Explain what" explains. Requests are checked, and one that the real service would
+// refuse is refused here with a 400 that says why.
+//
+// It also stands in for llama-server (edit predictions): /health, and
+// /v1/completions answering a Sweep or Zeta 2.1 prompt with the window rewritten by
+// a few fixed rules (see predict_rewrite). Words in the prompt choose what goes
+// wrong: FAKE_SLOW, FAKE_CUT, FAKE_GARBAGE, FAKE_CLOSE, FAKE_STATUS, FAKE_USAGE,
+// FAKE_BARE. /stats counts what was asked. Started as llama-server is,
+//
+//   fake_model -m MODEL --host PATH.sock ...
+//
+// it listens on that Unix socket until killed; the first line of MODEL may say
+// "crash-after N" (leave after N completions) or "load-ms N" (/health says 503
+// for that long).
+#include "base/arena.h"
+#include "base/array.h"
+#include "base/json.h"
+#include "base/str.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+static atomic_int g_busy_seen;
+static atomic_int g_completions, g_warmups;
+static int g_crash_after, g_load_ms;
+static struct timespec g_started;
+static pthread_mutex_t g_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
+static ByteBuf g_cache; // the last prompt, as a server keeps it
+
+static void put(ByteBuf *b, const char *s) {
+    array_append(b, (const u8 *)s, strlen(s));
+}
+
+static bool send_all(int fd, const void *data, usize len) {
+    const u8 *p = data;
+    while (len) {
+        ssize_t n = send(fd, p, len, 0);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
+        p += n;
+        len -= (usize)n;
+    }
+    return true;
+}
+
+static void send_str(int fd, const char *s) {
+    send_all(fd, s, strlen(s));
+}
+
+// A whole answer with its length.
+static void reply(int fd, int status, const char *type, Str body, const char *extra) {
+    char head[512];
+    snprintf(head, sizeof head,
+             "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n%sConnection: close\r\n"
+             "\r\n",
+             status, status == 200 ? "OK" : "Error", type, body.len, extra ? extra : "");
+    send_str(fd, head);
+    send_all(fd, body.ptr, body.len);
+}
+
+static void reply_error(int fd, int status, const char *type, const char *message,
+                        const char *extra) {
+    char body[600];
+    snprintf(body, sizeof body,
+             "{\"type\":\"error\",\"error\":{\"type\":\"%s\",\"message\":\"%s\"}}", type, message);
+    reply(fd, status, "application/json", str_from_cstr(body), extra);
+}
+
+// A body sent in chunks of `piece` bytes, `delay_ms` apart; left open when asked.
+static void send_chunks(int fd, const char *type, Str body, usize piece, int delay_ms,
+                        bool finish) {
+    char head[256];
+    snprintf(head, sizeof head,
+             "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nTransfer-Encoding: chunked\r\n"
+             "Connection: close\r\n\r\n",
+             type);
+    send_str(fd, head);
+    for (usize at = 0; at < body.len; at += piece) {
+        usize n = MIN(piece, body.len - at);
+        char size[32];
+        snprintf(size, sizeof size, "%zx\r\n", n);
+        if (!send_all(fd, size, strlen(size)) || !send_all(fd, body.ptr + at, n) ||
+            !send_all(fd, "\r\n", 2))
+            return;
+        if (delay_ms) usleep((useconds_t)delay_ms * 1000);
+    }
+    if (finish) send_str(fd, "0\r\n\r\n");
+}
+
+static void send_chunked(int fd, const char *type, Str body, usize piece, int delay_ms) {
+    send_chunks(fd, type, body, piece, delay_ms, true);
+}
+
+// --- Anthropic's stream ------------------------------------------------------------------
+
+static void event(ByteBuf *b, const char *name, const char *json) {
+    put(b, "event: ");
+    put(b, name);
+    put(b, "\ndata: ");
+    put(b, json);
+    put(b, "\n\n");
+}
+
+static void message_start(ByteBuf *b) {
+    event(b, "message_start",
+          "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_fake\",\"type\":\"message\","
+          "\"role\":\"assistant\",\"model\":\"fake\",\"content\":[],\"stop_reason\":null,"
+          "\"usage\":{\"input_tokens\":11,\"output_tokens\":1}}}");
+    event(b, "ping", "{\"type\":\"ping\"}");
+}
+
+static void block_stop(ByteBuf *b, int index) {
+    char json[96];
+    snprintf(json, sizeof json, "{\"type\":\"content_block_stop\",\"index\":%d}", index);
+    event(b, "content_block_stop", json);
+}
+
+// A delta whose one string field holds `text`.
+static void delta(ByteBuf *b, int index, const char *kind, const char *field, Str text) {
+    ByteBuf json = {0};
+    JsonWriter w = json_writer(&json);
+    json_begin_object(&w);
+    json_key(&w, "type");
+    json_write_str(&w, S("content_block_delta"));
+    json_key(&w, "index");
+    json_write_int(&w, index);
+    json_key(&w, "delta");
+    json_begin_object(&w);
+    json_key(&w, "type");
+    json_write_str(&w, str_from_cstr(kind));
+    json_key(&w, field);
+    json_write_str(&w, text);
+    json_end_object(&w);
+    json_end_object(&w);
+    array_push(&json, 0);
+    event(b, "content_block_delta", (const char *)json.items);
+    array_free(&json);
+}
+
+// Deltas of about `piece` bytes that never cut a character in two.
+static void deltas(ByteBuf *b, int index, const char *kind, const char *field, Str text,
+                   usize piece) {
+    for (usize at = 0; at < text.len;) {
+        usize end = MIN(at + piece, text.len);
+        while (end < text.len && ((u8)text.ptr[end] & 0xC0) == 0x80) end++;
+        delta(b, index, kind, field, str_sub(text, at, end));
+        at = end;
+    }
+}
+
+static void text_block(ByteBuf *b, int *index, const char *text) {
+    char json[128];
+    snprintf(json, sizeof json,
+             "{\"type\":\"content_block_start\",\"index\":%d,\"content_block\":{\"type\":\"text\","
+             "\"text\":\"\"}}",
+             *index);
+    event(b, "content_block_start", json);
+    deltas(b, *index, "text_delta", "text", str_from_cstr(text), 5);
+    block_stop(b, (*index)++);
+}
+
+static void tool_block(ByteBuf *b, int *index, const char *id, const char *name,
+                       const char *input) {
+    char json[256];
+    snprintf(json, sizeof json,
+             "{\"type\":\"content_block_start\",\"index\":%d,\"content_block\":{\"type\":"
+             "\"tool_use\",\"id\":\"%s\",\"name\":\"%s\",\"input\":{}}}",
+             *index, id, name);
+    event(b, "content_block_start", json);
+    // The input arrives as pieces of JSON text, cut anywhere.
+    deltas(b, *index, "input_json_delta", "partial_json", str_from_cstr(input), 7);
+    block_stop(b, (*index)++);
+}
+
+static void thinking_block(ByteBuf *b, int *index, const char *signature) {
+    char json[160];
+    snprintf(json, sizeof json,
+             "{\"type\":\"content_block_start\",\"index\":%d,\"content_block\":{\"type\":"
+             "\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}",
+             *index);
+    event(b, "content_block_start", json);
+    delta(b, *index, "signature_delta", "signature", str_from_cstr(signature));
+    block_stop(b, (*index)++);
+}
+
+static void message_end(ByteBuf *b, const char *reason) {
+    char json[200];
+    snprintf(
+        json, sizeof json,
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"%s\",\"stop_sequence\":null},"
+        "\"usage\":{\"output_tokens\":7}}",
+        reason);
+    event(b, "message_delta", json);
+    event(b, "message_stop", "{\"type\":\"message_stop\"}");
+}
+
+// --- reading the conversation ---------------------------------------------------------------
+
+// Text of a message in either format.
+static Str message_text(const JsonValue *m) {
+    const JsonValue *content = json_get(m, "content");
+    if (content && content->type == JSON_STRING) return content->string;
+    for (u32 i = 0; content && content->type == JSON_ARRAY && i < content->item_count; i++)
+        if (str_eq(json_str(json_get(content->items[i], "type"), S("")), S("text")))
+            return json_str(json_get(content->items[i], "text"), S(""));
+    return S("");
+}
+
+// What Rev's panel is answered, or NULL when the person asked for something else. The first
+// message of a conversation carries the diff, and what the person said after a rule.
+static const char *rev_answer(Arena *a, const JsonValue *messages, Str said) {
+    usize rule = STR_NPOS;
+    for (usize i = 0; i + 7 <= said.len; i++)
+        if (memcmp(said.ptr + i, "\n\n---\n\n", 7) == 0) rule = i;
+    if (rule != STR_NPOS) said = str_sub(said, rule + 7, said.len);
+    if (str_starts_with(said, S("About proposal "))) {
+        u32 id = 0;
+        for (usize i = 15; i < said.len && said.ptr[i] >= '0' && said.ptr[i] <= '9'; i++)
+            id = id * 10 + (u32)(said.ptr[i] - '0');
+        return str_cstr(a, str_fmt(a,
+                                   "Here it is again.\n\n<rev-comment id=\"%u\">\nPlease add a "
+                                   "test for this line.\n</rev-comment>",
+                                   id));
+    }
+    if (str_starts_with(said, S("Explain what")))
+        return "It adds a greeting, so that the program says hello.";
+    if (!str_starts_with(said, S("Review these changes"))) return NULL;
+    // The first file of the diff, and the first line of its first hunk.
+    Str path = S("unknown.txt");
+    u32 line = 1;
+    for (u32 i = 0; messages && i < messages->item_count; i++) {
+        Str text = message_text(messages->items[i]);
+        usize at = str_find(text, S("\n+++ b/"));
+        if (at == STR_NPOS) continue;
+        Str rest = str_sub(text, at + 7, text.len);
+        path = str_sub(rest, 0, MIN(str_find_char(rest, '\n'), rest.len));
+        usize hunk = str_find(rest, S("\n@@ "));
+        usize plus = hunk == STR_NPOS ? STR_NPOS : str_find(str_sub(rest, hunk, rest.len), S(" +"));
+        if (plus != STR_NPOS) {
+            line = 0;
+            for (usize k = hunk + plus + 2;
+                 k < rest.len && rest.ptr[k] >= '0' && rest.ptr[k] <= '9'; k++)
+                line = line * 10 + (u32)(rest.ptr[k] - '0');
+        }
+        break;
+    }
+    return str_cstr(
+        a, str_fmt(a,
+                   "I read the diff.\n\n<rev-comment path=\"%.*s\" line=\"%u\">\nThis line needs "
+                   "a test.\n</rev-comment>\n\n<rev-comment path=\"%.*s\" start=\"%u\" "
+                   "line=\"%u\">\nThese two lines belong together.\n</rev-comment>\n\n"
+                   "<rev-summary>\nGood, with two remarks.\n</rev-summary>\n\nThat is all.",
+                   STR_ARG(path), line, STR_ARG(path), line, line + 1));
+}
+
+// What the person said last, and how many answers came after it.
+static Str scenario(const JsonValue *messages, u32 *turn) {
+    Str said = S("");
+    *turn = 0;
+    for (u32 i = 0; messages && i < messages->item_count; i++) {
+        const JsonValue *m = messages->items[i];
+        Str role = json_str(json_get(m, "role"), S(""));
+        if (str_eq(role, S("user")) && message_text(m).len) {
+            said = message_text(m);
+            *turn = 0;
+        } else if (str_eq(role, S("assistant"))) {
+            (*turn)++;
+        }
+    }
+    return said;
+}
+
+static bool has(Str s, const char *word) {
+    return str_find(s, str_from_cstr(word)) != STR_NPOS;
+}
+
+// The content of the first tool result in the last message.
+static Str last_result(const JsonValue *messages, bool *is_error) {
+    const JsonValue *last = messages->item_count ? messages->items[messages->item_count - 1] : NULL;
+    const JsonValue *content = json_get(last, "content");
+    *is_error = false;
+    if (str_eq(json_str(json_get(last, "role"), S("")), S("tool"))) return json_str(content, S(""));
+    for (u32 i = 0; content && content->type == JSON_ARRAY && i < content->item_count; i++) {
+        const JsonValue *b = content->items[i];
+        if (!str_eq(json_str(json_get(b, "type"), S("")), S("tool_result"))) continue;
+        *is_error = json_bool(json_get(b, "is_error"), false);
+        return json_str(json_get(b, "content"), S(""));
+    }
+    return S("");
+}
+
+// What the Messages API would refuse. NULL when the request is fine.
+static const char *check_anthropic(const JsonValue *req) {
+    const JsonValue *messages = json_get(req, "messages"), *tools = json_get(req, "tools");
+    if (!json_str(json_get(req, "model"), S("")).len) return "model: field required";
+    if (json_int(json_get(req, "max_tokens"), 0) <= 0) return "max_tokens: field required";
+    if (!json_bool(json_get(req, "stream"), false)) return "the fake only streams";
+    if (json_get(req, "temperature") || json_get(req, "top_p") || json_get(req, "top_k"))
+        return "sampling parameters are not accepted";
+    if (!messages || messages->type != JSON_ARRAY || !messages->item_count)
+        return "messages: at least one message is required";
+    if (!str_eq(json_str(json_get(messages->items[0], "role"), S("")), S("user")))
+        return "messages: the first message must be the user's";
+    for (u32 i = 0; tools && i < tools->item_count; i++) {
+        const JsonValue *t = tools->items[i], *schema = json_get(t, "input_schema");
+        if (!json_str(json_get(t, "name"), S("")).len || !schema || schema->type != JSON_OBJECT)
+            return "tools: name and input_schema are required";
+        Str name = json_str(json_get(t, "name"), S(""));
+        for (usize k = 0; k < name.len; k++) {
+            char c = name.ptr[k];
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c == '_' || c == '-') ||
+                name.len > 64)
+                return "tools: a name has characters that are not allowed";
+        }
+    }
+    // Every tool_use is answered in the next message, and nothing else is.
+    for (u32 i = 0; i < messages->item_count; i++) {
+        const JsonValue *m = messages->items[i], *content = json_get(m, "content");
+        bool assistant = str_eq(json_str(json_get(m, "role"), S("")), S("assistant"));
+        if (!content || content->type != JSON_ARRAY || !content->item_count)
+            return "messages: content must be a list with something in it";
+        const JsonValue *next =
+            i + 1 < messages->item_count ? json_get(messages->items[i + 1], "content") : NULL;
+        for (u32 k = 0; k < content->item_count; k++) {
+            const JsonValue *b = content->items[k];
+            Str type = json_str(json_get(b, "type"), S(""));
+            if (assistant && str_eq(type, S("tool_use"))) {
+                const JsonValue *input = json_get(b, "input");
+                if (!input || input->type != JSON_OBJECT)
+                    return "tool_use: input must be an object";
+                bool answered = false;
+                for (u32 n = 0; next && next->type == JSON_ARRAY && n < next->item_count; n++)
+                    answered |= str_eq(json_str(json_get(next->items[n], "tool_use_id"), S("?")),
+                                       json_str(json_get(b, "id"), S("")));
+                if (!answered) return "tool_use without its tool_result in the next message";
+            }
+            if (!assistant && str_eq(type, S("tool_result")) && i == 0)
+                return "tool_result without a tool_use before it";
+        }
+    }
+    return NULL;
+}
+
+// Whether the answer with the thinking block came back with the block whole.
+static bool thinking_returned(const JsonValue *messages) {
+    for (u32 i = 0; i < messages->item_count; i++) {
+        const JsonValue *content = json_get(messages->items[i], "content");
+        for (u32 k = 0; content && content->type == JSON_ARRAY && k < content->item_count; k++) {
+            const JsonValue *b = content->items[k];
+            if (str_eq(json_str(json_get(b, "type"), S("")), S("thinking")) &&
+                str_eq(json_str(json_get(b, "signature"), S("")), S("sig-fake-1")) &&
+                json_get(b, "thinking"))
+                return true;
+        }
+    }
+    return false;
+}
+
+static void wait_for_close(int fd) {
+    char buf[256];
+    while (recv(fd, buf, sizeof buf, 0) > 0) {
+    }
+}
+
+static void anthropic(int fd, const JsonValue *req, Str key, Str version) {
+    if (!str_eq(key, S("test-key"))) {
+        reply_error(fd, 401, "authentication_error", "invalid x-api-key", NULL);
+        return;
+    }
+    if (!str_eq(version, S("2026-10-21"))) {
+        reply_error(fd, 400, "invalid_request_error", "anthropic-version: unknown version", NULL);
+        return;
+    }
+    const char *wrong = check_anthropic(req);
+    if (wrong) {
+        reply_error(fd, 400, "invalid_request_error", wrong, NULL);
+        return;
+    }
+    const JsonValue *messages = json_get(req, "messages");
+    u32 turn;
+    Str said = scenario(messages, &turn);
+    bool failed;
+    Str result = last_result(messages, &failed);
+    ByteBuf b = {0};
+    int index = 0;
+    usize piece = 37;
+    int delay = 0;
+    ArenaMark scratch = scratch_begin(NULL);
+    const char *rev = rev_answer(scratch.arena, messages, said);
+
+    if (rev) {
+        message_start(&b);
+        text_block(&b, &index, rev);
+        message_end(&b, "end_turn");
+    } else if (!json_get(req, "tools") && has(json_str(json_get(req, "system"), S("")), "cursor")) {
+        // An inline completion.
+        message_start(&b);
+        text_block(&b, &index, has(said, "no completion") ? "" : " + 42;");
+        message_end(&b, "end_turn");
+    } else if (has(said, "status 400")) {
+        reply_error(fd, 400, "invalid_request_error", "the fake was asked to refuse this", NULL);
+        goto done;
+    } else if (has(said, "busy once") && atomic_fetch_add(&g_busy_seen, 1) == 0) {
+        reply_error(fd, 529, "overloaded_error", "Overloaded", "retry-after: 1\r\n");
+        goto done;
+    } else if (has(said, "busy once")) {
+        message_start(&b);
+        text_block(&b, &index, "after a retry");
+        message_end(&b, "end_turn");
+    } else if (has(said, "overloaded")) {
+        message_start(&b);
+        text_block(&b, &index, "partly");
+        event(&b, "error",
+              "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":"
+              "\"Overloaded\"}}");
+    } else if (has(said, "hang")) {
+        message_start(&b);
+        text_block(&b, &index, "waiting");
+        // The body is left open and nothing more is ever said.
+        send_chunks(fd, "text/event-stream", (Str){(const char *)b.items, b.len}, 4096, 0, false);
+        wait_for_close(fd);
+        goto done;
+    } else if (has(said, "refuse")) {
+        message_start(&b);
+        event(&b, "message_delta",
+              "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},"
+              "\"usage\":{\"output_tokens\":0}}");
+        event(&b, "message_stop", "{\"type\":\"message_stop\"}");
+    } else if (has(said, "max tokens")) {
+        message_start(&b);
+        text_block(&b, &index, "I will write");
+        tool_block(&b, &index, "toolu_cut", "write_file",
+                   "{\"path\": \"cut.txt\", \"content\": \"half");
+        message_end(&b, "max_tokens");
+    } else if (has(said, "slow")) {
+        message_start(&b);
+        text_block(&b, &index, "slowly does it");
+        message_end(&b, "end_turn");
+        piece = 1;
+        delay = 1;
+    } else if (has(said, "markdown")) {
+        // Everything the panel draws from Markdown, for a look at it.
+        message_start(&b);
+        text_block(&b, &index,
+                   "## Two commits\n\nThe changes are **two** and *independent*, see "
+                   "[the guide](AGENTS.md) and `src/app/agent.c`.\n\n"
+                   "1. The font of the keys\n2. ~~Nothing else~~\n\n"
+                   "- [x] tested\n- [ ] documented\n\n"
+                   "> A quote that says why.\n\n"
+                   "```c\nstatic int depth = 0; // how deep\n```\n\n"
+                   "```diff\n context\n-old line\n+new line\n```\n\n"
+                   "| Key | Value |\n| --- | ---: |\n| font | 12 |\n\n"
+                   "![a picture](pic.png)\n\n---\n\nDone.");
+        message_end(&b, "end_turn");
+    } else if (has(said, "say hello")) {
+        message_start(&b);
+        text_block(&b, &index, "Hello, w\xC3\xB6rld \xE2\x9C\x93");
+        message_end(&b, "end_turn");
+    } else if (has(said, "which tools")) {
+        // The names of the tools it was offered, in their order.
+        Str names = S("");
+        const JsonValue *tools = json_get(req, "tools");
+        for (u32 i = 0; tools && tools->type == JSON_ARRAY && i < tools->item_count; i++)
+            names = str_fmt(scratch.arena, "%.*s%s%.*s", STR_ARG(names), i ? "," : "",
+                            STR_ARG(json_str(json_get(tools->items[i], "name"), S(""))));
+        message_start(&b);
+        text_block(&b, &index,
+                   str_cstr(scratch.arena, str_fmt(scratch.arena, "tools: %.*s", STR_ARG(names))));
+        message_end(&b, "end_turn");
+    } else if (has(said, "run inside") || has(said, "run outside")) {
+        // A command that writes in the project, or one that tries to write outside it.
+        message_start(&b);
+        if (turn == 0) {
+            const char *cmd = has(said, "run inside")
+                                  ? "{\"command\": \"echo made > made.txt && cat made.txt\"}"
+                                  : "{\"command\": \"echo x > ../escaped.txt; echo status $?\"}";
+            tool_block(&b, &index, "toolu_cmd", "run_command", cmd);
+            message_end(&b, "tool_use");
+        } else {
+            Str first = str_sub(result, 0, MIN(str_find_char(result, '\n'), result.len));
+            Str rest = str_sub(result, MIN(first.len + 1, result.len), result.len);
+            while (rest.len && rest.ptr[rest.len - 1] == '\n') rest.len--;
+            text_block(&b, &index,
+                       str_cstr(scratch.arena, str_fmt(scratch.arena, "%s %.*s | %.*s",
+                                                       failed ? "failed:" : "ran:", STR_ARG(first),
+                                                       (int)MIN(rest.len, 200), rest.ptr)));
+            message_end(&b, "end_turn");
+        }
+    } else if (has(said, "show rules")) {
+        // What the system prompt quotes of the project's rules: the file's name and its
+        // first line, and whether it was cut.
+        Str system = json_str(json_get(req, "system"), S(""));
+        usize at = str_find(system, S("<project_rules file=\""));
+        Str answer = S("rules: none");
+        if (at != STR_NPOS) {
+            Str rest = str_sub(system, at + 21, system.len);
+            usize quote = MIN(str_find_char(rest, '"'), rest.len);
+            Str name = str_sub(rest, 0, quote);
+            Str body = str_sub(rest, MIN(quote + 3, rest.len), rest.len);
+            Str first = str_sub(body, 0, MIN(str_find_char(body, '\n'), body.len));
+            answer = str_fmt(scratch.arena, "rules: %.*s | %.*s%s%s", STR_ARG(name),
+                             (int)MIN(first.len, 200), first.ptr,
+                             has(system, "only its beginning is quoted") ? " | cut" : "",
+                             has(system, "in plan mode") ? " | plan" : "");
+        }
+        message_start(&b);
+        text_block(&b, &index, str_cstr(scratch.arena, answer));
+        message_end(&b, "end_turn");
+    } else if (has(said, "delete one") || has(said, "rename one")) {
+        // A deletion, or a rename and then an edit under the new name.
+        bool rename = has(said, "rename one");
+        message_start(&b);
+        if (turn == 0 && rename) {
+            tool_block(&b, &index, "toolu_mv", "rename_file",
+                       "{\"path\": \"a.txt\", \"new_path\": \"moved/z.txt\"}");
+            message_end(&b, "tool_use");
+        } else if (turn == 0) {
+            tool_block(&b, &index, "toolu_rm", "delete_file", "{\"path\": \"a.txt\"}");
+            message_end(&b, "tool_use");
+        } else if (turn == 1 && rename && !failed) {
+            tool_block(&b, &index, "toolu_mv2", "edit_file",
+                       "{\"path\": \"moved/z.txt\", \"old_text\": \"line 02\\n\", \"new_text\": "
+                       "\"line 02 moved\\n\"}");
+            message_end(&b, "tool_use");
+        } else {
+            text_block(&b, &index,
+                       str_cstr(scratch.arena,
+                                str_fmt(scratch.arena, "%s %.*s", failed ? "failed:" : "done:",
+                                        (int)MIN(result.len, 200), result.ptr)));
+            message_end(&b, "end_turn");
+        }
+    } else if (has(said, "escape files")) {
+        // Deletions and renames that leave the project, or touch what is not the agent's.
+        static const char *const calls[][2] = {
+            {"delete_file", "{\"path\": \"../outside.txt\"}"},
+            {"delete_file", "{\"path\": \"link/secret.txt\"}"},
+            {"delete_file", "{\"path\": \".git/config\"}"},
+            {"delete_file", "{\"path\": \"ignored.txt\"}"},
+            {"delete_file", "{\"path\": \"sub\"}"},
+            {"delete_file", "{\"path\": \"missing.txt\"}"},
+            {"rename_file", "{\"path\": \"a.txt\", \"new_path\": \"../x.txt\"}"},
+            {"rename_file", "{\"path\": \"a.txt\", \"new_path\": \"link/x.txt\"}"},
+            {"rename_file", "{\"path\": \"a.txt\", \"new_path\": \"sub/b.txt\"}"},
+            {"rename_file", "{\"path\": \"ignored.txt\", \"new_path\": \"shown.txt\"}"},
+            {"rename_file", "{\"path\": \"a.txt\"}"},
+        };
+        message_start(&b);
+        if (turn < ARRAY_LEN(calls)) {
+            if (turn > 0 && !failed) {
+                reply_error(fd, 400, "invalid_request_error", "a forbidden change was proposed",
+                            NULL);
+                goto done;
+            }
+            char id[32];
+            snprintf(id, sizeof id, "toolu_esc%u", turn);
+            tool_block(&b, &index, id, calls[turn][0], calls[turn][1]);
+            message_end(&b, "tool_use");
+        } else {
+            text_block(&b, &index, failed ? "all refused" : "something was changed");
+            message_end(&b, "end_turn");
+        }
+    } else if (has(said, "bad path")) {
+        message_start(&b);
+        static const char *const paths[] = {"../outside.txt", "/etc/passwd", "link/secret.txt",
+                                            ".git/config", "ignored.txt"};
+        if (turn < ARRAY_LEN(paths)) {
+            if (turn > 0 && !failed) {
+                reply_error(fd, 400, "invalid_request_error", "a forbidden path was read", NULL);
+                goto done;
+            }
+            char id[32];
+            snprintf(id, sizeof id, "toolu_path%u", turn);
+            tool_block(
+                &b, &index, id, "read_file",
+                str_cstr(scratch.arena, str_fmt(scratch.arena, "{\"path\": \"%s\"}", paths[turn])));
+            message_end(&b, "tool_use");
+        } else {
+            text_block(&b, &index, failed ? "all refused" : "something was read");
+            message_end(&b, "end_turn");
+        }
+    } else if (has(said, "bad json")) {
+        message_start(&b);
+        if (turn == 0) {
+            tool_block(&b, &index, "toolu_bad", "read_file", "{\"path\": \"a.txt\"");
+            message_end(&b, "tool_use");
+        } else {
+            text_block(&b, &index, failed ? "recovered" : "the bad call ran");
+            message_end(&b, "end_turn");
+        }
+    } else if (has(said, "use mcp")) {
+        message_start(&b);
+        if (turn == 0) {
+            tool_block(&b, &index, "toolu_mcp", "fake__echo", "{\"text\": \"ping\"}");
+            message_end(&b, "tool_use");
+        } else {
+            text_block(&b, &index,
+                       str_cstr(scratch.arena, str_fmt(scratch.arena, "mcp said: %.*s",
+                                                       (int)MIN(result.len, 200), result.ptr)));
+            message_end(&b, "end_turn");
+        }
+    } else if (has(said, "search")) {
+        message_start(&b);
+        if (turn == 0) {
+            tool_block(&b, &index, "toolu_s", "search", "{\"query\": \"line 18\"}");
+            message_end(&b, "tool_use");
+        } else {
+            text_block(&b, &index,
+                       str_cstr(scratch.arena, str_fmt(scratch.arena, "found: %.*s",
+                                                       (int)MIN(result.len, 200), result.ptr)));
+            message_end(&b, "end_turn");
+        }
+    } else if (has(said, "edit three")) {
+        message_start(&b);
+        if (turn == 0) {
+            text_block(&b, &index, "Looking at the project.");
+            tool_block(&b, &index, "toolu_1", "list_files", "{}");
+            message_end(&b, "tool_use");
+        } else if (turn == 1) {
+            tool_block(&b, &index, "toolu_2", "read_file", "{\"path\": \"a.txt\"}");
+            message_end(&b, "tool_use");
+        } else if (turn == 2) {
+            // Thinking first, then four calls at once.
+            thinking_block(&b, &index, "sig-fake-1");
+            text_block(&b, &index, "Three files need a change.");
+            tool_block(&b, &index, "toolu_3", "edit_file",
+                       "{\"path\": \"a.txt\", \"old_text\": \"line 02\\n\", \"new_text\": "
+                       "\"line 02 changed by the agent\\n\"}");
+            tool_block(&b, &index, "toolu_4", "edit_file",
+                       "{\"path\": \"a.txt\", \"old_text\": \"line 18\\n\", \"new_text\": "
+                       "\"line 18 changed by the agent\\nand a line more\\n\"}");
+            tool_block(&b, &index, "toolu_5", "edit_file",
+                       "{\"path\": \"sub/b.txt\", \"old_text\": \"beta\\n\", \"new_text\": "
+                       "\"beta, improved\\n\"}");
+            tool_block(&b, &index, "toolu_6", "write_file",
+                       "{\"path\": \"c.txt\", \"content\": \"a new file\\nby the agent\\n\"}");
+            message_end(&b, "tool_use");
+        } else {
+            if (!thinking_returned(messages)) {
+                reply_error(fd, 400, "invalid_request_error",
+                            "the thinking block was not sent back unchanged", NULL);
+                goto done;
+            }
+            text_block(&b, &index, failed ? "An edit failed." : "Done: three files changed.");
+            message_end(&b, "end_turn");
+        }
+    } else if (has(said, "edit again")) {
+        message_start(&b);
+        if (turn == 0) {
+            tool_block(&b, &index, "toolu_7", "edit_file",
+                       "{\"path\": \"a.txt\", \"old_text\": \"line 05\\n\", \"new_text\": "
+                       "\"line 05, second round\\n\"}");
+            tool_block(&b, &index, "toolu_8", "edit_file",
+                       "{\"path\": \"sub/b.txt\", \"old_text\": \"beta, improved\\n\", "
+                       "\"new_text\": \"beta, improved twice\\n\"}");
+            message_end(&b, "tool_use");
+        } else {
+            text_block(&b, &index, failed ? "An edit failed." : "Second round done.");
+            message_end(&b, "end_turn");
+        }
+    } else {
+        message_start(&b);
+        text_block(&b, &index, "ok");
+        message_end(&b, "end_turn");
+    }
+    send_chunked(fd, "text/event-stream", (Str){(const char *)b.items, b.len}, piece, delay);
+done:
+    array_free(&b);
+    scratch_end(scratch);
+}
+
+// --- the chat completions stream --------------------------------------------------------------
+
+static void chunk(ByteBuf *b, const char *delta_json, const char *finish) {
+    char json[1024];
+    snprintf(json, sizeof json,
+             "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,"
+             "\"delta\":%s,\"finish_reason\":%s}]}\n\n",
+             delta_json, finish);
+    put(b, json);
+}
+
+static void openai(int fd, const JsonValue *req) {
+    const JsonValue *messages = json_get(req, "messages");
+    if (!messages || messages->type != JSON_ARRAY || !messages->item_count ||
+        !json_str(json_get(req, "model"), S("")).len) {
+        reply(fd, 400, "application/json", S("{\"error\":{\"message\":\"bad request\"}}"), NULL);
+        return;
+    }
+    u32 turn;
+    Str said = scenario(messages, &turn);
+    bool failed;
+    Str result = last_result(messages, &failed);
+    ByteBuf b = {0};
+    ArenaMark mark = scratch_begin(NULL);
+    const char *rev = rev_answer(mark.arena, messages, said);
+    if (rev) {
+        ByteBuf d = {0};
+        JsonWriter w = json_writer(&d);
+        json_begin_object(&w);
+        json_key(&w, "role");
+        json_write_str(&w, S("assistant"));
+        json_key(&w, "content");
+        json_write_str(&w, str_from_cstr(rev));
+        json_end_object(&w);
+        array_push(&d, 0);
+        chunk(&b, (const char *)d.items, "null");
+        chunk(&b, "{}", "\"stop\"");
+        array_free(&d);
+    } else if (has(said, "use tool") && turn == 0) {
+        chunk(&b, "{\"role\":\"assistant\",\"content\":\"\"}", "null");
+        chunk(&b,
+              "{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\","
+              "\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]}",
+              "null");
+        chunk(&b, "{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"pa\"}}]}",
+              "null");
+        chunk(&b,
+              "{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"th\\\": "
+              "\\\"a.txt\\\"}\"}}]}",
+              "null");
+        chunk(&b, "{}", "\"tool_calls\"");
+    } else if (has(said, "use tool")) {
+        ByteBuf d = {0};
+        JsonWriter w = json_writer(&d);
+        ArenaMark scratch = scratch_begin(NULL);
+        json_begin_object(&w);
+        json_key(&w, "content");
+        json_write_str(&w, str_fmt(scratch.arena, "the file starts with: %.*s",
+                                   (int)MIN(result.len, 7), result.ptr));
+        json_end_object(&w);
+        array_push(&d, 0);
+        chunk(&b, (const char *)d.items, "null");
+        chunk(&b, "{}", "\"stop\"");
+        array_free(&d);
+        scratch_end(scratch);
+    } else {
+        chunk(&b, "{\"role\":\"assistant\",\"content\":\"Hel\"}", "null");
+        chunk(&b, "{\"content\":\"lo from\"}", "null");
+        chunk(&b, "{\"content\":\" a local model\"}", "null");
+        chunk(&b, "{}", "\"stop\"");
+    }
+    scratch_end(mark);
+    put(&b, "data: [DONE]\n\n");
+    send_chunked(fd, "text/event-stream", (Str){(const char *)b.items, b.len}, 23, 0);
+    array_free(&b);
+}
+
+// --- plain pages -------------------------------------------------------------------------------
+
+static void pages(int fd, Str method, Str path, Str head, Str body) {
+    if (str_eq(path, S("/plain"))) {
+        reply(fd, 200, "text/plain", S("hello"), NULL);
+    } else if (str_eq(path, S("/chunked"))) {
+        send_str(fd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                     "6;note=1\r\nhello \r\n5\r\nworld\r\n0\r\nX-Sum: 11\r\n\r\n");
+    } else if (str_eq(path, S("/close"))) {
+        send_str(fd, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nuntil the end");
+    } else if (str_eq(path, S("/continue"))) {
+        send_str(fd, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    } else if (str_eq(path, S("/cut"))) {
+        send_str(fd, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nonly this");
+    } else if (str_eq(path, S("/slow"))) {
+        send_chunked(fd, "text/plain", S("slowly does it"), 1, 2);
+    } else if (str_eq(path, S("/hang"))) {
+        send_str(fd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nwait\r\n");
+        wait_for_close(fd);
+    } else if (str_eq(path, S("/big"))) {
+        ByteBuf big = {0};
+        array_reserve(&big, MB(3));
+        memset(big.items, 'x', MB(3));
+        send_chunked(fd, "text/plain", (Str){(const char *)big.items, MB(3)}, KB(64), 0);
+        array_free(&big);
+    } else if (str_eq(path, S("/garbage"))) {
+        send_str(fd, "SSH-2.0-not-http\r\n\r\n");
+    } else if (str_eq(path, S("/echo"))) {
+        // What arrived, to check what the client sends.
+        ByteBuf out = {0};
+        JsonWriter w = json_writer(&out);
+        json_begin_object(&w);
+        json_key(&w, "method");
+        json_write_str(&w, method);
+        json_key(&w, "head");
+        json_write_str(&w, head);
+        json_key(&w, "body");
+        json_write_str(&w, body);
+        json_end_object(&w);
+        reply(fd, 200, "application/json", (Str){(const char *)out.items, out.len}, NULL);
+        array_free(&out);
+    } else {
+        reply(fd, 404, "text/plain", S("no such page"), NULL);
+    }
+}
+
+// --- connections -------------------------------------------------------------------------------
+
+// --- llama-server ---------------------------------------------------------------------
+
+static Str replace_all(Arena *a, Str s, Str what, Str with) {
+    Str out = S("");
+    for (;;) {
+        usize at = str_find(s, what);
+        if (at == STR_NPOS) return str_concat(a, out, s);
+        out = str_concat(a, str_concat(a, out, str_sub(s, 0, at)), with);
+        s = str_sub(s, at + what.len, s.len);
+    }
+}
+
+// What the "model" predicts for a window.
+static Str predict_rewrite(Arena *a, Str w) {
+    // A field was added to the struct: the function below uses it.
+    if (str_find(w, S("int depth;")) != STR_NPOS)
+        w = replace_all(a, w, S("return s.w * s.h;"), S("return s.w * s.h * s.depth;"));
+    // A name was changed: its other uses follow.
+    if (str_find(w, S("renamed_value")) != STR_NPOS)
+        w = replace_all(a, w, S("old_value"), S("renamed_value"));
+    // A call left open is completed.
+    w = replace_all(a, w, S("greet(\n"), S("greet(name);\n"));
+    // Two changes at once, and a line added.
+    w = replace_all(a, w, S("first_todo"), S("first_done"));
+    w = replace_all(a, w, S("second_todo"), S("second_done"));
+    w = replace_all(a, w, S("// add a line here"), S("// add a line here\nint added_line;"));
+    return w;
+}
+
+static void sse_text(ByteBuf *b, Str text, const char *finish, const char *extra) {
+    put(b, "data: {\"choices\":[{\"index\":0,\"text\":");
+    JsonWriter w = json_writer(b);
+    json_write_str(&w, text);
+    put(b, ",\"finish_reason\":");
+    if (finish) {
+        put(b, "\"");
+        put(b, finish);
+        put(b, "\"");
+    } else {
+        put(b, "null");
+    }
+    put(b, "}]");
+    if (extra) put(b, extra);
+    put(b, "}\n\n");
+}
+
+static void completions(int fd, const JsonValue *req) {
+    Arena *a = arena_new(0);
+    Str prompt = json_str(json_get(req, "prompt"), S(""));
+    i64 max_tokens = json_int(json_get(req, "max_tokens"), 16);
+    if (!prompt.len || !json_bool(json_get(req, "stream"), false) ||
+        !json_bool(json_get(req, "cache_prompt"), false)) {
+        reply_error(fd, 400, "invalid_request_error", "prompt, stream and cache_prompt are needed",
+                    NULL);
+        arena_free(a);
+        return;
+    }
+    // What a server would not have to read again.
+    pthread_mutex_lock(&g_cache_mutex);
+    usize shared = 0;
+    while (shared < g_cache.len && shared < prompt.len &&
+           g_cache.items[shared] == (u8)prompt.ptr[shared])
+        shared++;
+    array_clear(&g_cache);
+    array_append(&g_cache, (const u8 *)prompt.ptr, prompt.len);
+    pthread_mutex_unlock(&g_cache_mutex);
+    if (max_tokens <= 1) {
+        atomic_fetch_add(&g_warmups, 1);
+    } else if (g_crash_after && atomic_fetch_add(&g_completions, 1) + 1 > g_crash_after) {
+        _exit(3);
+    } else if (!g_crash_after) {
+        atomic_fetch_add(&g_completions, 1);
+    }
+    if (has(prompt, "FAKE_STATUS")) {
+        reply_error(fd, 503, "unavailable_error", "Loading model", NULL);
+        arena_free(a);
+        return;
+    }
+    // The window, and the answer in the prompt's own format.
+    Str answer = S("");
+    usize sweep = str_find(prompt, S("<|file_sep|>current/"));
+    usize zeta = str_find(prompt, S("<|marker_1|>"));
+    if (sweep != STR_NPOS) {
+        Str rest = str_sub(prompt, sweep, prompt.len);
+        usize from = str_find_char(rest, '\n'), to = str_find(rest, S("\n<|file_sep|>updated/"));
+        if (from != STR_NPOS && to != STR_NPOS && from < to)
+            answer = str_concat(a, predict_rewrite(a, str_sub(rest, from + 1, to)), S("\n"));
+    } else if (zeta != STR_NPOS) {
+        Str rest = str_sub(prompt, zeta + 12, prompt.len);
+        usize to = str_find(rest, S("\n<[fim-middle]>"));
+        Str marked = str_sub(rest, 0, to == STR_NPOS ? rest.len : to);
+        // The last marker ends the window; those inside it go.
+        usize last = marked.len;
+        while (last > 0 && marked.ptr[last - 1] != '<') last--;
+        Str closing = str_sub(marked, last ? last - 1 : 0, marked.len);
+        Str window = str_sub(marked, 0, last ? last - 1 : 0);
+        for (int m = 2; m < 9; m++) {
+            char mark[32];
+            snprintf(mark, sizeof mark, "<|marker_%d|>", m);
+            window = replace_all(a, window, str_from_cstr(mark), S(""));
+        }
+        answer =
+            str_concat(a, str_concat(a, S("<|marker_1|>"), predict_rewrite(a, window)), closing);
+    }
+    if (has(prompt, "FAKE_SLOW")) usleep(1500 * 1000);
+    ByteBuf b = {0};
+    if (has(prompt, "FAKE_GARBAGE")) {
+        put(&b, "data: {\"choices\":[{\"text\":\"\\udc00 \\u0000<|file_sep|>\"}]}\n\n");
+        put(&b, "data: this is not JSON\n\n");
+        send_chunked(fd, "text/event-stream", (Str){(const char *)b.items, b.len}, 40, 0);
+        array_free(&b);
+        arena_free(a);
+        return;
+    }
+    if (max_tokens <= 1) answer = str_sub(answer, 0, MIN(answer.len, 1));
+    bool cut = has(prompt, "FAKE_CUT") || max_tokens <= 1;
+    if (has(prompt, "FAKE_CUT")) answer = str_sub(answer, 0, answer.len / 2);
+    usize half = answer.len / 2;
+    while (half < answer.len && ((u8)answer.ptr[half] & 0xC0) == 0x80) half++;
+    sse_text(&b, str_sub(answer, 0, half), NULL, NULL);
+    if (has(prompt, "FAKE_CLOSE")) {
+        // The head and half of the answer, then the line goes dead.
+        send_str(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                     "Transfer-Encoding: chunked\r\n\r\n");
+        char size[32];
+        snprintf(size, sizeof size, "%zx\r\n", b.len);
+        send_str(fd, size);
+        send_all(fd, b.items, b.len);
+        array_free(&b);
+        arena_free(a);
+        return;
+    }
+    sse_text(&b, str_sub(answer, half, answer.len), NULL, NULL);
+    char extra[256] = "";
+    u32 out_tokens = (u32)(answer.len / 3 + 1);
+    if (has(prompt, "FAKE_USAGE"))
+        snprintf(extra, sizeof extra, ",\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%u}",
+                 prompt.len / 3, out_tokens);
+    else if (!has(prompt, "FAKE_BARE"))
+        snprintf(extra, sizeof extra,
+                 ",\"timings\":{\"cache_n\":%zu,\"prompt_n\":%zu,\"predicted_n\":%u,"
+                 "\"predicted_per_second\":45.0}",
+                 shared / 3, (prompt.len - shared) / 3, out_tokens);
+    sse_text(&b, S(""), cut ? "length" : "stop", extra[0] ? extra : NULL);
+    put(&b, "data: [DONE]\n\n");
+    send_chunked(fd, "text/event-stream", (Str){(const char *)b.items, b.len}, 64, 0);
+    array_free(&b);
+    arena_free(a);
+}
+
+static bool loading(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    i64 ms =
+        (i64)(now.tv_sec - g_started.tv_sec) * 1000 + (now.tv_nsec - g_started.tv_nsec) / 1000000;
+    return ms < g_load_ms;
+}
+
+static Str header(Str head, const char *name) {
+    usize n = strlen(name);
+    for (usize pos = 0; pos < head.len;) {
+        usize nl = str_find_char(str_sub(head, pos, head.len), '\n');
+        usize end = nl == STR_NPOS ? head.len : pos + nl;
+        Str line = str_sub(head, pos, end);
+        pos = end + 1;
+        if (line.len <= n || line.ptr[n] != ':') continue;
+        bool same = true;
+        for (usize i = 0; i < n && same; i++) {
+            char c = line.ptr[i];
+            if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+            same = c == name[i];
+        }
+        if (same) return str_trim(str_sub(line, n + 1, line.len));
+    }
+    return S("");
+}
+
+static void *serve(void *arg) {
+    int fd = (int)(intptr_t)arg;
+    ByteBuf in = {0};
+    usize head_end = 0, length = 0;
+    char buf[65536];
+    for (;;) {
+        if (!head_end) {
+            for (usize i = 3; i < in.len && !head_end; i++)
+                if (!memcmp(in.items + i - 3, "\r\n\r\n", 4)) head_end = i + 1;
+            if (head_end) {
+                Str cl = header((Str){(const char *)in.items, head_end}, "content-length");
+                for (usize k = 0; k < cl.len && cl.ptr[k] >= '0' && cl.ptr[k] <= '9'; k++)
+                    length = length * 10 + (usize)(cl.ptr[k] - '0');
+            }
+        }
+        if (head_end && in.len >= head_end + length) break;
+        ssize_t n = recv(fd, buf, sizeof buf, 0);
+        if (n <= 0 || in.len > MB(64)) goto out;
+        array_append(&in, (const u8 *)buf, (usize)n);
+    }
+    {
+        Str head = {(const char *)in.items, head_end};
+        Str body = {(const char *)in.items + head_end, length};
+        usize sp = str_find_char(head, ' ');
+        Str method = str_sub(head, 0, sp), rest = str_sub(head, sp + 1, head.len);
+        Str path = str_sub(rest, 0, MIN(str_find_char(rest, ' '), rest.len));
+        bool messages = str_eq(path, S("/v1/messages"));
+        bool chat = str_ends_with(path, S("/chat/completions"));
+        bool predict = str_eq(path, S("/v1/completions"));
+        if (str_eq(path, S("/health"))) {
+            if (loading())
+                reply_error(fd, 503, "unavailable_error", "Loading model", NULL);
+            else
+                reply(fd, 200, "application/json", S("{\"status\":\"ok\"}"), NULL);
+        } else if (str_eq(path, S("/stats"))) {
+            char stats[96];
+            snprintf(stats, sizeof stats, "{\"completions\":%d,\"warmups\":%d}",
+                     atomic_load(&g_completions), atomic_load(&g_warmups));
+            reply(fd, 200, "application/json", str_from_cstr(stats), NULL);
+        } else if (predict && loading()) {
+            reply_error(fd, 503, "unavailable_error", "Loading model", NULL);
+        } else if (messages || chat || predict) {
+            Arena *arena = arena_new(0);
+            const JsonValue *req = json_parse(arena, body, NULL);
+            if (!req || req->type != JSON_OBJECT ||
+                !str_starts_with(header(head, "content-type"), S("application/json")))
+                reply_error(fd, 400, "invalid_request_error", "the body is not JSON", NULL);
+            else if (predict)
+                completions(fd, req);
+            else if (messages)
+                anthropic(fd, req, header(head, "x-api-key"), header(head, "anthropic-version"));
+            else
+                openai(fd, req);
+            arena_free(arena);
+        } else {
+            pages(fd, method, path, head, body);
+        }
+    }
+out:
+    array_free(&in);
+    shutdown(fd, SHUT_WR);
+    close(fd);
+    scratch_release();
+    return NULL;
+}
+
+static void *watch_stdin(void *arg) {
+    UNUSED(arg);
+    char c;
+    while (read(0, &c, 1) > 0) {
+    }
+    _exit(0);
+}
+
+int main(int argc, char **argv) {
+    const char *port_file = NULL, *unix_path = NULL, *model = NULL;
+    bool stay = false;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--port-file") && i + 1 < argc)
+            port_file = argv[++i];
+        else if (!strcmp(argv[i], "--stay"))
+            stay = true;
+        else if (!strcmp(argv[i], "--host") && i + 1 < argc && strchr(argv[i + 1], '/'))
+            unix_path = argv[++i];
+        else if (!strcmp(argv[i], "-m") && i + 1 < argc)
+            model = argv[++i];
+    }
+    signal(SIGPIPE, SIG_IGN);
+    clock_gettime(CLOCK_MONOTONIC, &g_started);
+    if (model) {
+        FILE *f = fopen(model, "r");
+        char line[128] = "";
+        if (!f || !fgets(line, sizeof line, f)) {
+            fprintf(stderr, "fake_model: cannot read the model %s\n", model);
+            return 1;
+        }
+        fclose(f);
+        sscanf(line, "crash-after %d", &g_crash_after);
+        sscanf(line, "load-ms %d", &g_load_ms);
+    }
+    if (unix_path) {
+        // As llama-server with --host PATH: a Unix socket, served until killed.
+        struct sockaddr_un un = {.sun_family = AF_UNIX};
+        snprintf(un.sun_path, sizeof un.sun_path, "%s", unix_path);
+        int us = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (us < 0 || bind(us, (struct sockaddr *)&un, sizeof un) != 0 || listen(us, 64) != 0) {
+            perror("fake_model");
+            return 1;
+        }
+        for (;;) {
+            int fd = accept(us, NULL, NULL);
+            if (fd < 0) continue;
+            pthread_t worker;
+            if (pthread_create(&worker, NULL, serve, (void *)(intptr_t)fd) == 0)
+                pthread_detach(worker);
+            else
+                close(fd);
+        }
+    }
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof addr;
+    if (s < 0 || bind(s, (struct sockaddr *)&addr, sizeof addr) != 0 || listen(s, 64) != 0 ||
+        getsockname(s, (struct sockaddr *)&addr, &len) != 0) {
+        perror("fake_model");
+        return 1;
+    }
+    printf("PORT %d\n", ntohs(addr.sin_port));
+    fflush(stdout);
+    if (port_file) {
+        FILE *f = fopen(port_file, "w");
+        if (f) {
+            fprintf(f, "%d\n", ntohs(addr.sin_port));
+            fclose(f);
+        }
+    }
+    pthread_t t;
+    if (!stay) pthread_create(&t, NULL, watch_stdin, NULL);
+    for (;;) {
+        int fd = accept(s, NULL, NULL);
+        if (fd < 0) continue;
+        pthread_t worker;
+        if (pthread_create(&worker, NULL, serve, (void *)(intptr_t)fd) == 0)
+            pthread_detach(worker);
+        else
+            close(fd);
+    }
+}

@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # Nightly: every property test with twenty times its cases.
+    - cron: "0 3 * * *"
   workflow_dispatch:
 
 concurrency:
@@ -11,7 +14,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # The whole of Rev: it has one program, and only macOS is a platform it has been run on.
+  # The layers under the application (base, platform/os, net, text, workspace, ai) and their
+  # tests under ASan+UBSan. No window: SDL3, FreeType and HarfBuzz are not needed.
+  linux:
+    name: Linux ${{ matrix.cc }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cc: clang
+            werror: "ON"
+          - cc: gcc
+            werror: "OFF"
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build cmake libssl-dev
+      - name: Build and test (ASan+UBSan)
+        run: make headless WERROR=${{ matrix.werror }}
+
+  # The whole of Rev: the application has only been run on macOS.
   macos:
     name: macOS
     runs-on: macos-15
@@ -23,11 +48,10 @@ jobs:
         run: make werror
       - name: Unit tests and property tests (ASan+UBSan)
         run: make unit
-      # The application driven by scripts against the stand-in for GitHub. It opens
-      # a hidden window, so it depends on the runner's window server.
-      - name: Scripted application test (needs a window server)
+      # The application driven by scripts against the stand-ins for GitHub and for a model.
+      # It opens a hidden window, which the runner's window server allows.
+      - name: Scripted application test
         run: make test
-        continue-on-error: true
       - name: Keep what the test left
         if: always()
         uses: actions/upload-artifact@v4
@@ -46,10 +70,11 @@ jobs:
           cmake -S . -B build/opengl -G Ninja -DCMAKE_BUILD_TYPE=Release -DREV_RENDERER=OPENGL -DCMAKE_C_FLAGS=-Werror
           cmake --build build/opengl
 
-  # src/app is formatted uniformly, so whole files are checked. The other source
+  # src/app and tests are formatted uniformly, so whole files are checked. The other source
   # folders are not, and are left alone.
   format:
     name: Format
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -59,5 +84,19 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/clang-format"
           "$RUNNER_TEMP/clang-format/bin/pip" install clang-format==23.1.4
           echo "$RUNNER_TEMP/clang-format/bin" >> "$GITHUB_PATH"
-      - name: Check src/app
+      - name: Check src/app and tests
         run: make format-check
+
+  # The long run: every property test with twenty times its cases, on an optimised build with
+  # the sanitizers.
+  properties:
+    name: Properties (nightly)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install dependencies
+        run: brew install ninja pkg-config openssl@3 sdl3 freetype harfbuzz
+      - name: Run
+        run: make properties

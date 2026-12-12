@@ -81,4 +81,75 @@
         },
         { "name": "Everything else", "notify": false, "count": true, "rules": [] },
     ],
+
+    // --- Agent ---------------------------------------------------------------------
+
+    // The model of Rev Agent, the agent of the panel beside a pull request or a local
+    // review (Shift A): see agent.md. It only reads.
+    "ai": {
+        // "anthropic" (default), or "openai" / "openai-compatible" / "ollama" for a
+        // chat-completions server (default base_url http://localhost:11434/v1).
+        "provider": "anthropic",
+        // Default: claude-fable-5-2 for anthropic; none for the others, where it must be
+        // given, as the server names its models.
+        "model": "claude-fable-5-2",
+        // Default: https://api.anthropic.com, or http://localhost:11434/v1 for the others.
+        // Plain http is for a server on this machine.
+        "base_url": "https://api.anthropic.com",
+        // The key is read ONLY from this environment variable, never from this file.
+        // Default: ANTHROPIC_API_KEY (OPENAI_API_KEY for the other providers). A local
+        // server needs none.
+        "api_key_env": "ANTHROPIC_API_KEY",
+        // "", low, medium, high, xhigh, max; "" sends none (the model's default); default: ""
+        "effort": "high",
+        "refusal_fallback": true,       // default: true
+        // 256..128000; a value outside keeps the default: 64000 (8192 for the others).
+        "max_tokens": 64000,
+    },
+
+    // With Ollama instead:
+    //   "ai": { "provider": "ollama", "model": "qwen3-coder" },
+
+    // Whether Rev may download claude-agent-acp, from its releases on GitHub, when Claude
+    // Agent is asked something and the program is neither in the PATH nor among the copies
+    // downloaded before. The download is checked against the SHA-256 of its release. Nothing
+    // is downloaded when the panel only shows. Default: true
+    "download_agents": true,
+
+    // External agents (Agent Client Protocol), by name, chosen from the list under the
+    // agent's name, in the row below the panel's field. "Claude Agent" (the program
+    // claude-agent-acp) is always there unless an entry of that name replaces it.
+    // "command" is a list of words; in "env" a value "$NAME" is taken from Rev's
+    // environment. An external agent is started when its panel shows, so that the model,
+    // the mode and the options it offers can be chosen in that row before the first
+    // message; those choices are not settings, and last for the conversation. Default: none
+    "agents": {
+        "Gemini CLI": {
+            "command": ["gemini", "--experimental-acp"],
+            "env": { "GEMINI_API_KEY": "$GEMINI_API_KEY" },
+        },
+    },
+
+    // --- Status bar and telemetry --------------------------------------------------
+
+    // The bar at the bottom of the window: the cloud of the sync at its left; at its right
+    // the time of the frames, the processor and the memory Rev uses. Without it the cloud
+    // floats at the bottom right. Default: true
+    "status_bar": true,
+
+    // What Rev measures about itself: see status-bar.md. Nothing leaves this computer.
+    // `true` in place of the object turns on both "metrics" and "diagnostics".
+    "telemetry": {
+        // Latencies, counts and gauges, kept in memory for the session. Default: false
+        "metrics": false,
+        // The event log, and reports of crashes and hangs written to "diagnostics" in the
+        // data folder. Default: false
+        "diagnostics": false,
+        // The main thread busy for this many milliseconds is a hang: 100 to 600000, or 0 for
+        // no hang reports. Default: 2000
+        "hang_ms": 2000,
+        // The telemetry button in the status bar, while either of the two is on.
+        // Default: true
+        "status_bar": true,
+    },
 }

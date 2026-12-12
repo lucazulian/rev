@@ -11,6 +11,9 @@ endif()
 
 set(REV_SANITIZE "" CACHE STRING "Sanitizers to enable, e.g. 'address,undefined'")
 set(REV_RENDERER "AUTO" CACHE STRING "AUTO, METAL or OPENGL")
+# OFF builds the layers that need no window and their tests only: no SDL3, FreeType or
+# HarfBuzz is looked for. For machines without them (the Linux job on GitHub).
+option(REV_APP "Build the application, its window and its renderer" ON)
 
 add_compile_definitions(_POSIX_C_SOURCE=200809L _DARWIN_C_SOURCE _DEFAULT_SOURCE)
 add_compile_options(-Wall -Wextra -Wshadow -Wstrict-prototypes -Wmissing-prototypes
@@ -53,6 +56,10 @@ if(APPLE)
   target_link_libraries(rev_os PUBLIC "-framework CoreServices")
 endif()
 
+add_library(rev_telemetry STATIC src/telemetry/telemetry.c src/telemetry/diagnostics.c
+  src/telemetry/cpu.c src/telemetry/memory.c)
+target_link_libraries(rev_telemetry PUBLIC rev_os)
+
 add_library(rev_core STATIC
   src/text/diff.c src/text/markdown.c
   src/workspace/git.c src/workspace/review.c
@@ -61,6 +68,7 @@ target_link_libraries(rev_core PUBLIC rev_os)
 
 # --- Window and renderer -------------------------------------------------------
 
+if(REV_APP)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
 pkg_check_modules(FREETYPE REQUIRED IMPORTED_TARGET freetype2)
@@ -77,7 +85,15 @@ elseif(REV_RENDERER STREQUAL "METAL")
 else()
   set(REV_USE_METAL OFF)
 endif()
+endif()
 
+# Model providers, the agent loop, external agents (Agent Client Protocol) and the tools of
+# Rev's own agent. Headless: over core only.
+add_library(rev_ai STATIC src/ai/provider.c src/ai/tools.c src/ai/mcp.c src/ai/agent.c
+  src/ai/acp.c src/ai/rules.c src/ai/install.c)
+target_link_libraries(rev_ai PUBLIC rev_core)
+
+if(REV_APP)
 add_library(rev_window STATIC src/platform/window_sdl.c)
 target_link_libraries(rev_window PUBLIC rev_os PkgConfig::SDL3)
 if(APPLE)
@@ -126,7 +142,7 @@ file(GLOB app_sources CONFIGURE_DEPENDS src/app/*.c)
 list(FILTER app_sources EXCLUDE REGEX "/entry\\.c$")
 add_library(rev_app OBJECT ${app_sources} ${CMAKE_BINARY_DIR}/embedded_icons.c)
 target_include_directories(rev_app PRIVATE ${CMAKE_BINARY_DIR} ${CMAKE_BINARY_DIR}/generated)
-target_link_libraries(rev_app PUBLIC rev_core rev_window rev_gfx)
+target_link_libraries(rev_app PUBLIC rev_core rev_ai rev_telemetry rev_window rev_gfx)
 add_executable(rev src/app/entry.c)
 # The commit the program is built from, for the About panel: looked up at every build.
 if(CMAKE_BUILD_TYPE MATCHES "^Rel" AND NOT REV_SANITIZE)
@@ -151,6 +167,7 @@ if(APPLE)
     "LINKER:-sectcreate,__TEXT,__info_plist,${embedded_plist}")
   set_property(TARGET rev APPEND PROPERTY LINK_DEPENDS ${embedded_plist})
 endif()
+endif() # REV_APP
 
 # --- Tests ------------------------------------------------------------------------
 
@@ -158,18 +175,34 @@ endif()
 # (The application's scripted tests use tests/fake_github.py instead.)
 add_executable(fake_github tests/fake_github.c)
 target_link_libraries(fake_github PRIVATE rev_base)
+# A scripted model (Anthropic's Messages API and chat completions) and a small external
+# agent (Agent Client Protocol), for the tests of the agent.
+add_executable(fake_model tests/fake_model.c)
+target_link_libraries(fake_model PRIVATE rev_base)
+add_executable(fake_acp tests/fake_acp.c)
+target_link_libraries(fake_acp PRIVATE rev_base)
 
 # Unit tests and property tests of the layers and of the application's own logic. No window is
 # opened: they run without a display.
 file(GLOB test_sources CONFIGURE_DEPENDS tests/test_*.c)
+if(NOT REV_APP)
+  # Without the application: the tests of the layers alone.
+  list(FILTER test_sources EXCLUDE REGEX "/test_app\\.c$")
+endif()
 add_executable(rev_tests ${test_sources} tests/prop.c)
 target_include_directories(rev_tests PRIVATE tests)
 target_compile_definitions(rev_tests PRIVATE
   REV_TEST_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/data"
   REV_FAKE_GITHUB="$<TARGET_FILE:fake_github>"
+  REV_FAKE_MODEL="$<TARGET_FILE:fake_model>"
+  REV_FAKE_ACP="$<TARGET_FILE:fake_acp>"
   REV_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-add_dependencies(rev_tests fake_github)
-target_link_libraries(rev_tests PRIVATE rev_app)
+add_dependencies(rev_tests fake_github fake_model fake_acp)
+if(REV_APP)
+  target_link_libraries(rev_tests PRIVATE rev_app)
+else()
+  target_link_libraries(rev_tests PRIVATE rev_ai rev_telemetry)
+endif()
 enable_testing()
 add_test(NAME unit COMMAND rev_tests)
 find_package(Python3 COMPONENTS Interpreter QUIET)

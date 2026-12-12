@@ -65,8 +65,8 @@ f32 thread_draw(const ThreadView *tv, f32 x, f32 y, f32 w, int *action) {
     f32 pad = px(12);
     f32 cy = y + px(8);
     f32 ix = x + pad, iw = w - 2 * pad;
-    bool has_head =
-        tv->show_path || tv->resolved || tv->draft || tv->detached || tv->code_changed || tv->stale;
+    bool has_head = tv->show_path || tv->resolved || tv->draft || tv->detached ||
+                    tv->code_changed || tv->stale || tv->proposal;
     if (has_head) {
         f32 lx = ix;
         if (tv->show_path) {
@@ -78,6 +78,7 @@ f32 thread_draw(const ThreadView *tv, f32 x, f32 y, f32 w, int *action) {
             if (ui_click(pr)) *action = TA_OPEN;
             lx += pr.w + px(10);
         }
+        if (tv->proposal) lx = label(lx, cy, "Proposed by the agent", T.purple);
         if (tv->draft) lx = label(lx, cy, "Draft", T.yellow);
         if (tv->resolved) lx = label(lx, cy, "Resolved", T.purple);
         if (tv->stale) lx = label(lx, cy, "Detached", T.red);
@@ -113,7 +114,12 @@ f32 thread_draw(const ThreadView *tv, f32 x, f32 y, f32 w, int *action) {
     if (tv->stale) {
         if (ui_button(&bx, cy, "Reposition", 0, 0, BTN_PLAIN)) *action = TA_REPOSITION;
     }
-    if (tv->draft) {
+    if (tv->proposal) {
+        if (ui_button(&bx, cy, "Accept", 0, 0, BTN_PRIMARY)) *action = TA_ACCEPT;
+        if (ui_button(&bx, cy, "Discuss", tv->target ? 'c' : 0, MOD_SHIFT, BTN_GHOST))
+            *action = TA_DISCUSS;
+        if (ui_button(&bx, cy, "Dismiss", 0, 0, BTN_GHOST)) *action = TA_DISMISS;
+    } else if (tv->draft) {
         if (ui_button(&bx, cy, "Edit", 0, 0, BTN_GHOST)) *action = TA_EDIT;
         if (ui_button(&bx, cy, "Delete", 0, 0, BTN_GHOST)) *action = TA_DELETE;
     } else {
@@ -125,9 +131,10 @@ f32 thread_draw(const ThreadView *tv, f32 x, f32 y, f32 w, int *action) {
     }
     cy += ui_button_h() + px(8);
     draw_box((RectF){x, y, w, cy - y}, (Color){0}, px(8), px(1),
-             tv->target  ? T.accent
-             : tv->draft ? color_alpha(T.yellow, 0.6f)
-                         : T.border);
+             tv->target     ? T.accent
+             : tv->proposal ? color_alpha(T.purple, 0.8f)
+             : tv->draft    ? color_alpha(T.yellow, 0.6f)
+                            : T.border);
     return cy - y + px(8);
 }
 
@@ -1022,6 +1029,14 @@ void item_view(Page *p, RectF r) {
             g.menu_item = it;
             g.review_event = HOST_REVIEW_COMMENT;
             ui_focus(ui_id("review-body", 0));
+        }
+    }
+    {
+        bx -= ui_button_w("Agent", 'a', MOD_SHIFT) + px(6);
+        f32 t = bx;
+        if (ui_button(&t, by, "Agent", 'a', MOD_SHIFT, p->agent_open ? BTN_PLAIN : BTN_GHOST)) {
+            agent_toggle(p);
+            return;
         }
     }
 

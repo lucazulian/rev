@@ -15,6 +15,17 @@ The inbox: what needs you on the left, the selected pull request's discussion on
 | ![The changes of a pull request, in the light theme](documentation/screenshots/changes.png) | ![A local review, in the dark theme](documentation/screenshots/local-review.png) |
 | A pull request's changes, with a draft comment on a line, in the light theme | A local review of a branch, with a comment a coding agent can answer, in the dark theme |
 
+![A review proposed by the agent: its comments under their lines](documentation/screenshots/agent-review.png)
+
+A review asked of the agent: each comment it proposes shows under its line in the changes and
+as a card in the panel, to accept, discuss or dismiss; the last proposal is the summary of the
+review. The draft further down is a comment of the person's own.
+
+![The agent's panel beside a pull request](documentation/screenshots/agent.png)
+
+The same review a little later: one proposed comment accepted as a draft, another being
+discussed. In both pictures the agent is the scripted model of the tests, not a real one.
+
 The pictures are of the stand-in for GitHub that the tests use (`make screenshots` takes them
 again).
 
@@ -33,6 +44,7 @@ make run        # optimised build, then opens Rev (make run ARGS="review .")
 make demo       # Rev against a stand-in for GitHub: no account needed, nothing of yours touched
 make unit       # unit tests and property tests, under ASan + UBSan (no display needed)
 make test       # make unit, then the application driven by scripts (needs a display)
+make headless   # the layers and their tests without the application: builds on Linux too
 make properties # every property test with 20 times its cases
 make mutate SRC=src/app/store.c FILTER=inbox_   # mutation testing of a file
 make screenshots  # macOS: the pictures of this page again
@@ -65,7 +77,7 @@ with the scopes `repo` and `read:org`.
   reviewed, Cmd Click opens the whole file (blame, history), Cmd Shift F searches all files.
   Review comments are drafts until the review is submitted (Comment / Approve / Request
   changes); drafts whose line is gone must be repositioned, edited or deleted first.
-- **Sync**: the cloud at the bottom right shows what was fetched and what waits to be sent.
+- **Sync**: the cloud in the status bar shows what was fetched and what waits to be sent.
   Comments, reviews, merges and the rest go through an outbox that survives restarts, retries
   temporary failures, and lets you retry or discard what failed.
 - **Local review**: `rev review [path]` (or a path in the launcher) shows the branch since a
@@ -74,6 +86,22 @@ with the scopes `repo` and `read:org`.
 - **Agents**: "Connect agent" copies a prompt for a coding agent; the agent runs `rev agent
   wait`, receives your comments, answers with `rev agent reply`, and can ask for a review with
   `rev agent request-review`.
+- **The agent's panel**: `Shift A` opens a conversation with a model (Anthropic, or a local
+  server such as Ollama) or an external agent (Claude Agent, or any program that speaks the
+  Agent Client Protocol) beside a pull request or a local review. Claude Agent uses your
+  Claude Code sign-in, with no API key; Rev downloads it when it is not installed. It answers
+  questions about the changes, explains a line, some lines or a file (`Shift X`, or the
+  buttons under the field of a new comment), and proposes review comments that you accept as
+  drafts, discuss until they read right, or dismiss. With an external agent you choose its
+  model, its mode and its other options in the row under the text; a line of figures says
+  what the conversation used; the panel's left edge is dragged to resize it. It only reads;
+  nothing is posted until you submit the review. The checks run it against stand-ins only: see
+  [documentation/agent.md](documentation/agent.md).
+- **Status bar**: the time of the frames, the processor and the memory Rev uses, each with a
+  panel of the last two minutes and of who uses them. With `"telemetry": true` in the
+  settings Rev also measures itself (input to frame, requests, git commands) and writes
+  crash and hang reports; nothing leaves the computer. See
+  [documentation/status-bar.md](documentation/status-bar.md).
 - **Navigation**: tabs with their own history (Cmd `[` / `]`), launcher (Cmd T), Go to menu
   (`G`, twice for a new tab), Cmd W, Cmd Shift T, Ctrl Tab, and `/` to show the shortcut of
   everything on screen.

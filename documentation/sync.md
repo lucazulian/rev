@@ -7,9 +7,10 @@ waits for sending, and what you do is not lost when the network is.
 
 ### The cloud
 
-The cloud at the bottom right of the window shows the state: still, while nothing happens;
-marked while something is fetched or sent; red when something could not be sent. Click it for
-the panel.
+The cloud at the left of the [status bar](status-bar.md), or at the bottom right of the
+window when the bar is hidden, shows the state, and beside it how many changes wait to be
+sent: still, while nothing happens; marked while something is fetched or sent; red when
+something could not be sent. Click it for the panel, which opens above it.
 
 ### From GitHub
 

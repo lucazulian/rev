@@ -1,0 +1,25 @@
+# The agent beside a local review: a review asked, a proposal accepted as a comment, a line
+# explained.
+wait idle
+wait 1500
+wait idle
+key a shift
+wait 300
+click 1040 844
+wait 2500
+wait idle
+shot $OUT/agent-local.bmp
+click 977 261
+wait 300
+# the line under the pointer explained
+move 700 673
+key x shift
+wait 2500
+wait idle
+shot $OUT/agent-explain.bmp
+# the panel's left edge dragged: wider, and remembered
+press 927 400
+move 800 400
+release 800 400
+wait 300
+quit

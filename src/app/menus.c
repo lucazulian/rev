@@ -48,6 +48,12 @@ static const MenuDef k_bar[] = {
     {1, "Refresh", "refresh", MOD_CMD, 'r'},
     {1, "Sync Status", "sync-status", 0, 0},
     {1, "-", NULL, 0, 0},
+    {1, "Agent Panel", "agent", MOD_SHIFT, 'a'},
+    {1, "-", NULL, 0, 0},
+    {1, "Status Bar", "status-bar", 0, 0},
+    {1, "Performance", "performance", 0, 0},
+    {1, "Telemetry", "telemetry", 0, 0},
+    {1, "-", NULL, 0, 0},
     {1, "Shortcut Hints", "hints", 0, '/'},
     {1, "-", NULL, 0, 0},
     {1, "Enter Full Screen", "native:fullscreen", MOD_CMD | MOD_CTRL, 'f'},
@@ -97,6 +103,11 @@ static bool menus_enabled(void *user, const char *action) {
     if (is(action, "goto")) return !g.focus && has_repository(page_cur());
     if (is(action, "search")) return has_repository(page_cur());
     if (is(action, "hints")) return !g.focus;
+    if (is(action, "agent"))
+        return !g.focus && page_cur() &&
+               (page_cur()->kind == PG_ITEM || page_cur()->kind == PG_LOCAL);
+    // The two panels hang above the status bar.
+    if (is(action, "performance") || is(action, "telemetry")) return g.settings.status_bar;
     if (is(action, "filter")) return !g.focus && page_cur() && page_cur()->kind == PG_INBOX;
     return true;
 }
@@ -139,6 +150,13 @@ void menus_action(const char *action) {
         config_open(CFG_DEFAULT_KEYMAP);
     } else if (is(action, "sync-status")) {
         g.overlay = OV_SYNC;
+    } else if (is(action, "status-bar")) {
+        g.settings.status_bar = !g.settings.status_bar;
+        settings_save();
+    } else if (is(action, "performance")) {
+        status_toggle(false);
+    } else if (is(action, "telemetry")) {
+        status_toggle(true);
     } else if (is(action, "install-cli")) {
         char where[1024], error[300];
         if (cli_install(where, sizeof where, error, sizeof error))

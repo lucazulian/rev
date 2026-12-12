@@ -72,6 +72,7 @@ On macOS the same actions are in the [menu bar](menus.md).
 | Shift `D` | Done |
 | Shift `L` | Mark for later |
 | Shift `M` | Merge, with the method shown on the button |
+| Shift `A` | Open or close [the agent's panel](agent.md); also in a local review |
 | `M` | The menu: Done, Mark for later, Add to inbox, Refresh (`R`), Copy GitHub link (`L`), Open on GitHub (`O`) |
 
 The keys in the menu's parentheses work only while the menu is open.
@@ -83,13 +84,20 @@ The keys in the menu's parentheses work only while the menu is open.
 | `1`, `2`, `3` | Unreviewed, Reviewed, All |
 | `E` | Show or hide the unchanged lines |
 | Shift `R` | Mark the file as reviewed, or not |
-| Shift `C` | On a line: comment. Held while the pointer moves: select several lines. On a thread: reply |
+| Shift `C` | On a line: comment. Held while the pointer moves: select several lines. On a thread: reply. On a proposal of the agent: discuss it |
+| Shift `X` | Ask [the agent](agent.md) to explain the line; held while the pointer moves, several lines; on a file's or a hunk's header, its changes |
+| Shift `Q` | The same selection, kept above the agent's field for a question of yours |
+| Enter | In the agent's field, and in the field under a proposal of the agent: send. Shift Enter: a new line |
 | Shift `S` | On a thread: resolve, or unresolve |
 | Shift `E` | On a line of a pull request: suggest an edit. In a local review: edit the file |
 | `N`, `P` | Next, previous thread |
 | Enter | On a file's header: fold or unfold it |
 | Cmd Click | On a line: the whole file at that line, in a new tab |
 | Cmd Shift Click | Local review: the line in your editor |
+
+The field of a new comment has buttons without a key for the agent: Explain (Ask agent once
+something is written) and Review. So have the choices of an external agent in the panel, and
+the panel's left edge, which is dragged.
 
 ### A text field
 

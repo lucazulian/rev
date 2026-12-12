@@ -49,6 +49,7 @@ static const struct {
     {"", "ctrl-d", "half-page-down"},
     {"", "ctrl-u", "half-page-up"},
     {"", "w", "switch-pane"},
+    {"", "shift-a", "toggle-agent"},
     {"", "enter", "open"},
     {"", "cmd-enter", "open-in-new-tab"},
 
@@ -80,6 +81,8 @@ static const struct {
     {"diff", "shift-c", "comment-on-line"},
     {"diff", "shift-s", "resolve-thread"},
     {"diff", "shift-e", "edit-or-suggest"},
+    {"diff", "shift-x", "explain-with-agent"},
+    {"diff", "shift-q", "ask-agent"},
     {"diff", "n", "next-thread"},
     {"diff", "p", "previous-thread"},
     {"diff", "r", "review"},

@@ -22,7 +22,7 @@ struct DiffRow {
 
 typedef struct VThread {
     u64 id;
-    u8 src; // 0: the service's, 1: a draft, 2: local
+    u8 src; // 0: the service's, 1: a draft, 2: local, 3: proposed by the agent
     Str path, quote, hunk;
     u32 line, start;
     bool left, resolved;
@@ -291,6 +291,70 @@ bool dv_has_line(DiffView *dv, Str path, u32 line, bool left) {
     return false;
 }
 
+bool dv_lines(DiffView *dv, Str path, u32 line, u32 start, bool left, Str *quote) {
+    *quote = S("");
+    if (!dv->diff || !line) return false;
+    for (u32 i = 0; i < dv->diff->file_count; i++) {
+        const DFile *f = &dv->diff->files[i];
+        if (!str_eq(f->path, path)) continue;
+        u32 h, k;
+        if (!find_line(f, line, left, &h, &k)) return false;
+        ByteBuf out = {0};
+        u32 from = start && start < line ? start : line;
+        for (h = 0; h < f->hunk_count; h++)
+            for (k = 0; k < f->hunks[h].line_count; k++) {
+                const DLine *l = &f->hunks[h].lines[k];
+                u32 no = left ? l->old_no : l->new_no;
+                if ((left ? l->kind == '+' : l->kind == '-') || no < from || no > line) continue;
+                if (out.len) array_push(&out, '\n');
+                array_append(&out, (const u8 *)l->text.ptr, l->text.len);
+            }
+        *quote = str_dup(g.frame, (Str){(char *)out.items, out.len});
+        array_free(&out);
+        return true;
+    }
+    return false;
+}
+
+// What the agent is shown of some rows: each line with its sign and its number.
+static Str rows_text(DiffView *dv, u32 a, u32 b) {
+    ByteBuf out = {0};
+    for (u32 i = a; i <= b && i < dv->rows.len; i++) {
+        const struct DiffRow *row = &dv->rows.items[i];
+        if (row->kind != ROW_LINE) continue;
+        const DLine *l = &dv->diff->files[row->file].hunks[row->hunk].lines[row->line];
+        Str s = sfmt("%c %u: %.*s\n", l->kind == '+' || l->kind == '-' ? l->kind : ' ',
+                     l->kind == '-' ? l->old_no : l->new_no, STR_ARG(l->text));
+        array_append(&out, (const u8 *)s.ptr, s.len);
+    }
+    Str text = str_dup(g.frame, (Str){(char *)out.items, out.len});
+    array_free(&out);
+    return text;
+}
+
+// Every changed line of a file, hunk after hunk.
+static Str file_text(const DFile *f) {
+    ByteBuf out = {0};
+    for (u32 h = 0; h < f->hunk_count; h++) {
+        if (h) array_append(&out, (const u8 *)"...\n", 4);
+        for (u32 k = 0; k < f->hunks[h].line_count; k++) {
+            const DLine *l = &f->hunks[h].lines[k];
+            Str s = sfmt("%c %u: %.*s\n", l->kind == '+' || l->kind == '-' ? l->kind : ' ',
+                         l->kind == '-' ? l->old_no : l->new_no, STR_ARG(l->text));
+            array_append(&out, (const u8 *)s.ptr, s.len);
+        }
+    }
+    Str text = str_dup(g.frame, (Str){(char *)out.items, out.len});
+    array_free(&out);
+    return text;
+}
+
+#define EXPLAIN "Explain what this does, and why it changed."
+#define REVIEW_LINES                                                                               \
+    "Review these changes, only the lines given below. Write each comment you would leave as a "   \
+    "rev-comment block on the line it is about, and only those that matter: bugs, risks, what "    \
+    "is unclear."
+
 // --- the threads of this pass
 // --------------------------------------------------------------------------------
 
@@ -313,6 +377,9 @@ static void collect_threads(Pass *ps) {
     if (it && it->d) cap += it->d->thread_count;
     if (drafts) cap += (u32)drafts->len;
     if (ps->local) cap += (u32)ps->page->threads.threads.len;
+    AgentProposal *proposals = NULL;
+    u32 proposal_count = ps->page && !ps->range ? agent_proposals(ps->page, &proposals) : 0;
+    cap += proposal_count;
     ps->threads = arena_alloc_n(g.frame, VThread, cap + 1);
     u32 n = 0;
     if (it && it->d)
@@ -382,6 +449,27 @@ static void collect_threads(Pass *ps) {
             ps->threads[n++] = v;
         }
     }
+    // What the agent proposes and the person has neither accepted nor dismissed, each with
+    // what the two said about it since.
+    AgentSaid *said = NULL;
+    u32 said_count = proposal_count ? agent_said(ps->page, &said) : 0;
+    for (u32 i = 0; i < proposal_count; i++) {
+        const AgentProposal *pr = &proposals[i];
+        if (pr->state != AP_OPEN || pr->summary || !pr->line || !pr->path.len) continue;
+        VThread v = {.id = AGENT_THREAD_ID + pr->id,
+                     .src = 3,
+                     .path = pr->path,
+                     .line = pr->line,
+                     .start = pr->start,
+                     .left = pr->left};
+        v.comments = arena_alloc_n(g.frame, TComment, said_count + 1);
+        v.comments[v.count++] = (TComment){S("Agent"), pr->body, 0, false, false};
+        for (u32 k = 0; k < said_count; k++)
+            if (said[k].id == pr->id)
+                v.comments[v.count++] = (TComment){said[k].agent ? S("Agent") : S("you"),
+                                                   said[k].text, 0, false, false};
+        ps->threads[n++] = v;
+    }
     ps->thread_count = n;
     // Where each goes: under its line, else where its text went, else at the end of its file.
     for (u32 i = 0; i < n; i++) {
@@ -409,6 +497,8 @@ static void collect_threads(Pass *ps) {
             if (exact) {
                 v->placed = true;
                 v->hunk_i = h, v->line_i = k;
+            } else if (v->src == 3) {
+                // A proposal on a line the diff does not show stays in the panel.
             } else if (v->src == 1) {
                 v->stale = v->detached = true;
             } else if (find_quote(file, v->quote, v->left, &h, &k)) {
@@ -437,8 +527,9 @@ static ThreadView thread_view(Pass *ps, const VThread *v, bool target) {
                         .show_snippet =
                             (v->detached || ps->dv->show_original == v->id) && (v->hunk.len > 0),
                         .target = target,
-                        .can_resolve = v->src != 1,
+                        .can_resolve = v->src != 1 && v->src != 3,
                         .local = v->src == 2,
+                        .proposal = v->src == 3,
                         .hunk = v->hunk,
                         .comments = v->comments,
                         .count = v->count};
@@ -596,6 +687,9 @@ static void compose_submit(Pass *ps) {
                 drafts->items[i].body = strdup(text);
             }
         drafts_save(ps->item);
+    } else if (dv->compose_reply > AGENT_THREAD_ID) {
+        // An answer to a proposal goes to the agent, which may write it again.
+        agent_discuss(ps->page, (u32)(dv->compose_reply - AGENT_THREAD_ID), body);
     } else if (dv->compose_reply) {
         if (ps->local) {
             LocalThreads *lt = &ps->page->threads;
@@ -703,7 +797,7 @@ static void open_file_at(Pass *ps, const DFile *f, u32 line, bool new_tab) {
 // --- drawing
 // ----------------------------------------------------------------------------------------------------------
 
-static Color syn_color(u8 s) {
+Color syn_color(u8 s) {
     switch (s) {
     case SYN_KEYWORD:
         return T.syn_keyword;
@@ -1145,12 +1239,43 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
         }
         if (trow->kind == ROW_FILE && !dv->use_hover && ui_key(KEY_ENTER, 0))
             toggle_collapsed(dv, file);
+        // The agent is asked about the file, or the hunk, under the target.
+        if (page && (trow->kind == ROW_FILE || trow->kind == ROW_HUNK)) {
+            bool explain = ui_key('x', MOD_SHIFT), ask = !explain && ui_key('q', MOD_SHIFT);
+            if (explain || ask) {
+                const char *label = str_cstr(g.frame, file->path);
+                Str text = file_text(file);
+                if (trow->kind == ROW_HUNK) {
+                    u32 last = (u32)target;
+                    while (last + 1 < dv->rows.len && dv->rows.items[last + 1].kind != ROW_HUNK &&
+                           dv->rows.items[last + 1].kind != ROW_FILE)
+                        last++;
+                    text = rows_text(dv, (u32)target, last);
+                    const DHunk *hk = &file->hunks[trow->hunk];
+                    if (hk->line_count)
+                        label =
+                            fmt("%s:%u", label,
+                                hk->lines[0].new_no ? hk->lines[0].new_no : hk->lines[0].old_no);
+                }
+                agent_ask(page, label, text, explain ? EXPLAIN : NULL);
+                return;
+            }
+        }
         if (trow->kind == ROW_LINE) {
             const DLine *l = &file->hunks[trow->hunk].lines[trow->line];
             if (g.ev.kind == EV_KEY_DOWN && !g.ev_used && !g.focus && g.ev.key == 'c' &&
                 g.ev.mods == MOD_SHIFT && !g.ev.repeat) {
                 // Held: lines are selected with the pointer until it is released.
                 dv->selecting = true;
+                dv->select_for = 0;
+                dv->select_row = (u32)target;
+                ui_use();
+            }
+            // The same with Shift X and Shift Q: the lines go to the agent.
+            if (page && g.ev.kind == EV_KEY_DOWN && !g.ev_used && !g.focus &&
+                (g.ev.key == 'x' || g.ev.key == 'q') && g.ev.mods == MOD_SHIFT && !g.ev.repeat) {
+                dv->selecting = true;
+                dv->select_for = g.ev.key == 'x' ? 1 : 2;
                 dv->select_row = (u32)target;
                 ui_use();
             }
@@ -1175,9 +1300,10 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
         }
     }
     // The selection ends where it is released: the key that was held, or the button.
-    bool released = dv->select_drag
-                        ? g.ev.kind == EV_MOUSE_UP && g.ev.button == 1
-                        : g.ev.kind == EV_KEY_UP && (g.ev.key == 'c' || g.ev.key_char == 'C');
+    u32 held = dv->select_for == 1 ? 'x' : dv->select_for == 2 ? 'q' : 'c';
+    bool released = dv->select_drag ? g.ev.kind == EV_MOUSE_UP && g.ev.button == 1
+                                    : g.ev.kind == EV_KEY_UP &&
+                                          (g.ev.key == held || g.ev.key_char == held - 32);
     if (dv->selecting && released) {
         bool drag = dv->select_drag;
         dv->selecting = dv->select_drag = false;
@@ -1197,6 +1323,17 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
                 const DLine *la = &file->hunks[ra->hunk].lines[ra->line];
                 const DLine *lb = &file->hunks[rb->hunk].lines[rb->line];
                 u32 start = lb->kind == '-' ? la->old_no : la->new_no;
+                if (!drag && dv->select_for && page) {
+                    u32 first = la->kind == '-' ? la->old_no : la->new_no;
+                    u32 last = lb->kind == '-' ? lb->old_no : lb->new_no;
+                    const char *label = a == b
+                                            ? fmt("%.*s:%u", STR_ARG(file->path), last)
+                                            : fmt("%.*s:%u-%u", STR_ARG(file->path), first, last);
+                    agent_ask(page, label, rows_text(dv, a, b),
+                              dv->select_for == 1 ? EXPLAIN : NULL);
+                    dv->select_for = 0;
+                    return;
+                }
                 compose_open_line(dv, rb->file, lb, a == b ? 0 : start);
             }
         }
@@ -1347,6 +1484,7 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
                 // Pressed: the comment is on this line, or on the lines down to where the
                 // button is released.
                 if (ui_click(plus)) {
+                    dv->select_for = 0;
                     dv->selecting = dv->select_drag = true;
                     dv->select_row = (u32)i;
                     break;
@@ -1387,6 +1525,17 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
             ThreadView tv = thread_view(&ps, v, is_target && !dv->use_hover);
             int action;
             thread_draw(&tv, ps.x + px(60), y, ps.w - px(76), &action);
+            if (v->src == 3 && action != TA_NONE) {
+                u32 proposal = (u32)(v->id - AGENT_THREAD_ID);
+                if (action == TA_DISCUSS || action == TA_REPLY) {
+                    compose_open_reply(dv, v->id);
+                    break;
+                }
+                if (action == TA_ACCEPT) agent_accept(page, proposal);
+                if (action == TA_DISMISS) agent_dismiss(page, proposal);
+                clip_pop();
+                return;
+            }
             if (action == TA_REPLY) {
                 compose_open_reply(dv, v->id);
             } else if (action == TA_RESOLVE) {
@@ -1421,11 +1570,20 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
             f32 cx = ps.x + px(60), cw = ps.w - px(76);
             f32 cy = y + px(4);
             f32 ah;
+            // What is written to the agent about its proposal goes with Enter, as in its
+            // panel, and has no button; with Shift it is a new line.
+            bool to_agent = dv->compose_reply > AGENT_THREAD_ID;
+            bool enter = to_agent && g.focus == compose_id && g.ev.kind == EV_KEY_DOWN &&
+                         !g.ev_used && g.ev.key == KEY_ENTER &&
+                         !(g.ev.mods & (MOD_SHIFT | MOD_ALT));
+            if (enter) g.ev_used = true;
             bool send =
                 te_area(&dv->compose, compose_id, cx, cy, cw, 3,
-                        dv->compose_reply ? "Reply\xe2\x80\xa6"
-                                          : "Comment on this line. Markdown; Cmd P previews.",
-                        &ah, false);
+                        to_agent            ? "What should change in it\xe2\x80\xa6 Enter sends."
+                        : dv->compose_reply ? "Reply\xe2\x80\xa6"
+                                            : "Comment on this line. Markdown; Cmd P previews.",
+                        &ah, false) ||
+                enter;
             cy += ah + px(6);
             f32 bx = cx;
             const char *lbl = dv->compose_edit      ? "Save draft"
@@ -1433,7 +1591,7 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
                               : ps.local            ? "Comment"
                               : dv->compose_suggest ? "Suggest"
                                                     : "Add review comment";
-            if (ui_button(&bx, cy, lbl, KEY_ENTER, MOD_CMD, BTN_PRIMARY) || send) {
+            if ((!to_agent && ui_button(&bx, cy, lbl, KEY_ENTER, MOD_CMD, BTN_PRIMARY)) || send) {
                 compose_submit(&ps);
                 clip_pop();
                 return;
@@ -1442,6 +1600,27 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
                 compose_close(dv);
                 clip_pop();
                 return;
+            }
+            // The lines of a new comment can go to the agent instead: explained, reviewed, or
+            // asked about with what the field holds.
+            if (ps.page && !dv->compose_reply && !dv->compose_edit && !dv->compose_suggest) {
+                Str typed = str_trim(te_str(&dv->compose));
+                bool ask = ui_button(&bx, cy, typed.len ? "Ask agent" : "Explain", 0, 0, BTN_GHOST);
+                bool review = !ask && ui_button(&bx, cy, "Review", 0, 0, BTN_GHOST);
+                if (ask || review) {
+                    const DFile *cf = &d->files[dv->compose_file];
+                    const char *label = dv->compose_start
+                                            ? fmt("%.*s:%u-%u", STR_ARG(cf->path),
+                                                  dv->compose_start, dv->compose_line)
+                                            : fmt("%.*s:%u", STR_ARG(cf->path), dv->compose_line);
+                    const char *question = review      ? REVIEW_LINES
+                                           : typed.len ? str_cstr(g.frame, typed)
+                                                       : EXPLAIN;
+                    agent_ask(ps.page, label, CS(compose_quote(dv, cf)), question);
+                    compose_close(dv);
+                    clip_pop();
+                    return;
+                }
             }
             if (!ps.local && !dv->compose_reply && !dv->compose_edit)
                 draw_text(F_SMALL, S("Kept as a draft until you submit the review."), bx + px(6),

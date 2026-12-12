@@ -1,0 +1,44 @@
+# The agent beside a pull request: a review asked, a proposal accepted, another discussed and
+# then accepted, the summary used, the review submitted.
+wait idle
+wait 1200
+wait idle
+key enter
+wait idle
+key c
+wait idle
+wait 1500
+wait idle
+key a shift
+wait 300
+shot $OUT/agent-empty.bmp
+# Review, among the buttons under the field
+click 1040 844
+wait 2500
+wait idle
+shot $OUT/agent-review.bmp
+# Accept, on the first proposal in the panel
+click 977 261
+wait 300
+# Discuss, on the second proposal where it is in the diff
+click 460 544
+wait 200
+text Ask for a test instead.
+key enter cmd
+wait 2500
+wait idle
+shot $OUT/agent-discussed.bmp
+# Accept, on the proposal as it was written again, in the diff
+click 388 647
+wait 300
+# Use as summary
+click 1005 553
+wait 300
+# Review, in the header: the summary is its text
+click 783 92
+wait 300
+shot $OUT/agent-dialog.bmp
+key enter cmd
+wait 1500
+wait idle
+quit

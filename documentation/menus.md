@@ -24,6 +24,10 @@ everything else is in the launcher, the Go to menu and the shortcut hints.
 | | Filter Inbox by Repository… | | The filter of the inbox (see [inbox.md](inbox.md)); the key is `F` |
 | | Refresh | Cmd `R` | Asks GitHub again |
 | | Sync Status | | The sync panel (see [sync.md](sync.md)) |
+| | Agent Panel | | Opens or closes [the agent's panel](agent.md) beside a pull request, an issue or a local review; the key is Shift `A` |
+| | Status Bar | | Shows or hides the bar at the bottom (see [status-bar.md](status-bar.md)); the same as the setting |
+| | Performance | | Opens or closes the performance panel above the status bar |
+| | Telemetry | | Opens or closes the telemetry panel above the status bar; while telemetry is off it says how to turn it on |
 | | Shortcut Hints | | Shows or hides the keys beside the buttons; the key is `/` |
 | | Enter Full Screen | Ctrl Cmd `F` | The system's |
 | Go | Back, Forward | Cmd `[`, Cmd `]` | In the tab's history |
@@ -34,7 +38,8 @@ everything else is in the launcher, the Go to menu and the shortcut hints.
 | Help | Shortcut Hints | | The same as in View |
 
 An item is grey when it cannot be used: Back with no history, Close Tab on the inbox, Go to
-Section outside a repository, the Edit items with no text field. While a menu or a dialog of
+Section outside a repository, Agent Panel outside a pull request, an issue or a local review,
+Performance and Telemetry while the status bar is hidden, the Edit items with no text field. While a menu or a dialog of
 Rev is open, and on the page that connects to GitHub, only Quit and the Edit items work.
 
 Choosing an item with a key presses that key in Rev, so the menu and the keyboard always do
@@ -44,7 +49,7 @@ the same thing.
 
 - Only macOS has a menu bar. On Linux the same actions are reached with their keys and the
   launcher.
-- Keys without Cmd or Ctrl (`/`, `G`, `F`) are not shown beside their items: the system would take
+- Keys without Cmd or Ctrl (`/`, `G`, `F`, Shift `A`) are not shown beside their items: the system would take
   the letter from the text you are typing.
 - There are no menus for a pull request or a diff (Done, Merge, Review, comment): those act on
   what the cursor is on, and are in the page's buttons and the item's menu (`M`).

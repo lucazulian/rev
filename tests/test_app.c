@@ -109,8 +109,15 @@ static void gen_settings(Prop *p, Settings *s) {
     memset(s, 0, sizeof *s);
     s->own_pulls = prop_bool(p);
     s->own_issues = prop_bool(p);
+    s->download_agents = prop_bool(p);
+    s->status_bar = prop_bool(p);
+    s->telemetry.metrics = prop_bool(p);
+    s->telemetry.diagnostics = prop_bool(p);
+    s->telemetry.status_bar = prop_bool(p);
+    s->telemetry.hang_ms = prop_bool(p) ? 0 : 100 + prop_u32(p, 5000);
     s->notifications = prop_bool(p);
     s->preview = prop_bool(p);
+    s->agent_width = prop_bool(p) ? 0 : (f32)(200 + prop_u32(p, 3800));
     s->theme = (u8)prop_u32(p, 2);
     gen_field(p, s->editor, sizeof s->editor, 30);
     s->group_count = 1 + prop_u32(p, MAX_GROUPS - 1);
@@ -140,8 +147,15 @@ static void gen_settings(Prop *p, Settings *s) {
 static void check_settings_equal(Prop *p, const Settings *a, const Settings *b) {
     PROP_CHECK_EQ(a->own_pulls, b->own_pulls);
     PROP_CHECK_EQ(a->own_issues, b->own_issues);
+    PROP_CHECK_EQ(a->download_agents, b->download_agents);
+    PROP_CHECK_EQ(a->status_bar, b->status_bar);
+    PROP_CHECK_EQ(a->telemetry.metrics, b->telemetry.metrics);
+    PROP_CHECK_EQ(a->telemetry.diagnostics, b->telemetry.diagnostics);
+    PROP_CHECK_EQ(a->telemetry.status_bar, b->telemetry.status_bar);
+    PROP_CHECK_EQ(a->telemetry.hang_ms, b->telemetry.hang_ms);
     PROP_CHECK_EQ(a->notifications, b->notifications);
     PROP_CHECK_EQ(a->preview, b->preview);
+    PROP_CHECK_EQ((u32)a->agent_width, (u32)b->agent_width);
     PROP_CHECK_EQ(a->theme, b->theme);
     PROP_CHECK_STR(CS(a->editor), CS(b->editor));
     PROP_CHECK_EQ(a->group_count, b->group_count);
@@ -713,6 +727,117 @@ static void tabs_begin(void) {
 
 static void tabs_end(void) {
     while (g.tabs.len) off_page();
+}
+
+// The colors of the tab of a file: a string before a colon is a key, and what is in a comment
+// is neither a key nor a string.
+TEST(config_colors_tell_keys_strings_and_comments) {
+    app_begin();
+    Str text =
+        S("{ \"a\": \"b\", // \"c\": 1\n  \"n\": -1.5e3, \"t\": true, /* \"x\" */ \"u\": nul }");
+    u8 *c = arena_push(g.frame, text.len + 1, 1);
+    config_colors(text, c);
+    CHECK_EQ(c[0], SYN_NONE);
+    CHECK_EQ(c[2], SYN_FUNC);
+    CHECK_EQ(c[4], SYN_FUNC);
+    CHECK_EQ(c[5], SYN_NONE);
+    CHECK_EQ(c[7], SYN_STRING);
+    CHECK_EQ(c[9], SYN_STRING);
+    usize nl = str_find_char(text, '\n');
+    for (usize i = 12; i < nl; i++) CHECK_EQ(c[i], SYN_COMMENT);
+    CHECK_EQ(c[nl], SYN_NONE); // the line break ends the comment
+    usize n = str_find(text, S("-1.5e3"));
+    for (usize i = n; i < n + 6; i++) CHECK_EQ(c[i], SYN_NUMBER);
+    CHECK_EQ(c[n + 6], SYN_NONE);
+    usize t = str_find(text, S("true"));
+    CHECK_EQ(c[t], SYN_KEYWORD);
+    CHECK_EQ(c[t + 3], SYN_KEYWORD);
+    usize b = str_find(text, S("/*"));
+    for (usize i = b; i < b + 9; i++) CHECK_EQ(c[i], SYN_COMMENT);
+    CHECK_EQ(c[b + 9], SYN_NONE);
+    CHECK_EQ(c[b + 10], SYN_FUNC);
+    // A word that is no value has no color.
+    CHECK_EQ(c[str_find(text, S("nul"))], SYN_NONE);
+    // A string left open ends with its line.
+    Str open = S("\"abc\n1");
+    config_colors(open, c);
+    CHECK_EQ(c[3], SYN_STRING);
+    CHECK_EQ(c[4], SYN_NONE);
+    CHECK_EQ(c[5], SYN_NUMBER);
+}
+
+// What the tab says of a text: where it stops being JSON, what the whole must be, and the
+// keys of the settings Rev does not read.
+TEST(config_check_says_what_is_wrong_and_where) {
+    app_begin();
+    ConfigNote *notes;
+    CHECK_EQ(config_check(g.frame, CFG_SETTINGS, S("{\n  \"editor\": \"\",\n}\n"), &notes), 0);
+    CHECK_EQ(config_check(g.frame, CFG_KEYMAP, S("[ { \"bindings\": {} } ]"), &notes), 0);
+    CHECK_EQ(config_check(g.frame, CFG_SETTINGS, S("{\n\n  \"editor\" \"\"\n}"), &notes), 1);
+    CHECK(notes[0].error);
+    CHECK_EQ(notes[0].line, 3);
+    CHECK(str_starts_with(notes[0].text, S("line 3")));
+    CHECK_EQ(config_check(g.frame, CFG_SETTINGS, S("[]"), &notes), 1);
+    CHECK(notes[0].error && notes[0].line == 1);
+    CHECK_EQ(config_check(g.frame, CFG_KEYMAP, S("{}"), &notes), 1);
+    CHECK(notes[0].error);
+    CHECK_EQ(config_check(g.frame, CFG_SETTINGS, S(""), &notes), 1);
+    CHECK(notes[0].error && notes[0].line >= 1);
+    // Unknown keys: of the top level and of an object whose keys are fixed, not of the
+    // agents, which are named freely, nor inside a comment or a list.
+    Str text = S("{\n"
+                 "  \"editr\": \"x\",\n"
+                 "  // \"nothing\": 1,\n"
+                 "  \"telemetry\": { \"metrics\": true,\n"
+                 "    \"metric\": true },\n"
+                 "  \"agents\": { \"Mine\": { \"command\": [\"a\"] } },\n"
+                 "  \"groups\": [ { \"name\": \"A\", \"other\": 1 } ],\n"
+                 "  \"status_bar\": false\n"
+                 "}\n");
+    CHECK_EQ(config_check(g.frame, CFG_SETTINGS, text, &notes), 2);
+    CHECK(!notes[0].error && notes[0].line == 2);
+    CHECK(str_find(notes[0].text, S("\"editr\"")) != STR_NPOS);
+    CHECK(!notes[1].error && notes[1].line == 5);
+    CHECK(str_find(notes[1].text, S("\"metric\"")) != STR_NPOS);
+    // The keymap's keys are free.
+    CHECK_EQ(config_check(g.frame, CFG_KEYMAP, S("[ { \"anything\": 1 } ]"), &notes), 0);
+    // Every key of the defaults is known.
+    ByteBuf def = {0};
+    settings_default_text(&def);
+    CHECK_EQ(config_check(g.frame, CFG_SETTINGS, (Str){(char *)def.items, def.len}, &notes), 0);
+    array_free(&def);
+}
+
+// Any text can be in the tab while it is typed: it is colored and checked without harm, and
+// what is said of it names a line of it.
+PROP(config_prop_any_text_is_colored_and_checked, 300) {
+    app_begin();
+    static const char *const k_keys[] = {"theme", "editor", "telemetry", "metrics", "agents",
+                                         "ai",    "groups", "bindings",  "context", "nothing"};
+    Str text = gen_hostile(p, k_keys, ARRAY_LEN(k_keys));
+    prop_note(p, "text: %.*s", STR_ARG(text));
+    u8 *c = arena_push(g.frame, text.len + 1, 1);
+    c[text.len] = 0x55;
+    config_colors(text, c);
+    PROP_CHECK(c[text.len] == 0x55);
+    for (usize i = 0; i < text.len; i++) PROP_CHECK(c[i] <= SYN_FUNC);
+    u32 lines = 1;
+    for (usize i = 0; i < text.len; i++) lines += text.ptr[i] == '\n';
+    for (u32 which = CFG_SETTINGS; which <= CFG_KEYMAP; which++) {
+        ConfigNote *notes;
+        u32 n = config_check(g.frame, which, text, &notes);
+        PROP_CHECK(n <= 20);
+        for (u32 i = 0; i < n; i++) {
+            PROP_CHECK(notes[i].line >= 1 && notes[i].text.len > 0);
+            if (!notes[i].error) PROP_CHECK(notes[i].line <= lines);
+        }
+        // Text that is read as JSON has no error, and text that is not has exactly one.
+        Str error = {0};
+        bool json = json_parse(g.frame, text, &error) != NULL;
+        u32 errors = 0;
+        for (u32 i = 0; i < n; i++) errors += notes[i].error;
+        if (!json) PROP_CHECK(errors == 1 && n == 1);
+    }
 }
 
 TEST(config_open_writes_the_file_there_is_not) {
@@ -1675,4 +1800,417 @@ TEST(gh_parse_reads_an_issue_and_a_pull_request) {
     CHECK(gh_parse_item(S("{\"issue\":[1,2]}"), &kind, 0, "tester") == NULL);
     CHECK(gh_parse_item(S("not json"), &kind, 0, "tester") == NULL);
     CHECK(gh_parse_item(S(""), &kind, 0, "tester") == NULL);
+}
+
+// --- the agent's panel (agentpanel.c) ----------------------------------------------------------
+
+TEST(agent_scan_reads_the_proposals_out_of_an_answer) {
+    app_begin();
+    AgentProposal list[8];
+    u32 count = 0;
+    Str said = S("Two things.\n\n<rev-comment path=\"src/a.c\" line=\"12\">\nNeeds a test.\n"
+                 "</rev-comment>\n\nAnd:\n<rev-comment path='src/b.c' start=\"3\" line=\"5\" "
+                 "side=\"left\">Old **code**.</rev-comment>\n<rev-summary>\nFine overall.\n"
+                 "</rev-summary>\nBye.");
+    Str shown = agent_scan(g.frame, said, list, &count, 8);
+    CHECK_EQ(count, 3);
+    CHECK_STR(list[0].path, S("src/a.c"));
+    CHECK_EQ(list[0].line, 12);
+    CHECK_EQ(list[0].start, 0);
+    CHECK(!list[0].left && !list[0].summary);
+    CHECK_STR(list[0].body, S("Needs a test."));
+    CHECK_STR(list[1].path, S("src/b.c"));
+    CHECK_EQ(list[1].line, 5);
+    CHECK_EQ(list[1].start, 3);
+    CHECK(list[1].left);
+    CHECK_STR(list[1].body, S("Old **code**."));
+    CHECK(list[2].summary);
+    CHECK_STR(list[2].body, S("Fine overall."));
+    CHECK_EQ(list[2].id, 3);
+    // Where each block was, its number between two marks; the tags are not shown.
+    CHECK_STR(shown, S("Two things.\n\n\n\x1f"
+                       "1\x1f\n\n\nAnd:\n\n\x1f"
+                       "2\x1f\n\n\n\x1f"
+                       "3\x1f\n\nBye."));
+    // A later answer rewrites one: the same proposal, its new text, no second mark.
+    shown = agent_scan(g.frame,
+                       S("Again.\n<rev-comment id=\"2\">Old code, **removed**."
+                         "</rev-comment>"),
+                       list, &count, 8);
+    CHECK_EQ(count, 3);
+    CHECK_STR(list[1].body, S("Old code, **removed**."));
+    CHECK_EQ(list[1].revisions, 1);
+    CHECK_STR(list[1].path, S("src/b.c"));
+    CHECK_STR(shown, S("Again.\n"));
+    // The last one too.
+    agent_scan(g.frame, S("<rev-summary id=\"3\">Fine.</rev-summary>"), list, &count, 8);
+    CHECK_EQ(count, 3);
+    CHECK_STR(list[2].body, S("Fine."));
+}
+
+TEST(agent_scan_leaves_out_what_is_not_a_proposal) {
+    app_begin();
+    AgentProposal list[2];
+    u32 count = 0;
+    // Still being written: neither text nor a proposal.
+    Str shown =
+        agent_scan(g.frame, S("Wait.\n<rev-comment path=\"a\" line=\"1\">half"), list, &count, 2);
+    CHECK_EQ(count, 0);
+    CHECK_STR(shown, S("Wait.\n"));
+    shown = agent_scan(g.frame, S("x <rev-comment"), list, &count, 2);
+    CHECK_STR(shown, S("x "));
+    // An empty block, an id that names nothing, a start after the line.
+    agent_scan(g.frame, S("<rev-comment path=\"a\" line=\"1\">  </rev-comment>"), list, &count, 2);
+    CHECK_EQ(count, 0);
+    agent_scan(g.frame,
+               S("<rev-comment id=\"9\" path=\"a\" line=\"4\" start=\"7\">x</rev-comment>"), list,
+               &count, 2);
+    CHECK_EQ(count, 1);
+    CHECK_EQ(list[0].start, 0);
+    CHECK_EQ(list[0].line, 4);
+    // No more than there is room for.
+    agent_scan(g.frame,
+               S("<rev-summary>a</rev-summary><rev-summary>b</rev-summary>"
+                 "<rev-summary>c</rev-summary>"),
+               list, &count, 2);
+    CHECK_EQ(count, 2);
+    // A line that is not a number is no line.
+    static const char *const lines[] = {"-3", "", "12a", "1234567890", " 4"};
+    for (usize i = 0; i < ARRAY_LEN(lines); i++) {
+        count = 0;
+        agent_scan(g.frame, sfmt("<rev-comment path=\"a\" line=\"%s\">x</rev-comment>", lines[i]),
+                   list, &count, 2);
+        CHECK_EQ(count, 1);
+        CHECK_EQ(list[0].line, 0);
+    }
+    count = 0;
+    agent_scan(g.frame, S("<rev-comment path=\"a\" line=\"123456789\">x</rev-comment>"), list,
+               &count, 2);
+    CHECK_EQ(list[0].line, 123456789);
+    // Attributes without quotes, and names that only end like one.
+    count = 0;
+    agent_scan(g.frame, S("<rev-comment path=src/c.c line=9>x</rev-comment>"), list, &count, 2);
+    CHECK_STR(list[0].path, S("src/c.c"));
+    CHECK_EQ(list[0].line, 9);
+    count = 0;
+    agent_scan(g.frame,
+               S("<rev-comment xpath=\"no\" path=\"yes\" outline=\"5\" line=\"6\" "
+                 "restart=\"2\">x</rev-comment>"),
+               list, &count, 2);
+    CHECK_STR(list[0].path, S("yes"));
+    CHECK_EQ(list[0].line, 6);
+    CHECK_EQ(list[0].start, 0);
+    // A tag with nothing in it, and one whose attribute has no value.
+    count = 0;
+    agent_scan(g.frame, S("<rev-comment>x</rev-comment><rev-comment path line=>y</rev-comment>"),
+               list, &count, 2);
+    CHECK_EQ(count, 2);
+    CHECK_STR(list[0].path, S(""));
+    CHECK_STR(list[1].path, S(""));
+    CHECK_EQ(list[1].line, 0);
+}
+
+PROP(agent_prop_any_answer_is_scanned_without_harm, 600) {
+    app_begin();
+    static const char *const pieces[] = {"<rev-comment",
+                                         "</rev-comment>",
+                                         "<rev-summary>",
+                                         "</rev-summary>",
+                                         " path=\"a/b.c\"",
+                                         " line=\"7\"",
+                                         " start=\"3\"",
+                                         " id=\"1\"",
+                                         " id=\"99\"",
+                                         ">",
+                                         "\"",
+                                         "'",
+                                         " side=\"left\"",
+                                         "text ",
+                                         "\n",
+                                         "\x1f",
+                                         " line=\"99999999999\""};
+    ByteBuf said = {0};
+    u32 n = prop_u32(p, 24);
+    for (u32 i = 0; i < n; i++) {
+        Str part =
+            prop_chance(p, 15) ? prop_bytes(p, 6) : prop_one_of(p, pieces, (u32)ARRAY_LEN(pieces));
+        array_append(&said, (const u8 *)part.ptr, part.len);
+    }
+    Str text = {(char *)said.items, said.len};
+    prop_note(p, "said \"%.*s\"", STR_ARG(text));
+    AgentProposal list[4];
+    u32 count = 0;
+    Str shown = agent_scan(g.frame, text, list, &count, 4);
+    PROP_CHECK(count <= 4);
+    PROP_CHECK(shown.len <= text.len + 16 * (usize)count);
+    for (u32 i = 0; i < count; i++) {
+        PROP_CHECK_EQ(list[i].id, i + 1);
+        PROP_CHECK(list[i].body.len > 0);
+        PROP_CHECK(list[i].start < list[i].line || list[i].start == 0);
+        PROP_CHECK(!list[i].summary || (list[i].path.len == 0 && list[i].line == 0));
+    }
+    array_free(&said);
+}
+
+TEST(agent_context_says_what_is_reviewed) {
+    app_begin();
+    Item it = {.owner = "acme", .repo = "widgets", .number = 7, .kind = IT_PULL};
+    snprintf(it.title, sizeof it.title, "Add scaling");
+    Str context = agent_context(g.frame, &it, S("diff --git a/a.c b/a.c\n+new\n"));
+    CHECK(str_starts_with(context, S("# Pull request acme/widgets#7\n")));
+    CHECK(str_find(context, S("Title: Add scaling")) != STR_NPOS);
+    CHECK(str_find(context, S("## The diff\n\ndiff --git a/a.c b/a.c\n+new\n")) != STR_NPOS);
+    // Without a copy of the repository the agent is told so.
+    context = agent_context(g.frame, &it, S(""));
+    CHECK(str_find(context, S("Not available")) != STR_NPOS);
+
+    ThreadComment said = {.author = S("grace"), .body = S("Why 3?")};
+    Thread thread = {.path = S("src/a.c"), .line = 4, .comments = &said, .count = 1};
+    Entry entries[] = {{.kind = EN_COMMENT, .author = S("linus"), .body = S("Looks odd.")},
+                       {.kind = EN_EVENT, .author = S("bot"), .text = S("merged")},
+                       {.kind = EN_COMMIT, .author = S("eve"), .body = S("not said aloud")},
+                       {.kind = EN_REVIEW, .author = S("ada"), .body = S("Please split.")},
+                       {.kind = EN_REVIEW, .author = S("mute"), .body = S("")}};
+    ItemData d = {.title = S("Add scaling, really"),
+                  .author = S("grace"),
+                  .body = S("It multiplies."),
+                  .head_ref = S("feature"),
+                  .base_ref = S("main"),
+                  .changed_files = 2,
+                  .additions = 5,
+                  .deletions = 1,
+                  .entries = entries,
+                  .entry_count = 5,
+                  .threads = &thread,
+                  .thread_count = 1};
+    it.d = &d;
+    context = agent_context(g.frame, &it, S("+x\n"));
+    CHECK(str_find(context, S("Title: Add scaling, really\nAuthor: grace\n")) != STR_NPOS);
+    CHECK(str_find(context, S("Branch: feature into main\nChanges: 2 files, +5 -1\n")) != STR_NPOS);
+    CHECK(str_find(context, S("## Description\n\nIt multiplies.")) != STR_NPOS);
+    CHECK(str_find(context, S("\n\n## Discussion\n\nlinus:\nLooks odd.\n\nada (review):\n"
+                              "Please split.\n\nThread on src/a.c:4:\n  grace: Why 3?\n\n")) !=
+          STR_NPOS);
+    CHECK(str_find(context, S("merged")) == STR_NPOS);
+    CHECK(str_find(context, S("not said aloud")) == STR_NPOS);
+    CHECK(str_find(context, S("mute")) == STR_NPOS);
+    CHECK(str_find(context, S("(none)")) == STR_NPOS);
+    // A resolved thread says so; with nothing said, the discussion is "(none)".
+    thread.resolved = true;
+    context = agent_context(g.frame, &it, S("+x\n"));
+    CHECK(str_find(context, S("Thread on src/a.c:4 (resolved):\n")) != STR_NPOS);
+    d.entry_count = 0, d.thread_count = 0, d.body = S("");
+    context = agent_context(g.frame, &it, S("+x\n"));
+    CHECK(str_find(context, S("## Description\n\n(none)\n\n## Discussion\n\n(none)\n")) !=
+          STR_NPOS);
+    d.entry_count = 5, d.thread_count = 1;
+    // What is long is cut: a title, a description.
+    ByteBuf longer = {0};
+    for (usize i = 0; i < KB(20); i++) array_push(&longer, 'x');
+    d.title = (Str){(char *)longer.items, 500};
+    d.body = (Str){(char *)longer.items, longer.len};
+    context = agent_context(g.frame, &it, S("+x\n"));
+    usize title_at = str_find(context, S("Title: "));
+    CHECK_EQ(str_find_char(str_sub(context, title_at, context.len), '\n'), 7 + 400);
+    CHECK(str_find(context, S("x\n(cut here)\n\n## Discussion")) != STR_NPOS);
+    CHECK(context.len < KB(18));
+    array_free(&longer);
+    d.title = S("Add scaling, really"), d.body = S("It multiplies.");
+
+    // A long diff is cut at the end of a line, and the agent told where the rest is.
+    ByteBuf big = {0};
+    while (big.len < KB(260)) array_append(&big, (const u8 *)"+a line of the diff\n", 20);
+    context = agent_context(g.frame, &it, (Str){(char *)big.items, big.len});
+    CHECK(context.len < KB(210));
+    CHECK(str_find(context, S("+a line of the diff\n\n(The diff is longer")) != STR_NPOS);
+    array_free(&big);
+    // An issue has no diff.
+    it.kind = IT_ISSUE;
+    context = agent_context(g.frame, &it, S("+x\n"));
+    CHECK(str_starts_with(context, S("# Issue acme/widgets#7\n")));
+    CHECK(str_find(context, S("## The diff")) == STR_NPOS);
+}
+
+// A conversation kept on disk comes back with the page; a proposal accepted is a draft of the
+// review, and what was accepted or dismissed is remembered.
+TEST(agent_accepted_proposal_is_a_draft_of_the_review) {
+    app_begin();
+    os_make_dir(store_path("agent"));
+    Str talk = S("{\"agent\": \"Rev Agent\", \"notes\": ["
+                 "{\"kind\": 0, \"text\": \"Review this pull request\"},"
+                 "{\"kind\": 1, \"text\": \"<rev-comment path=\\\"src/a.c\\\" line=\\\"4\\\">"
+                 "Needs a test.</rev-comment><rev-comment path=\\\"src/a.c\\\" start=\\\"6\\\" "
+                 "line=\\\"8\\\">Three lines.</rev-comment>\"},"
+                 "{\"kind\": 99, \"text\": \"not a note\"}, 7],"
+                 "\"marks\": [{\"id\": 2, \"state\": 9}], \"replies\": \"none\"}");
+    CHECK(os_write_file(store_path("agent/acme--gadgets--31.json"), talk));
+    Item *it = item_get("acme", "gadgets", 31, IT_PULL);
+    Page *p = page_new(PG_ITEM);
+    snprintf(p->owner, sizeof p->owner, "acme");
+    snprintf(p->repo, sizeof p->repo, "gadgets");
+    p->number = 31;
+    AgentProposal *list;
+    CHECK_EQ(agent_proposals(p, &list), 0); // no panel yet
+    agent_toggle(p);
+    CHECK(p->agent_open && p->agent != NULL);
+    CHECK_EQ(agent_proposals(p, &list), 2);
+    CHECK_EQ(list[0].state, AP_OPEN);
+    CHECK_EQ(list[1].state, AP_OPEN); // a state that is none is not kept
+    usize before = drafts_of(it)->len;
+    agent_accept(p, 2);
+    Drafts *drafts = drafts_of(it);
+    CHECK_EQ(drafts->len, before + 1);
+    if (drafts->len) {
+        const Draft *d = &drafts->items[drafts->len - 1];
+        CHECK_STR(CS(d->path), S("src/a.c"));
+        CHECK_EQ(d->line, 8);
+        CHECK_EQ(d->start_line, 6);
+        CHECK(!d->left);
+        CHECK_STR(CS(d->body), S("Three lines."));
+    }
+    agent_dismiss(p, 1);
+    agent_accept(p, 9); // names nothing
+    agent_dismiss(p, 0);
+    CHECK_EQ(drafts_of(it)->len, before + 1);
+    CHECK_EQ(agent_proposals(p, &list), 2);
+    CHECK_EQ(list[0].state, AP_DISMISSED);
+    CHECK_EQ(list[1].state, AP_ACCEPTED);
+    AgentSaid *said;
+    CHECK_EQ(agent_said(p, &said), 0);
+    page_free(p);
+    // Another page of the same pull request finds it all again.
+    p = page_new(PG_ITEM);
+    snprintf(p->owner, sizeof p->owner, "acme");
+    snprintf(p->repo, sizeof p->repo, "gadgets");
+    p->number = 31;
+    agent_toggle(p);
+    CHECK_EQ(agent_proposals(p, &list), 2);
+    CHECK_EQ(list[0].state, AP_DISMISSED);
+    CHECK_EQ(list[1].state, AP_ACCEPTED);
+    CHECK_STR(list[0].body, S("Needs a test."));
+    page_free(p);
+    draft_remove(it, drafts_of(it)->items[drafts_of(it)->len - 1].id);
+}
+
+// What is said about a proposal, by the person and back by the agent, belongs to the
+// proposal: it is what shows under its comment.
+TEST(agent_discussion_of_a_proposal_stays_with_it) {
+    app_begin();
+    os_make_dir(store_path("agent"));
+    Str talk = S("{\"agent\": \"Rev Agent\", \"notes\": ["
+                 "{\"kind\": 0, \"text\": \"Review this pull request\"},"
+                 "{\"kind\": 1, \"text\": \"Read. <rev-comment path=\\\"src/a.c\\\" "
+                 "line=\\\"4\\\">One.</rev-comment><rev-comment path=\\\"src/a.c\\\" "
+                 "line=\\\"8\\\">Two.</rev-comment>\"},"
+                 "{\"kind\": 0, \"text\": \"On proposal 2: Why?\"},"
+                 "{\"kind\": 1, \"text\": \"Because of the loop. <rev-comment "
+                 "id=\\\"2\\\">Two, again.</rev-comment>\"},"
+                 "{\"kind\": 0, \"text\": \"Thanks\"},"
+                 "{\"kind\": 1, \"text\": \"You are welcome.\"},"
+                 "{\"kind\": 0, \"text\": \"On proposal 9: nothing has this number\"},"
+                 "{\"kind\": 1, \"text\": \"There is none.\"},"
+                 "{\"kind\": 0, \"text\": \"On proposal 1: And this?\"}]}");
+    CHECK(os_write_file(store_path("agent/acme--gadgets--33.json"), talk));
+    Page *p = page_new(PG_ITEM);
+    snprintf(p->owner, sizeof p->owner, "acme");
+    snprintf(p->repo, sizeof p->repo, "gadgets");
+    p->number = 33;
+    agent_toggle(p);
+    AgentProposal *list;
+    CHECK_EQ(agent_proposals(p, &list), 2);
+    CHECK_STR(list[1].body, S("Two, again."));
+    AgentSaid *said;
+    u32 n = agent_said(p, &said);
+    CHECK_EQ(n, 3);
+    if (n == 3) {
+        CHECK(said[0].id == 2 && !said[0].agent);
+        CHECK_STR(said[0].text, S("Why?"));
+        // The agent's words, without the comment it wrote again.
+        CHECK(said[1].id == 2 && said[1].agent);
+        CHECK_STR(said[1].text, S("Because of the loop."));
+        // Asked and not answered: nothing is on its way, so nothing is added.
+        CHECK(said[2].id == 1 && !said[2].agent);
+        CHECK_STR(said[2].text, S("And this?"));
+    }
+    page_free(p);
+    os_remove_file(store_path("agent/acme--gadgets--33.json"));
+}
+
+PROP(agent_prop_any_conversation_file_is_read_without_harm, 300) {
+    app_begin();
+    static const char *const keys[] = {"agent", "notes", "kind",  "text",
+                                       "marks", "id",    "state", "replies"};
+    Str text = gen_hostile(p, keys, (u32)ARRAY_LEN(keys));
+    os_make_dir(store_path("agent"));
+    CHECK(os_write_file(store_path("agent/acme--gadgets--32.json"), text));
+    Page *page = page_new(PG_ITEM);
+    snprintf(page->owner, sizeof page->owner, "acme");
+    snprintf(page->repo, sizeof page->repo, "gadgets");
+    page->number = 32;
+    agent_toggle(page);
+    AgentProposal *list;
+    u32 count = agent_proposals(page, &list);
+    for (u32 i = 0; i < count; i++) PROP_CHECK(list[i].state <= AP_DISMISSED);
+    AgentSaid *said;
+    u32 said_count = agent_said(page, &said);
+    for (u32 i = 0; i < said_count; i++) PROP_CHECK(said[i].id >= 1 && said[i].id <= count);
+    page_free(page);
+    os_remove_file(store_path("agent/acme--gadgets--32.json"));
+}
+
+TEST(settings_ai_and_agents_are_read_and_written_back) {
+    app_begin();
+    setenv("REV_TEST_AGENT_KEY", "sk-agent-secret", 1);
+    setenv("REV_TEST_MODEL_KEY", "sk-model-secret", 1);
+    Str text = S("{\"ai\": {\"provider\": \"anthropic\", \"model\": \"some-model\", "
+                 "\"api_key_env\": \"REV_TEST_MODEL_KEY\", \"effort\": \"high\"},\n"
+                 " \"agents\": {\"Gemini CLI\": {\"command\": [\"gemini\", \"--acp\"], "
+                 "\"env\": {\"KEY\": \"$REV_TEST_AGENT_KEY\", \"PLAIN\": \"1\"}},\n"
+                 "  \"Broken\": {\"command\": \"not a list\"}}}");
+    CHECK(os_write_file(config_path("settings.json"), text));
+    g.toast[0] = 0;
+    settings_load();
+    CHECK_STR(CS(g.ai.model), S("some-model"));
+    CHECK_STR(CS(g.ai.effort), S("high"));
+    CHECK(g.ai.api_key && strcmp(g.ai.api_key, "sk-model-secret") == 0);
+    CHECK(str_find(CS(g.toast), S("Broken")) != STR_NPOS);
+    // The entry that can be started, and Claude Agent, which is always there.
+    CHECK_EQ(g.agents.len, 2);
+    if (g.agents.len == 2) {
+        const AgentDef *d = &g.agents.items[0];
+        CHECK_STR(CS(d->name), S("Gemini CLI"));
+        CHECK_STR(CS(d->argv[0]), S("gemini"));
+        CHECK_STR(CS(d->argv[1]), S("--acp"));
+        CHECK(d->argv[2] == NULL);
+        // A value that names a variable is taken from the environment.
+        bool key = false, plain = false;
+        for (u32 i = 0; d->env && d->env[i]; i++) {
+            if (strcmp(d->env[i], "KEY=sk-agent-secret") == 0) key = true;
+            if (strcmp(d->env[i], "PLAIN=1") == 0) plain = true;
+        }
+        CHECK(key && plain);
+        CHECK_STR(CS(g.agents.items[1].name), S("Claude Agent"));
+        CHECK_STR(CS(g.agents.items[1].argv[0]), S("claude-agent-acp"));
+    }
+    // Written again, the file names the agents as the person did, and no key.
+    settings_write_file();
+    Str written;
+    CHECK(os_read_file(g.frame, config_path("settings.json"), &written));
+    CHECK(str_find(written, S("\"Gemini CLI\"")) != STR_NPOS);
+    CHECK(str_find(written, S("$REV_TEST_AGENT_KEY")) != STR_NPOS);
+    CHECK(str_find(written, S("\"model\": \"some-model\"")) != STR_NPOS);
+    CHECK(str_find(written, S("sk-agent-secret")) == STR_NPOS);
+    CHECK(str_find(written, S("sk-model-secret")) == STR_NPOS);
+    // An entry named Claude Agent takes the place of the one built in.
+    CHECK(os_write_file(config_path("settings.json"),
+                        S("{\"agents\": {\"Claude Agent\": {\"command\": [\"my-claude\"]}}}")));
+    settings_load();
+    CHECK_EQ(g.agents.len, 1);
+    if (g.agents.len) CHECK_STR(CS(g.agents.items[0].argv[0]), S("my-claude"));
+    os_remove_file(config_path("settings.json"));
+    settings_load();
+    CHECK_EQ(g.agents.len, 1);
+    CHECK_STR(CS(g.ai.model), S("claude-fable-5-2"));
+    unsetenv("REV_TEST_AGENT_KEY");
+    unsetenv("REV_TEST_MODEL_KEY");
 }

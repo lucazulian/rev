@@ -5,12 +5,17 @@ commands) can listen for the comments you write in its [local review](local-revi
 them and answer. You review in Rev; the agent changes the code; the diff updates under your
 eyes.
 
+This page is about a coding agent of yours, running in a terminal, that changes the code. The
+panel that talks with a model about a pull request or a local review, explains changes and
+proposes review comments is another thing: see [agent.md](agent.md).
+
 ## Using it
 
 ### Connecting
 
 1. Open the repository's local review in Rev.
-2. Press **Connect agent** at the top right. It copies this prompt:
+2. Press **Connect agent** at the top right, on the left of **Agent**. It is there on a local
+   review only, not on a pull request. It copies this prompt:
 
    ```
    Run `rev agent` for instructions (if you haven't), then listen for my comments in the background.

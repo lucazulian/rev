@@ -71,6 +71,16 @@ the key. The comment quotes all the lines.
 On a pull request such a comment is a draft of your [review](reviews.md). Threads already on
 the pull request are shown under their lines, with Reply (Shift `C`) and Resolve (Shift `S`).
 
+### The agent
+
+Shift A opens [the agent's panel](agent.md) beside the changes. Comments the agent proposes
+show under their lines, marked "Proposed by the agent", with **Accept** (the comment becomes a
+draft of your review), **Discuss** and **Dismiss**. What you and the agent say about a proposal
+shows under it, like the replies of a thread. Shift X asks it to explain the line, the
+lines, the hunk or the file under the pointer; Shift Q keeps that selection for a question of
+yours. The field of a new comment has the same under it: **Explain** (or **Ask agent**, once
+you wrote a question there) and **Review**, about the lines of the comment.
+
 ### The whole file
 
 Cmd Click on a line opens the file at that line in a new tab, at the pull request's head, with

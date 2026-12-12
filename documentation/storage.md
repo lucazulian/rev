@@ -14,7 +14,7 @@ Settings > About shows the folder in use.
 
 | Path | What it holds |
 | --- | --- |
-| `state.json` | What Rev remembers by itself: the inbox's preview, recent repositories, the large repositories you agreed to copy |
+| `state.json` | What Rev remembers by itself: the inbox's preview, the width of the agent's panel, recent repositories, the large repositories you agreed to copy |
 | `config/` | `settings.json` and `keymap.json`, only when `REV_DATA_DIR` is set; otherwise they are in `~/.config/rev` (see [settings.md](settings.md)) |
 | `token` | The personal access token, when you pasted one. Readable by you only. Absent when Rev uses the GitHub CLI |
 | `inbox.json` | The items of the inbox: which are in it, marked later, when each was marked Done and at which commit |
@@ -24,6 +24,11 @@ Settings > About shows the folder in use.
 | `review/<id>.json` | What you marked as reviewed, one file per pull request, per commit page, and per local worktree and branch |
 | `drafts/` | Draft review comments, one file per pull request |
 | `threads/<id>.json` | The comments of a local review, one file per worktree. Beside it, while an agent listens, `<id>.json.agent` |
+| `agent/<owner>--<repo>--<number>.json`, `agent/local-<id>.json` | The conversation with the agent beside a pull request or a local repository: what was said, which proposals were accepted or dismissed. See [agent.md](agent.md) |
+| `agent/work/<owner>/<repo>/<number>` | The files of a pull request, for an external agent: a worktree of the copy Rev keeps |
+| `programs/claude-agent-acp/<version>/` | Claude Agent as Rev downloaded it, the two newest versions; `rev.json` in it is the command to run. See [agent.md](agent.md) |
+| `diagnostics/` | Only while `telemetry.diagnostics` is on: the session's lock, and the crash and hang reports, the newest 20. See [status-bar.md](status-bar.md) |
+| `telemetry/telemetry-<time>.json` | What Export of the telemetry panel wrote |
 | `ipc/` | The running application's process id, and requests from `rev review` waiting to be picked up |
 
 The files are JSON, written whole and replaced atomically.

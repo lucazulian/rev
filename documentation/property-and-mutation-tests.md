@@ -149,7 +149,13 @@ The application's own logic (`tests/test_app.c`):
 | Outbox | saved entries load back the same, in order, with their drafts; an `outbox.json` of any content is read without harm |
 | Diffs | in a real git repository, the hunks Rev reads turn the old text into the new one, line numbers are the lines' places, counts are the lines added and removed, and each hunk is a patch `git apply -R` accepts, as Revert uses it |
 | Syntax colors | any line of any file gets one known color for each byte, and nothing is written past the line |
+| The tabs of settings | any text is colored with one known color for each byte and nothing written past it, and checked without harm: text that is not JSON gets exactly one error, a warning names a line of the text |
 | GitHub's answers | an item's combined document of any content gives nothing or an item whose lists can be walked |
+| The agent's answers | any text, with pieces of proposal blocks in any order, is scanned without harm: no more proposals than there is room for, numbered from 1, each with a text, a first line before its last; a conversation file of any content is read without harm |
+
+The agent's layer (`tests/test_ai.c`): a path made of any parts that Rev Agent's tools accept
+has no `..` and no `.git` part, is not absolute, and cannot be read by git as an option or a
+revision.
 
 The framework's own tests are in `tests/test_prop.c` (`rev_tests prop_`).
 
@@ -238,6 +244,7 @@ Runs set `REV_PROP_SHRINK=0`, since a property that fails is enough to kill a mu
 | `src/base/base64.c` | all | `base64` | 92.8% of 249 mutants |
 | `src/app/store.c` | the inbox's groups (`list_has`, `rule_matches`, `item_pings`, `item_group`) | `inbox_` | 94.1% of 136 mutants |
 | `src/app/keymap.c` | all | `keymap_` | 85.0% of 267 mutants |
+| `src/app/agentpanel.c` | reading the agent's answers and writing what it is told (`agent_scan`, `attribute`, `number`, `find`, `agent_context`, `add_diff`) | `agent_` | 77.4% of 221 mutants |
 
 The first run on the inbox's groups scored 86.0%: nothing told the three pings apart, and no
 group had a second rule. Two tests were added for that. Eight survivors are left; most cannot
@@ -248,7 +255,14 @@ The first run on the keymap scored 68.2%: no test went through the pages and the
 read a file with parts that cannot be read, or looked at the messages. Tests were added for
 the three. Of the 40 survivors, most are lengths of messages and of buffers, the second
 initialisation of the default table, and the text of the default keymap beyond what reading it
-back shows. No other file has been run yet.
+back shows.
+
+The first run on the agent's panel scored 66.4%: no test had a review in the discussion, an
+attribute without quotes, a name that only ends like an attribute's, or a number too long to
+be a line. Tests were added for those, and a number of more than nine digits is now no line
+at all. Of the 50 survivors, most are the sizes at which the description, the discussion and
+the names are cut, and blank lines between the parts of what the agent is told. The rest of
+the file, the panel itself, is not covered by unit tests. No other file has been run yet.
 
 ## Limits
 

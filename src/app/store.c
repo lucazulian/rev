@@ -112,6 +112,9 @@ static JsonValue *read_json(Arena *arena, const char *path) {
 static void settings_defaults(Settings *s) {
     *s = (Settings){.own_pulls = true,
                     .own_issues = false,
+                    .download_agents = true,
+                    .status_bar = true,
+                    .telemetry = {.hang_ms = 2000, .status_bar = true},
                     .notifications = true,
                     .preview = true,
                     .theme = THEME_DARK};
@@ -155,6 +158,20 @@ static bool read_theme(const JsonValue *v, u8 *theme) {
 static void read_settings(const JsonValue *v, Settings *s) {
     s->own_pulls = json_bool(json_get(v, "own_pulls"), s->own_pulls);
     s->own_issues = json_bool(json_get(v, "own_issues"), s->own_issues);
+    s->download_agents = json_bool(json_get(v, "download_agents"), s->download_agents);
+    s->status_bar = json_bool(json_get(v, "status_bar"), s->status_bar);
+    // "telemetry": true, or { "metrics": true, "diagnostics": true, "hang_ms": 2000, ... }
+    const JsonValue *tel = json_get(v, "telemetry");
+    if (tel && tel->type == JSON_BOOL)
+        s->telemetry.metrics = s->telemetry.diagnostics = tel->boolean;
+    if (tel && tel->type == JSON_OBJECT) {
+        s->telemetry.metrics = json_bool(json_get(tel, "metrics"), s->telemetry.metrics);
+        s->telemetry.diagnostics =
+            json_bool(json_get(tel, "diagnostics"), s->telemetry.diagnostics);
+        s->telemetry.status_bar = json_bool(json_get(tel, "status_bar"), s->telemetry.status_bar);
+        i64 hang = json_int(json_get(tel, "hang_ms"), s->telemetry.hang_ms);
+        s->telemetry.hang_ms = hang <= 0 ? 0 : (u32)CLAMP(hang, 100, 600000);
+    }
     s->notifications = json_bool(json_get(v, "notifications"), s->notifications);
     if (!read_theme(json_get(v, "theme"), &s->theme))
         ui_toast("theme \"%.*s\" not found",
@@ -191,6 +208,8 @@ static void read_settings(const JsonValue *v, Settings *s) {
 // or from the settings file of an earlier version, which held both.
 static void read_state(const JsonValue *v, Settings *s) {
     s->preview = json_bool(json_get(v, "preview"), s->preview);
+    f64 width = json_num(json_get(v, "agent_width"), 0);
+    s->agent_width = width >= 200 && width <= 4000 ? (f32)width : 0;
     s->recent_count = s->large_ok_count = 0;
     JsonValue *recent = json_get(v, "recent");
     for (u32 i = 0; recent && i < recent->item_count && i < ARRAY_LEN(s->recent); i++)
@@ -201,6 +220,104 @@ static void read_state(const JsonValue *v, Settings *s) {
 }
 
 // The settings as the text of settings.json.
+// "command": ["program", "word"...] as words that end with NULL; NULL when it is not that.
+static char **words_of(const JsonValue *v) {
+    if (!v || v->type != JSON_ARRAY || !v->item_count || v->item_count > 64) return NULL;
+    char **out = calloc(v->item_count + 1, sizeof *out);
+    ASSERT(out);
+    for (u32 i = 0; i < v->item_count; i++) {
+        Str s = json_str(v->items[i], S(""));
+        if (v->items[i]->type != JSON_STRING || memchr(s.ptr ? s.ptr : "", 0, s.len) ||
+            (i == 0 && !s.len)) {
+            for (u32 k = 0; k < i; k++) free(out[k]);
+            free(out);
+            return NULL;
+        }
+        out[i] = strndup(s.ptr ? s.ptr : "", s.len);
+        ASSERT(out[i]);
+    }
+    return out;
+}
+
+// { "NAME": "value" } as NAME=value. A value "$OTHER" is taken from Rev's own environment,
+// so that a secret need not be written in the settings.
+static char **env_of(const JsonValue *v) {
+    u32 count = v && v->type == JSON_OBJECT ? MIN(v->member_count, 64) : 0;
+    char **out = calloc(count + 1, sizeof *out);
+    ASSERT(out);
+    u32 n = 0;
+    for (u32 i = 0; i < count; i++) {
+        Str key = v->members[i].key, value = json_str(v->members[i].value, S(""));
+        if (!key.len || memchr(key.ptr, '=', key.len) || memchr(key.ptr, 0, key.len) ||
+            memchr(value.ptr ? value.ptr : "", 0, value.len))
+            continue;
+        const char *text = str_cstr(g.frame, value);
+        if (text[0] == '$') text = getenv(text + 1);
+        if (!text) continue;
+        Str line = sfmt("%.*s=%s", STR_ARG(key), text);
+        out[n] = strndup(line.ptr, line.len);
+        ASSERT(out[n]);
+        n++;
+    }
+    return out;
+}
+
+static void agents_free(void) {
+    for (usize i = 0; i < g.agents.len; i++) {
+        AgentDef *d = &g.agents.items[i];
+        for (char **w = d->argv; w && *w; w++) free(*w);
+        for (char **w = d->env; w && *w; w++) free(*w);
+        free(d->argv);
+        free(d->env);
+    }
+    g.agents.len = 0;
+    free(g.agents_json);
+    g.agents_json = NULL;
+}
+
+// "ai" and "agents" of settings.json (v may be NULL: the defaults). Claude Agent is always
+// among the agents, as the program claude-agent-acp that Rev finds or downloads, unless an
+// entry has its name.
+static void read_agents(const JsonValue *v) {
+    ai_config_load(&g.ai, v ? json_get(v, "ai") : NULL);
+    agents_free();
+    const JsonValue *agents = v ? json_get(v, "agents") : NULL;
+    bool claude = false;
+    for (u32 i = 0; agents && agents->type == JSON_OBJECT && i < agents->member_count; i++) {
+        Str name = agents->members[i].key;
+        AgentDef d = {.argv = words_of(json_get(agents->members[i].value, "command"))};
+        if (!d.argv || !name.len) {
+            if (d.argv) {
+                for (char **w = d.argv; *w; w++) free(*w);
+                free(d.argv);
+            }
+            ui_toast("agents: \"%.*s\" needs a \"command\" that is a list of words",
+                     (int)MIN(name.len, 60), name.ptr);
+            continue;
+        }
+        d.env = env_of(json_get(agents->members[i].value, "env"));
+        copy_str(d.name, sizeof d.name, name);
+        claude |= strcmp(d.name, "Claude Agent") == 0;
+        array_push(&g.agents, d);
+    }
+    if (agents && agents->type == JSON_OBJECT && agents->member_count) {
+        ByteBuf text = {0};
+        JsonWriter w = json_writer(&text);
+        json_write_value(&w, agents);
+        array_push(&text, 0);
+        g.agents_json = (char *)text.items;
+    }
+    if (!claude) {
+        AgentDef d = {.name = "Claude Agent", .builtin = true};
+        d.argv = calloc(2, sizeof *d.argv);
+        d.env = calloc(1, sizeof *d.env);
+        ASSERT(d.argv && d.env);
+        d.argv[0] = strdup("claude-agent-acp");
+        ASSERT(d.argv[0]);
+        array_push(&g.agents, d);
+    }
+}
+
 static void write_settings(ByteBuf *out, const Settings *s, const char *comment) {
     array_append(out, (const u8 *)comment, strlen(comment));
     JsonWriter w = json_writer_pretty(out, 4);
@@ -243,6 +360,34 @@ static void write_settings(ByteBuf *out, const Settings *s, const char *comment)
         json_end_object(&w);
     }
     json_end_array(&w);
+    // The agent. In the defaults, the "ai" of a file that has none and no agent.
+    bool defaults = s != &g.settings;
+    AiConfig standard = {0};
+    if (defaults) ai_config_default(&standard);
+    json_key(&w, "ai");
+    json_begin_object(&w);
+    ai_config_write(&w, defaults ? &standard : &g.ai);
+    json_end_object(&w);
+    wbool(&w, "download_agents", s->download_agents);
+    wbool(&w, "status_bar", s->status_bar);
+    json_key(&w, "telemetry");
+    json_begin_object(&w);
+    wbool(&w, "metrics", s->telemetry.metrics);
+    wbool(&w, "diagnostics", s->telemetry.diagnostics);
+    json_key(&w, "hang_ms");
+    json_write_int(&w, s->telemetry.hang_ms);
+    wbool(&w, "status_bar", s->telemetry.status_bar);
+    json_end_object(&w);
+    json_key(&w, "agents");
+    Str error;
+    const JsonValue *agents =
+        !defaults && g.agents_json ? json_parse(g.frame, CS(g.agents_json), &error) : NULL;
+    if (agents) {
+        json_write_value(&w, agents);
+    } else {
+        json_begin_object(&w);
+        json_end_object(&w);
+    }
     json_end_object(&w);
     array_push(out, '\n');
 }
@@ -280,9 +425,12 @@ void settings_load(void) {
         old_place = true;
     }
     Str text, error = {0};
+    bool agents_read = false;
     if (os_read_file(a, path, &text)) {
         JsonValue *v = json_parse(a, text, &error);
         if (v && v->type == JSON_OBJECT) {
+            read_agents(v);
+            agents_read = true;
             read_settings(v, &g.settings);
             if (old_place) read_state(v, &g.settings);
         } else if (v) {
@@ -291,6 +439,7 @@ void settings_load(void) {
             ui_toast("settings.json: %.*s", (int)MIN(error.len, 160), error.ptr);
         }
     }
+    if (!agents_read) read_agents(NULL);
     if (!old_place) {
         JsonValue *state = read_json(a, store_path("state.json"));
         if (state && state->type == JSON_OBJECT) read_state(state, &g.settings);
@@ -321,6 +470,8 @@ void settings_save(void) {
     JsonWriter w = json_writer_pretty(&out, 2);
     json_begin_object(&w);
     wbool(&w, "preview", s->preview);
+    json_key(&w, "agent_width");
+    json_write_int(&w, (i64)s->agent_width);
     json_key(&w, "recent");
     json_begin_array(&w);
     for (u32 i = 0; i < s->recent_count; i++) json_write_str(&w, str_from_cstr(s->recent[i]));

@@ -32,6 +32,8 @@ In every page, Cmd is Command on macOS and Control on Linux.
 | [Reviews](reviews.md) | Draft comments, suggestions, submitting a review, drafts whose line is gone |
 | [Repositories](repositories.md) | A repository's page: README, files, commits, pull requests, issues; the copies Rev keeps |
 | [Files, commits and search](files-and-search.md) | The file browser, blame, history, commits, searching all files |
+| [The agent's panel](agent.md) | A conversation with a model or an external agent beside the changes: questions, explanations, a review whose comments you accept, discuss or dismiss |
+| [Status bar, performance and telemetry](status-bar.md) | The meters at the bottom, the performance panel, what Rev measures about itself, crash and hang reports |
 | [Sync and the outbox](sync.md) | What is fetched and when, sending in the background, retries, failures |
 
 ## Local repositories
@@ -39,7 +41,7 @@ In every page, Cmd is Command on macOS and Control on Linux.
 | Page | What it covers |
 | --- | --- |
 | [Local review](local-review.md) | Reviewing a branch or uncommitted work: the base, comments, editing, reverting |
-| [Agents](agents.md) | Connecting a coding agent, `rev agent`, review requests |
+| [Agents](agents.md) | Connecting a coding agent that changes the code, `rev agent`, review requests |
 
 ## Working on Rev
 

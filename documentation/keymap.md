@@ -70,13 +70,13 @@ The names are those of Open Default Keymap. Without a context: `new-tab`,
 `forward`, `tab-1` to `tab-9`, `open-settings`, `refresh`, `search-in-repository`, `quit`,
 `toggle-shortcut-hints`, `go-to-section`, `next-row`, `previous-row`, `cursor-to-top`,
 `cursor-to-middle`, `cursor-to-bottom`, `half-page-down`, `half-page-up`, `switch-pane`,
-`open`, `open-in-new-tab`.
+`toggle-agent`, `open`, `open-in-new-tab`.
 
 | Context | Actions |
 | --- | --- |
 | `inbox` | `toggle-preview`, `open-changes`, `done`, `later`, `item-menu`, `filter-by-repository` |
 | `pull` | `discussion`, `changes`, `commits`, `next-activity`, `previous-activity`, `write-comment`, `done`, `later`, `merge`, `reply-to-thread`, `resolve-thread`, `item-menu` |
-| `diff` | `show-unreviewed`, `show-reviewed`, `show-all`, `toggle-unchanged-lines`, `toggle-reviewed`, `comment-on-line`, `resolve-thread`, `edit-or-suggest`, `next-thread`, `previous-thread`, `review` |
+| `diff` | `show-unreviewed`, `show-reviewed`, `show-all`, `toggle-unchanged-lines`, `toggle-reviewed`, `comment-on-line`, `resolve-thread`, `edit-or-suggest`, `explain-with-agent`, `ask-agent`, `next-thread`, `previous-thread`, `review` |
 | `files` | `toggle-blame`, `file-history` |
 | `field` | `send`, `preview-markdown`, `save` |
 

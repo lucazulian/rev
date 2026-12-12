@@ -24,13 +24,18 @@ bool gh_call(Arena *arena, const char *method, Str url, Str body, Str *out, int 
     Str err = S("");
     if (status) *status = 0;
     if (out) *out = S("");
-    if (!hosting_send(arena, &c, &req, &res, &err)) {
+    u64 began = tel_now();
+    bool sent = hosting_send(arena, &c, &req, &res, &err);
+    tel_record_since(TEL_GITHUB, "request", began);
+    if (!sent) {
+        tel_count(TEL_GITHUB, "requests without an answer", 1);
         if (error) *error = err.len ? err : S("no answer");
         return false;
     }
     if (status) *status = res.status;
     if (out) *out = res.body;
     if (res.status < 200 || res.status > 299) {
+        tel_count(TEL_GITHUB, "requests refused", 1);
         if (error) *error = hosting_error_message(arena, res.status, res.body, c.token);
         return false;
     }

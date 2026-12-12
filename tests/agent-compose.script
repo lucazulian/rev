@@ -1,0 +1,24 @@
+# The agent asked from the field of a new comment on a line: a question written there, then a
+# review of the line.
+wait idle
+wait 1500
+wait idle
+move 500 437
+click 293 437
+wait 300
+text Why five?
+wait 200
+# Ask agent, which is where Explain is while the field is empty
+click 531 542
+wait 2500
+wait idle
+move 500 437
+click 293 437
+wait 300
+shot $OUT/agent-compose.bmp
+# Review, the last of the buttons under the field
+click 601 542
+wait 2500
+wait idle
+shot $OUT/agent-compose-review.bmp
+quit

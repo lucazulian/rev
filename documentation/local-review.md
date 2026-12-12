@@ -65,6 +65,15 @@ thread is resolved.
 
 A coding agent can read these comments and answer them: see [agents.md](agents.md).
 
+### The agent's panel
+
+**Agent**, at the top right, or Shift A, opens [the agent's panel](agent.md): a conversation
+with a model about these changes. A comment it proposes and you accept becomes a comment of
+this review, signed "you". The field of a new comment also has **Explain** (or **Ask agent**,
+once you wrote a question there) and **Review**, which send its lines to the agent instead of
+adding a comment. It is not the coding agent of **Connect agent**, which changes the
+code: see [agents.md](agents.md).
+
 ### Commits
 
 The Commits section lists the last 300 commits of the branch. Enter opens one's diff. Comments

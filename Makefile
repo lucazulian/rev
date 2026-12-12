@@ -8,6 +8,8 @@
 #                   is touched, and no account is needed
 #   make unit       unit tests and property tests under ASan/UBSan: the layers and the
 #                   application's own logic (tests/test_*.c); no display needed
+#   make headless   the layers under the application and their tests, with no window and
+#                   no SDL3, FreeType or HarfBuzz: what builds on Linux (WERROR=ON)
 #   make test       make unit, then the application driven by scripts under ASan/UBSan, and
 #                   what it did checked: the command line, the inbox, a review sent, a local
 #                   review, the agent's commands (needs a display)
@@ -29,7 +31,7 @@ PORT ?= 8765
 SANITIZE := address,undefined
 APP_SOURCES := $(wildcard src/app/*.c src/app/*.h tests/*.c tests/*.h)
 
-.PHONY: all debug sanopt release run demo unit test properties mutate screenshots app install format format-check werror check clean
+.PHONY: all debug sanopt release run demo unit headless test properties mutate screenshots app install format format-check werror check clean
 
 all: debug
 
@@ -68,6 +70,15 @@ sanopt: build/sanopt/build.ninja
 unit: debug
 	build/debug/rev_tests $(FILTER)
 	python3 tools/mutate.py --self-test
+
+# The layers under the application and their tests, without SDL3, FreeType or HarfBuzz: what
+# a machine with no window can build and run. WERROR=ON makes warnings errors.
+WERROR ?= OFF
+headless:
+	cmake -S . -B build/headless -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DREV_APP=OFF \
+		-DREV_SANITIZE=$(SANITIZE) $(if $(filter ON,$(WERROR)),-DCMAKE_C_FLAGS=-Werror)
+	cmake --build build/headless
+	build/headless/rev_tests $(FILTER)
 
 test: unit
 	@REV_TEST_PORT=$(PORT) tests/smoke.sh build/debug/rev build/test

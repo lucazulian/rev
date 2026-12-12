@@ -27,6 +27,7 @@ Everything goes through the Makefile, a thin wrapper around CMake.
 | --- | --- |
 | `make` | Debug build with ASan + UBSan in `build/debug`; refreshes `compile_commands.json` |
 | `make unit` | Unit tests and property tests under ASan/UBSan (`build/debug/rev_tests`), then the mutation tool's own tests. No display needed. `FILTER=word` runs only the tests whose name contains it |
+| `make headless` | The layers and their tests without the application (`-DREV_APP=OFF`), in `build/headless`: no SDL3, FreeType or HarfBuzz. `WERROR=ON` makes warnings errors. What the Linux jobs on GitHub run |
 | `make test` | `make unit`, then drives the application with scripts under ASan/UBSan and checks what it did (`tests/smoke.sh`). Needs a display |
 | `make properties` | Every property test with `PROP_SCALE` times its cases (default 20), on `build/sanopt` |
 | `make mutate SRC=... FILTER=...` | Mutation testing of a source file against the tests matching `FILTER` (`tools/mutate.py`) |
@@ -50,7 +51,7 @@ Everything goes through the Makefile, a thin wrapper around CMake.
 3. `make test`, and it ends with `smoke: ok`. It needs a window server; on a machine without
    one, run `make unit`, which needs none, and say that the scripted part could not run.
 4. A behaviour a person can see has a check: a step in `tests/github.script` or
-   `tests/local.script` and a `check` line in `tests/smoke.sh` (see Recipes). When that is not
+   `tests/review.script` and a `check` line in `tests/smoke.sh` (see Recipes). When that is not
    practical, drive it by hand with a script and look at the picture (see Tests).
 5. The feature's page in `documentation/` says what the code now does, Limits included.
 
@@ -68,8 +69,10 @@ not to hide.
 | `src/net` | HTTP, spawning programs, the GitHub requests (`hosting_github.c`) |
 | `src/text` | Line and word diff, Markdown |
 | `src/workspace` | Running git and parsing its output, the store of reviewed changes |
+| `src/ai` | The agent without a window: models (`provider.c`), Rev Agent (`agent.c`) and its read-only tools (`tools.c`), external agents (`acp.c`, `mcp.c`), rules files (`rules.c`), finding or downloading Claude Agent (`install.c`) |
+| `src/telemetry` | What Rev measures about itself, without a window: series and events (`telemetry.c`), crash and hang reports (`diagnostics.c`), the shares of the processor (`cpu.c`) and of the memory (`memory.c`) |
 | `assets`, `icons` | The logo; SVG icons embedded by the build |
-| `tests` | Unit and property tests (`test_*.c`, `prop.c`), the stand-ins for GitHub, the fixture, the scripts and `smoke.sh` |
+| `tests` | Unit and property tests (`test_*.c`, `prop.c`), the stand-ins for GitHub, for a model (`fake_model.c`) and for an external agent (`fake_acp.c`), the fixture, the scripts and `smoke.sh` |
 | `tools` | `mutate.py`, the mutation testing tool |
 | `documentation` | One page per feature |
 | `cmake` | `version.cmake`: writes `version.h` (channel, commit) into the build folder at every build |
@@ -96,8 +99,10 @@ Everything outside `src/app` is a layer under the application (see "Do not edit"
 | `diffview.c` | The diff view used by pull requests, commits and local reviews |
 | `files.c` | Files, blame, commits, search, a repository's page, a local repository's page |
 | `keymap.c` | The keys as named actions with their defaults, `keymap.json`, the key shown for an action |
-| `config.c` | `settings.json` and `keymap.json` in a tab, the defaults beside them, reading them again when they change |
+| `config.c` | `settings.json` and `keymap.json` in a tab, as code: the colors of JSON, the check of the text as it is typed; the defaults beside them, reading them again when they change |
 | `launcher.c` | The launcher, Go to, the sync panel, the base chooser, the connection page, settings |
+| `agentpanel.c` | The agent's panel beside a pull request or a local review: the conversation with a model or an external agent, the comments it proposes (accepted, discussed, dismissed), an external agent's model and options, the figures of the conversation, the panel's width, what is kept on disk |
+| `statusbar.c` | The status bar at the bottom: the meters of frames, processor and memory, the performance panel, the telemetry panel; what the main loop reports to `src/telemetry` |
 | `menus.c` | The menu bar of macOS: the table of items, which are grey, what choosing one does |
 | `cli.c` | `rev review`, `rev open`, `rev agent`, the hand-over to a running Rev, Install CLI, the icon as PNG |
 
@@ -106,7 +111,8 @@ Everything outside `src/app` is a layer under the application (see "Do not edit"
 The CMake targets state the graph; a module includes only what is below it:
 
 ```
-rev_base <- rev_os <- rev_core (net, text, workspace)
+rev_base <- rev_os <- rev_core (net, text, workspace) <- rev_ai (ai)
+rev_os <- rev_telemetry (telemetry)
 rev_os + SDL3 <- rev_window
 rev_base + FreeType/HarfBuzz/Metal or GL <- rev_gfx
 everything <- rev (src/app)
@@ -144,6 +150,15 @@ Breaking one of these is a design error, not a style issue.
   is declared where its button is (`ui_button`, `ui_tab`, `ui_hint`), so that `/` shows it.
 - **Input from outside is hostile**: GitHub's answers, git's output, the threads file an agent
   writes. Parsers return failure or skip what they cannot read; they never assert on it.
+- **The agent of the panel only reads.** Its tools (`src/ai/tools.c`) list, read and search;
+  none writes a file or runs a command, and an external agent's writes and commands are
+  refused. What it proposes becomes a comment only when the person accepts it, and then as a
+  draft or a local comment: it reaches GitHub through the review and the outbox like any
+  other. The key of a model is read from the environment and never written anywhere.
+- **Rev downloads one thing, and checks it.** `src/ai/install.c` fetches `claude-agent-acp`
+  when the person chooses Claude Agent and allows it (`download_agents`): over HTTPS, checked
+  against the SHA-256 its release lists before it runs. No test downloads anything. Do not
+  add another download without the same checks.
 - **Local review never changes the repository by itself.** Marking reviewed stages nothing.
   Only Revert and Save (of the built-in editor) write to the worktree, each on an explicit
   action.
@@ -314,7 +329,7 @@ margin and shadow of an application icon (the Dock, `make app`).
 `tests/test_app.c` (the application) or the file of its layer; `tests/test_*.c` is globbed.
 Add the property to the table in `documentation/property-and-mutation-tests.md`.
 
-**A test check.** Steps in `tests/github.script` or `tests/local.script`, then in
+**A test check.** Steps in `tests/github.script` or `tests/review.script`, then in
 `tests/smoke.sh` a line `check "what is true" <command>`; the command succeeds when it holds.
 Add the row to the table in `documentation/testing.md`.
 
@@ -329,8 +344,9 @@ change both.
 
 ## Do not edit
 
-- `src/base`, `src/platform`, `src/gfx`, `src/net`, `src/text`, `src/workspace`: the layers
-  under the application. They are general and hold more than Rev uses; some have unit tests
+- `src/base`, `src/platform`, `src/gfx`, `src/net`, `src/text`, `src/workspace`, `src/ai`,
+  `src/telemetry`: the
+  layers under the application. They are general and hold more than Rev uses; some have unit tests
   (see [documentation/testing.md](documentation/testing.md)), some none. Fix a bug there only
   when Rev cannot work around it, with the smallest change and a test, and say so in your
   report.
@@ -359,7 +375,8 @@ change both.
 The one secret Rev handles is the GitHub token.
 
 - Never write a real token into a file, a script, a test or a log. Tests use a placeholder
-  (`ghp_testtoken`) against the stand-in.
+  (`ghp_testtoken`) against the stand-in. The same holds for the key of a model: tests use
+  `test-key` against `tests/fake_model.c`, and never ask a real service.
 - The token reaches git through the environment (`GIT_CONFIG_*`, set in `sync.c`), never the
   command line, and reaches GitHub only over HTTPS (`hosting_token_allowed`). Keep both.
 - Never print the token, and never put it in an error shown to the person.
@@ -375,7 +392,10 @@ The one secret Rev handles is the GitHub token.
 - Never commit `build/`, `compile_commands.json`, or anything from a data folder.
 - No force push without being asked.
 - `.github/workflows/ci.yml` runs on GitHub for every pull request and push to `main`:
-  `make werror`, `make unit`, `make test`, the release build, the bundle and the OpenGL renderer on macOS,
-  and `make format-check`. There `make test` may fail without failing the run, since it
-  depends on the runner's window server: `make check` on a machine with a display is still
-  the gate. The workflow has never run.
+  `make headless` on Linux with clang and with gcc, and on macOS `make werror`, `make unit`,
+  `make test`, the release build, the bundle and the OpenGL renderer; `make format-check`;
+  every night, `make properties`. A failure of `make test` fails the run. `make check` on a
+  machine with a display is still what to run before pushing.
+- A global gitignore can hide a new file from git (a rule `local.*` once kept a test script
+  out of the repository, and the run on GitHub failed for it): after adding a file, check
+  that `git status` shows it.

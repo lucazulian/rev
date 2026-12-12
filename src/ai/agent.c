@@ -1,0 +1,980 @@
+#include "ai/agent.h"
+
+#include "ai/rules.h"
+
+#include "base/utf8.h"
+#include "platform/os.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#define MAX_RETRIES 3
+
+typedef struct Pending {
+    char *id, *name;
+    ToolRun *run;      // a built-in tool
+    McpServer *server; // or one of a server
+    u64 call;
+    bool done, is_error;
+    bool waiting; // for the person's yes before it starts
+    char *input;  // its input, kept while it waits
+    char *result;
+} Pending;
+
+// A tool of a server under the name the model knows it by.
+typedef struct Offered {
+    char name[65];
+    McpServer *server;
+    u32 tool;
+} Offered;
+
+typedef enum Phase { IDLE, ASKING, TOOLS, BACKOFF } Phase;
+
+struct AiAgent {
+    const AiConfig *config;
+    const ToolEnv *env;
+    void (*wake)(void *user);
+    void *user;
+    AiConversation conversation;
+    Transcript transcript;
+    Phase phase;
+    ModelCall *call;
+    usize answer_note; // where this request's text began, to take it back on a retry
+    usize answer_len;
+    bool answer_open;
+    u32 steps, retries;
+    u64 retry_at_ns;
+    Array(Pending) pending;
+    McpServer **servers;
+    u32 server_count;
+    Array(Offered) offered;
+    u64 input_tokens, output_tokens;
+    u64 cache_read, cache_write, context;
+    f64 last_rate;
+    bool last_estimated;
+    MessageQueue queue;
+    bool failed; // the turn said an error: what waits is held
+    AiQuestion question;
+    u64 questions;
+    usize question_for; // the pending call it is about
+    char rules[40];     // the rules file the last request quoted; "" for none
+};
+
+// --- the transcript -------------------------------------------------------------------------
+
+Note *transcript_add(Transcript *t, NoteKind kind, Str text) {
+    Note n = {.kind = kind};
+    array_append(&n.text, (const u8 *)text.ptr, text.len);
+    array_push(&t->notes, n);
+    t->revision++;
+    return &array_last(&t->notes);
+}
+
+void transcript_remove(Transcript *t, usize i) {
+    if (i >= t->notes.len) return;
+    note_free(&t->notes.items[i]); // mutate: ignore (without it, a leak no test here sees)
+    array_remove(&t->notes, i);
+    t->revision++;
+}
+
+#define CHANGE_PREFIX "change:"
+
+bool note_is_change(const Note *n) {
+    return n->kind == NOTE_INFO && !strncmp(n->id, CHANGE_PREFIX, sizeof CHANGE_PREFIX - 1);
+}
+
+bool transcript_last_change(const Transcript *t, Str *what, Str *before) {
+    if (!t->notes.len || !note_is_change(&array_last(&t->notes))) return false;
+    const Note *n = &array_last(&t->notes);
+    *what = str_from_cstr(n->id + sizeof CHANGE_PREFIX - 1);
+    *before = (Str){(const char *)n->detail.items, n->detail.len};
+    return true;
+}
+
+void transcript_change(Transcript *t, const char *what, Str before, Str now, Str text) {
+    if (!t->notes.len || str_eq(before, now)) return;
+    Str last_what, first;
+    if (transcript_last_change(t, &last_what, &first) && str_eq(last_what, str_from_cstr(what))) {
+        if (str_eq(first, now)) {
+            transcript_remove(t, t->notes.len - 1);
+            return;
+        }
+        Note *n = &array_last(&t->notes);
+        array_clear(&n->text);
+        array_append(&n->text, (const u8 *)text.ptr, text.len);
+        t->revision++;
+        return;
+    }
+    Note *n = transcript_add(t, NOTE_INFO, text);
+    snprintf(n->id, sizeof n->id, CHANGE_PREFIX "%s", what);
+    array_append(&n->detail, (const u8 *)before.ptr, before.len);
+}
+
+void transcript_append(Transcript *t, NoteKind kind, Str text) {
+    if (!t->notes.len || array_last(&t->notes).kind != kind) {
+        transcript_add(t, kind, text);
+        return;
+    }
+    array_append(&array_last(&t->notes).text, (const u8 *)text.ptr, text.len);
+    t->revision++;
+}
+
+usize transcript_memory(const Transcript *t) {
+    usize n = sizeof *t + t->notes.cap * sizeof *t->notes.items;
+    for (usize i = 0; i < t->notes.len; i++)
+        n += t->notes.items[i].text.cap + t->notes.items[i].detail.cap;
+    return n;
+}
+
+Note *transcript_find(Transcript *t, Str id) {
+    // A note keeps the start of a longer id: looked for as it was kept.
+    id = str_sub(id, 0, MIN(id.len, sizeof t->notes.items[0].id - 1));
+    for (usize i = t->notes.len; i-- > 0;)
+        if (t->notes.items[i].kind == NOTE_TOOL && str_eq(str_from_cstr(t->notes.items[i].id), id))
+            return &t->notes.items[i];
+    return NULL;
+}
+
+void note_free(Note *n) {
+    array_free(&n->text);
+    array_free(&n->detail);
+}
+
+void transcript_clear(Transcript *t) {
+    for (usize i = 0; i < t->notes.len; i++) note_free(&t->notes.items[i]);
+    array_free(&t->notes);
+    t->revision++;
+}
+
+// A note's text without the line breaks and spaces it ends with, as the panel shows it.
+static Str note_text(const Note *n) {
+    Str s = {(const char *)n->text.items, n->text.len};
+    while (s.len && (s.ptr[s.len - 1] == '\n' || s.ptr[s.len - 1] == ' ')) s.len--;
+    return s;
+}
+
+// What goes between two notes, as the panel spaces them.
+static const char *note_gap(const Note *before, const Note *after) {
+    return before->kind == NOTE_TOOL && after->kind == NOTE_TOOL ? "\n" : "\n\n";
+}
+
+static usize on_boundary(Str s, usize at) {
+    at = MIN(at, s.len);
+    while (at > 0 && at < s.len && !utf8_is_boundary((u8)s.ptr[at])) at--;
+    return at;
+}
+
+Str transcript_text(const Transcript *t, Arena *arena, TranscriptPoint from, TranscriptPoint to) {
+    if (!t->notes.len) return S("");
+    if (to.note < from.note || (to.note == from.note && to.offset < from.offset)) {
+        TranscriptPoint swap = from;
+        from = to;
+        to = swap;
+    }
+    u32 last = (u32)t->notes.len - 1;
+    if (from.note > last) return S("");
+    if (to.note > last) to = (TranscriptPoint){last, UINT32_MAX};
+    ByteBuf out = {0};
+    for (u32 i = from.note; i <= to.note; i++) {
+        const Note *n = &t->notes.items[i];
+        if (i > from.note) {
+            const char *gap = note_gap(&t->notes.items[i - 1], n);
+            array_append(&out, (const u8 *)gap, strlen(gap));
+        }
+        Str text = note_text(n);
+        usize a = i == from.note ? on_boundary(text, from.offset) : 0;
+        usize z = i == to.note ? on_boundary(text, to.offset) : text.len;
+        if (z > a) array_append(&out, (const u8 *)text.ptr + a, z - a);
+    }
+    Str result = str_dup(arena, (Str){(const char *)out.items, out.len});
+    array_free(&out);
+    return result;
+}
+
+static void put_str(ByteBuf *out, Str s) {
+    array_append(out, (const u8 *)s.ptr, s.len);
+}
+
+static void put_cstr(ByteBuf *out, const char *s) {
+    array_append(out, (const u8 *)s, strlen(s));
+}
+
+Str transcript_markdown(const Transcript *t, Arena *arena) {
+    ByteBuf out = {0};
+    const Note *before = NULL;
+    for (usize i = 0; i < t->notes.len; i++) {
+        const Note *n = &t->notes.items[i];
+        Str text = note_text(n);
+        if (n->kind == NOTE_USER || !before || before->kind == NOTE_USER) {
+            if (before) put_cstr(&out, "\n\n");
+            put_cstr(&out, n->kind == NOTE_USER ? "## You\n\n" : "## Agent\n\n");
+        } else {
+            put_cstr(&out, note_gap(before, n));
+        }
+        switch (n->kind) {
+        case NOTE_TOOL:
+            put_cstr(&out, "- ");
+            put_str(&out, text);
+            if (n->status == NOTE_FAILED) put_cstr(&out, " (failed)");
+            if (n->detail.len) {
+                // Under the item, apart from the list.
+                put_cstr(&out, "\n\n");
+                put_str(&out, (Str){(const char *)n->detail.items, n->detail.len});
+                put_cstr(&out, "\n");
+            }
+            break;
+        case NOTE_THOUGHT:
+            // Each line quoted, so that the thought stays apart from the answer.
+            for (usize at = 0; at <= text.len;) {
+                usize eol = at;
+                while (eol < text.len && text.ptr[eol] != '\n') eol++;
+                put_cstr(&out, at ? "\n> " : "> ");
+                put_str(&out, str_sub(text, at, eol));
+                at = eol + 1;
+            }
+            break;
+        case NOTE_ERROR:
+            put_cstr(&out, "**Error:** ");
+            put_str(&out, text);
+            break;
+        default:
+            put_str(&out, text);
+            break;
+        }
+        before = n;
+    }
+    if (out.len) put_cstr(&out, "\n");
+    Str result = str_dup(arena, (Str){(const char *)out.items, out.len});
+    array_free(&out);
+    return result;
+}
+
+static char *dup_str(Str s) {
+    char *out = malloc(s.len + 1);
+    ASSERT(out);
+    if (s.len) memcpy(out, s.ptr, s.len);
+    out[s.len] = 0;
+    return out;
+}
+
+// --- the messages waiting ---------------------------------------------------------------------
+
+static Str own_str(Str s) {
+    return (Str){dup_str(s), s.len};
+}
+
+bool queue_push(MessageQueue *q, Str text, Str shown, const AiImage *images, u32 count) {
+    if (q->items.len >= QUEUE_MAX) return false;
+    Queued m = {.text = own_str(text), .shown = own_str(shown.len ? shown : text)};
+    if (count) {
+        m.images = calloc(count, sizeof *m.images);
+        ASSERT(m.images);
+        for (u32 i = 0; i < count; i++)
+            m.images[i] =
+                (AiImage){dup_str(str_from_cstr(images[i].mime)), own_str(images[i].data)};
+        m.image_count = count;
+    }
+    array_push(&q->items, m);
+    q->revision++;
+    return true;
+}
+
+void queued_free(Queued *m) {
+    for (u32 i = 0; i < m->image_count; i++) {
+        free((char *)m->images[i].mime);
+        free((char *)m->images[i].data.ptr);
+    }
+    free(m->images);
+    free((char *)m->text.ptr);
+    free((char *)m->shown.ptr);
+    *m = (Queued){0};
+}
+
+bool queue_pop(MessageQueue *q, Queued *out) {
+    if (!q->items.len) return false;
+    *out = q->items.items[0];
+    array_remove(&q->items, 0);
+    q->revision++;
+    if (!q->items.len) q->held = false;
+    return true;
+}
+
+bool queue_remove(MessageQueue *q, u32 index) {
+    if (index >= q->items.len) return false;
+    queued_free(&q->items.items[index]);
+    array_remove(&q->items, index);
+    q->revision++;
+    if (!q->items.len) q->held = false;
+    return true;
+}
+
+bool queue_move_first(MessageQueue *q, u32 index) {
+    if (index >= q->items.len) return false;
+    Queued m = q->items.items[index];
+    memmove(&q->items.items[1], &q->items.items[0], index * sizeof m);
+    q->items.items[0] = m;
+    q->revision++;
+    return true;
+}
+
+void queue_clear(MessageQueue *q) {
+    for (usize i = 0; i < q->items.len; i++) queued_free(&q->items.items[i]);
+    array_free(&q->items);
+    q->held = false;
+    q->revision++;
+}
+
+void queue_hold(MessageQueue *q, bool held) {
+    held = held && q->items.len;
+    if (q->held == held) return;
+    q->held = held;
+    q->revision++;
+}
+
+// --- the loop ---------------------------------------------------------------------------------
+
+AiAgent *ai_agent_new(const AiConfig *config, const ToolEnv *env, void (*wake)(void *user),
+                      void *user) {
+    AiAgent *a = calloc(1, sizeof *a);
+    ASSERT(a);
+    a->config = config;
+    a->env = env;
+    a->wake = wake;
+    a->user = user;
+    return a;
+}
+
+static void pending_clear(AiAgent *a) {
+    for (usize i = 0; i < a->pending.len; i++) {
+        Pending *p = &a->pending.items[i];
+        tool_free(p->run);
+        free(p->id);
+        free(p->name);
+        free(p->input);
+        free(p->result);
+    }
+    array_clear(&a->pending);
+    a->question.request = 0;
+}
+
+void ai_agent_free(AiAgent *a) {
+    if (!a) return;
+    model_call_free(a->call);
+    pending_clear(a);
+    array_free(&a->pending);
+    array_free(&a->offered);
+    ai_conversation_free(&a->conversation);
+    transcript_clear(&a->transcript);
+    queue_clear(&a->queue);
+    free(a);
+}
+
+void ai_agent_restore(AiAgent *a, AiConversation *conversation, Transcript *transcript,
+                      MessageQueue *queue) {
+    ASSERT(a->phase == IDLE);
+    ai_conversation_free(&a->conversation);
+    a->conversation = *conversation;
+    *conversation = (AiConversation){0};
+    transcript_clear(&a->transcript);
+    a->transcript = *transcript;
+    *transcript = (Transcript){0};
+    a->transcript.revision++;
+    queue_clear(&a->queue);
+    a->queue = *queue;
+    *queue = (MessageQueue){0};
+    queue_hold(&a->queue, true);
+    a->queue.revision++;
+}
+
+static void sanitize(char *out, usize cap, const char *in) {
+    usize n = 0;
+    for (; *in && n + 1 < cap; in++) {
+        char c = *in;
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c == '_' || c == '-';
+        out[n++] = ok ? c : '_';
+    }
+    out[n] = 0;
+}
+
+void ai_agent_set_mcp(AiAgent *a, McpServer **servers, u32 count) {
+    a->servers = servers;
+    a->server_count = count;
+}
+
+// The servers' tools as of now: one that has just started offers its own
+// from the next request on.
+static void offer_tools(AiAgent *a) {
+    array_clear(&a->offered);
+    for (u32 s = 0; s < a->server_count; s++) {
+        for (u32 t = 0; t < mcp_tool_count(a->servers[s]); t++) {
+            Offered o = {.server = a->servers[s], .tool = t};
+            char server[24], tool[48];
+            sanitize(server, sizeof server, mcp_name(a->servers[s]));
+            sanitize(tool, sizeof tool, mcp_tool(a->servers[s], t)->name);
+            snprintf(o.name, sizeof o.name, "%s__%s", server, tool);
+            bool taken = tools_is_builtin(str_from_cstr(o.name));
+            for (usize i = 0; i < a->offered.len && !taken; i++)
+                taken = !strcmp(a->offered.items[i].name, o.name);
+            if (!taken && a->offered.len < 512) array_push(&a->offered, o);
+        }
+    }
+}
+
+static void on_text(void *user, Str delta) {
+    AiAgent *a = user;
+    if (!a->answer_open) {
+        // Each request's text is a note of its own, so tool lines stay in order.
+        transcript_add(&a->transcript, NOTE_ASSISTANT, S(""));
+        a->answer_open = true;
+    }
+    transcript_append(&a->transcript, NOTE_ASSISTANT, delta);
+}
+
+static void ask(AiAgent *a) {
+    ArenaMark scratch = scratch_begin(NULL);
+    offer_tools(a);
+    u32 builtin_total;
+    tools_builtin(&builtin_total);
+    AiTool *tools = arena_alloc_n(scratch.arena, AiTool, builtin_total + a->offered.len);
+    u32 builtin_count = tools_offered(a->env, tools, builtin_total);
+    u32 n = builtin_count + (u32)a->offered.len;
+    for (usize i = 0; i < a->offered.len; i++) {
+        const McpTool *t = mcp_tool(a->offered.items[i].server, a->offered.items[i].tool);
+        tools[builtin_count + i] =
+            (AiTool){str_from_cstr(a->offered.items[i].name),
+                     str_fmt(scratch.arena, "[from the %s server] %s",
+                             mcp_name(a->offered.items[i].server), t->description),
+                     str_from_cstr(t->schema)};
+    }
+    // Rev's agent reads and answers: it has no tool that changes a file or runs a command.
+    Str system = str_fmt(
+        scratch.arena,
+        "You are the review agent built into Rev, an application for reviewing pull requests "
+        "and local changes, working with a person on the repository in %s. Paths are relative "
+        "to its top. You can only read: list_files, read_file and search show the files as "
+        "they are after the changes being reviewed. Read what you need before you answer, "
+        "name files and lines as path:line, and say plainly when you are not sure.%s%s",
+        a->env->root, a->env->brief ? "\n\n" : "", a->env->brief ? a->env->brief : "");
+    // Read again for every request: an edit to the file counts from the next one.
+    ProjectRules rules = {0};
+    if (a->env->rules) rules_read(a->env->root, scratch.arena, &rules);
+    snprintf(a->rules, sizeof a->rules, "%s", rules.name ? rules.name : "");
+    system = str_concat(scratch.arena, system, rules_prompt(scratch.arena, &rules));
+    AiRequest r = {.config = a->config,
+                   .model = a->config->model,
+                   .system = system,
+                   .conversation = &a->conversation,
+                   .tools = tools,
+                   .tool_count = n,
+                   .max_tokens = a->config->max_tokens};
+    model_call_free(a->call);
+    a->call = model_call_start(&r, a->wake, a->user);
+    ModelStream *s = model_call_stream(a->call);
+    s->on_text = on_text;
+    s->user = a;
+    a->answer_note = a->transcript.notes.len;
+    a->answer_open = false;
+    a->phase = ASKING;
+    a->steps++;
+    scratch_end(scratch);
+}
+
+bool ai_agent_send(AiAgent *a, Str text, Str shown) {
+    return ai_agent_send_with(a, text, shown, NULL, 0);
+}
+
+// The first message waiting becomes what the person says next.
+static void take_next(AiAgent *a) {
+    Queued q;
+    if (a->phase != IDLE || !queue_pop(&a->queue, &q)) return;
+    queue_hold(&a->queue, false);
+    Str text = q.text;
+    const AiImage *images = q.images;
+    u32 count = q.image_count;
+    transcript_add(&a->transcript, NOTE_USER, q.shown);
+    AiMessage *m = ai_add_message(&a->conversation, false);
+    // Images go first, as Anthropic advises; written as the API's own blocks.
+    for (u32 i = 0; i < count; i++) {
+        ByteBuf out = {0};
+        JsonWriter w = json_writer(&out);
+        json_begin_object(&w);
+        json_key(&w, "type");
+        json_write_str(&w, S("image"));
+        json_key(&w, "source");
+        json_begin_object(&w);
+        json_key(&w, "type");
+        json_write_str(&w, S("base64"));
+        json_key(&w, "media_type");
+        json_write_str(&w, str_from_cstr(images[i].mime));
+        json_key(&w, "data");
+        json_write_str(&w, images[i].data);
+        json_end_object(&w);
+        json_end_object(&w);
+        ai_add_block(m, AI_OPAQUE, (Str){(const char *)out.items, out.len}, S(""), S("image"),
+                     false);
+        array_free(&out);
+    }
+    if (text.len) ai_add_block(m, AI_TEXT, text, S(""), S(""), false);
+    queued_free(&q);
+    a->steps = a->retries = 0;
+    a->failed = false;
+    ask(a);
+}
+
+bool ai_agent_send_with(AiAgent *a, Str text, Str shown, const AiImage *images, u32 count) {
+    if (!text.len && !count) return false;
+    if (count && a->config->provider != AI_ANTHROPIC) return false;
+    // Behind what waits already, even when the agent is idle and the queue
+    // held: the messages go in the order they were written.
+    if (!queue_push(&a->queue, text, shown, images, count)) return false;
+    take_next(a);
+    return true;
+}
+
+MessageQueue *ai_agent_queue(AiAgent *a) {
+    return &a->queue;
+}
+
+bool ai_agent_resume(AiAgent *a) {
+    if (a->phase != IDLE || !a->queue.items.len) return false;
+    take_next(a);
+    return true;
+}
+
+bool ai_agent_send_now(AiAgent *a, u32 index) {
+    if (!queue_move_first(&a->queue, index)) return false;
+    ai_agent_stop(a);
+    take_next(a);
+    return true;
+}
+
+// The message of the conversation that the person's note `note` stands for.
+// Each of their notes was added with a message of its own (take_next); the
+// other messages that are not the model's carry tool results only.
+static bool person_message(const AiAgent *a, u32 note, usize *out) {
+    const Transcript *t = &a->transcript;
+    if (note >= t->notes.len || t->notes.items[note].kind != NOTE_USER) return false;
+    u32 before = 0;
+    for (u32 i = 0; i < note; i++) before += t->notes.items[i].kind == NOTE_USER;
+    for (usize i = 0; i < a->conversation.messages.len; i++) {
+        const AiMessage *m = &a->conversation.messages.items[i];
+        if (m->assistant || !m->blocks.len || m->blocks.items[0].kind == AI_TOOL_RESULT) continue;
+        if (before-- == 0) {
+            *out = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ai_agent_sent_text(const AiAgent *a, u32 note, Arena *arena, Str *out) {
+    usize at;
+    if (!person_message(a, note, &at)) return false;
+    const AiMessage *m = &a->conversation.messages.items[at];
+    Str text = S("");
+    for (usize i = 0; i < m->blocks.len; i++) {
+        const AiBlock *b = &m->blocks.items[i];
+        if (b->kind != AI_TEXT) return false; // an image
+        text = str_fmt(arena, "%.*s%s", STR_ARG(text), b->text);
+    }
+    *out = text;
+    return true;
+}
+
+bool ai_agent_resend(AiAgent *a, u32 note, Str text, Str shown, const AiImage *images, u32 count) {
+    usize at;
+    if (!person_message(a, note, &at) || (!text.len && !count) ||
+        (count && a->config->provider != AI_ANTHROPIC) || a->queue.items.len >= QUEUE_MAX)
+        return false;
+    ai_agent_stop(a);
+    while (a->conversation.messages.len > at) {
+        ai_message_free(&array_last(&a->conversation.messages));
+        a->conversation.messages.len--;
+    }
+    Transcript *t = &a->transcript;
+    while (t->notes.len > note) {
+        note_free(&array_last(&t->notes));
+        t->notes.len--;
+    }
+    t->revision++;
+    bool pushed = queue_push(&a->queue, text, shown, images, count);
+    ASSERT(pushed); // there was room, checked above
+    queue_move_first(&a->queue, (u32)a->queue.items.len - 1);
+    take_next(a);
+    return true;
+}
+
+static void say_error(AiAgent *a, const char *fmt, ...) REV_PRINTF(2, 3);
+static void say_error(AiAgent *a, const char *fmt, ...) {
+    char buf[700];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    transcript_add(&a->transcript, NOTE_ERROR, str_from_cstr(buf));
+    a->failed = true;
+}
+
+// Answers every call of the last message with the same words, so that the
+// conversation stays one the provider accepts.
+static void answer_all(AiAgent *a, const AiMessage *asked, const char *words) {
+    AiMessage results = {0};
+    for (usize i = 0; i < asked->blocks.len; i++) {
+        const AiBlock *b = &asked->blocks.items[i];
+        if (b->kind != AI_TOOL_USE) continue;
+        ai_add_block(&results, AI_TOOL_RESULT, str_from_cstr(words), str_from_cstr(b->id), S(""),
+                     true);
+    }
+    if (results.blocks.len)
+        array_push(&a->conversation.messages, results);
+    else
+        ai_message_free(&results);
+}
+
+static void start_tools(AiAgent *a, const AiMessage *m) {
+    pending_clear(a);
+    for (usize i = 0; i < m->blocks.len; i++) {
+        const AiBlock *b = &m->blocks.items[i];
+        if (b->kind != AI_TOOL_USE) continue;
+        ArenaMark scratch = scratch_begin(NULL);
+        Pending p = {.id = dup_str(str_from_cstr(b->id)), .name = dup_str(str_from_cstr(b->name))};
+        Str name = str_from_cstr(b->name);
+        // The input streamed in unchecked: it has to be an object before it is used.
+        Str why = S("");
+        const JsonValue *input = json_parse(scratch.arena, str_from_cstr(b->text), &why);
+        Note *note =
+            transcript_add(&a->transcript, NOTE_TOOL, tool_summary(scratch.arena, name, input));
+        note->status = NOTE_RUNNING;
+        snprintf(note->id, sizeof note->id, "%s", b->id);
+        Offered *from = NULL;
+        for (usize k = 0; k < a->offered.len && !from; k++)
+            if (!strcmp(a->offered.items[k].name, b->name)) from = &a->offered.items[k];
+        if (!input || input->type != JSON_OBJECT) {
+            p.done = p.is_error = true;
+            p.result = dup_str(str_fmt(scratch.arena,
+                                       "The input was not a valid JSON object (%.*s). Send the "
+                                       "call again.",
+                                       (int)MIN(why.len, 200), why.ptr));
+        } else if (from) {
+            p.server = from->server;
+            p.call = mcp_call(from->server, str_from_cstr(mcp_tool(from->server, from->tool)->name),
+                              str_from_cstr(b->text));
+        } else if (tool_needs_approval(a->env, name) && a->env->commands &&
+                   a->env->mode != TOOL_MODE_PLAN) {
+            p.waiting = true; // until the person says yes (tools_step asks)
+            p.input = dup_str(str_from_cstr(b->text));
+        } else {
+            p.run = tool_start(a->env, name, input);
+        }
+        array_push(&a->pending, p);
+        scratch_end(scratch);
+    }
+    a->phase = TOOLS;
+}
+
+static bool worth_retrying(int status) {
+    return status == 0 || status == 408 || status == 429 || status == 500 || status == 502 ||
+           status == 503 || status == 504 || status == 529;
+}
+
+// Takes back what this request had written so far.
+static void forget_answer(AiAgent *a) {
+    while (a->transcript.notes.len > a->answer_note) {
+        note_free(&array_last(&a->transcript.notes));
+        a->transcript.notes.len--;
+    }
+    a->transcript.revision++;
+    a->answer_open = false;
+}
+
+static void answer_arrived(AiAgent *a) {
+    ModelStream *s = model_call_stream(a->call);
+    const char *error = model_call_error(a->call);
+    a->input_tokens += s->input_tokens;
+    a->output_tokens += s->output_tokens;
+    a->cache_read += s->cache_read;
+    a->cache_write += s->cache_write;
+    // What the model read this time: the whole conversation, cached or not.
+    if (s->input_tokens + s->cache_read + s->cache_write)
+        a->context = s->input_tokens + s->cache_read + s->cache_write + s->output_tokens;
+    bool estimated;
+    f64 rate = rate_value(&s->meter, s->output_tokens, &estimated);
+    if (rate > 0) {
+        a->last_rate = rate;
+        a->last_estimated = estimated;
+    }
+    if (error) {
+        int status = model_call_status(a->call);
+        // Not after an answer began under 200: the stream said what went wrong.
+        if (worth_retrying(status == 200 ? -1 : status) && a->retries < MAX_RETRIES) {
+            u32 wait = model_call_retry_after(a->call);
+            if (!wait) wait = 1u << a->retries;
+            a->retries++;
+            a->retry_at_ns = os_now_ns() + (u64)MIN(wait, 60u) * 1000000000ull;
+            forget_answer(a);
+            a->steps--;
+            a->phase = BACKOFF;
+        } else {
+            say_error(a, "%s", error);
+            a->phase = IDLE;
+        }
+        model_call_free(a->call);
+        a->call = NULL;
+        return;
+    }
+    a->retries = 0;
+    // The answer becomes part of the conversation as it came.
+    AiMessage message = s->message;
+    s->message = (AiMessage){.assistant = true};
+    bool refusal = !strcmp(s->stop_reason, "refusal");
+    bool cut = !strcmp(s->stop_reason, "max_tokens");
+    bool calls = false;
+    for (usize i = 0; i < message.blocks.len; i++)
+        calls |= message.blocks.items[i].kind == AI_TOOL_USE;
+    char reason[32];
+    snprintf(reason, sizeof reason, "%s", s->stop_reason);
+    model_call_free(a->call);
+    a->call = NULL;
+    a->phase = IDLE;
+    if (refusal || !message.blocks.len) {
+        // Nothing to keep: a declined answer is partial at best.
+        ai_message_free(&message);
+        if (refusal)
+            say_error(a, "The model declined this request. Start a new thread, or choose "
+                         "another model.");
+        return;
+    }
+    array_push(&a->conversation.messages, message);
+    const AiMessage *kept = &array_last(&a->conversation.messages);
+    if (cut) {
+        // A call cut off in the middle must not run.
+        say_error(a, "The answer was cut off: it reached the limit of %u tokens.",
+                  a->config->max_tokens);
+        answer_all(a, kept, "This call was cut off before it was complete and did not run.");
+    } else if (calls && a->steps >= AGENT_MAX_STEPS) {
+        say_error(a, "Stopped after %d steps. Say \"continue\" to go on.", AGENT_MAX_STEPS);
+        answer_all(a, kept, "Not run: the limit of steps for one request was reached.");
+    } else if (calls) {
+        start_tools(a, kept);
+    } else if (!strcmp(reason, "pause_turn") && a->steps < AGENT_MAX_STEPS) {
+        ask(a); // the service paused a long turn: it goes on from here
+    }
+}
+
+// The output of a command, under its line in the transcript: the last lines of it.
+static void command_detail(AiAgent *a, Pending *p) {
+    Note *note = transcript_find(&a->transcript, str_from_cstr(p->id));
+    if (!note || strcmp(p->name, "run_command") != 0 || !p->result) return;
+    Str text = str_from_cstr(p->result);
+    usize start = text.len;
+    for (u32 lines = 0; start > 0 && lines < 20;) {
+        start--;
+        if (text.ptr[start] == '\n' && start + 1 < text.len) lines++;
+    }
+    if (start) start++;
+    ArenaMark scratch = scratch_begin(NULL);
+    Str shown = str_sub(text, start, text.len);
+    // A fence the output cannot close.
+    usize longest = 0, run = 0;
+    for (usize i = 0; i < shown.len; i++) {
+        run = shown.ptr[i] == '`' ? run + 1 : 0;
+        longest = MAX(longest, run);
+    }
+    char fence[64];
+    usize n = MIN(MAX(longest + 1, 3), sizeof fence - 1);
+    memset(fence, '`', n);
+    fence[n] = 0;
+    Str detail =
+        str_fmt(scratch.arena, "%s%s\n%.*s%s%s", start ? "*...*\n\n" : "", fence, STR_ARG(shown),
+                shown.len && shown.ptr[shown.len - 1] == '\n' ? "" : "\n", fence);
+    array_clear(&note->detail);
+    array_append(&note->detail, (const u8 *)detail.ptr, detail.len);
+    a->transcript.revision++;
+    scratch_end(scratch);
+}
+
+// The first call that waits for a yes, asked of the person when nothing else is asked.
+static void ask_person(AiAgent *a) {
+    if (a->question.request) return;
+    for (usize i = 0; i < a->pending.len; i++) {
+        Pending *p = &a->pending.items[i];
+        if (!p->waiting) continue;
+        ArenaMark scratch = scratch_begin(NULL);
+        const JsonValue *input = json_parse(scratch.arena, str_from_cstr(p->input), NULL);
+        Str cmd = json_str(json_get(input, "command"), S(""));
+        AiQuestion q = {.request = ++a->questions, .unconfined = a->env->unconfined};
+        usize len = MIN(cmd.len, sizeof q.command - 1);
+        while (len && len < cmd.len && !utf8_is_boundary((u8)cmd.ptr[len])) len--;
+        memcpy(q.command, cmd.ptr, len);
+        snprintf(q.title, sizeof q.title, "Run %s?", q.command);
+        if (len < cmd.len || strlen(q.title) + 1 >= sizeof q.title)
+            snprintf(q.title, sizeof q.title, "Run this command? %.*s...", 200, q.command);
+        a->question = q;
+        a->question_for = i;
+        a->transcript.revision++;
+        scratch_end(scratch);
+        return;
+    }
+}
+
+const AiQuestion *ai_agent_question(const AiAgent *a) {
+    return &a->question;
+}
+
+void ai_agent_answer(AiAgent *a, u64 request, bool allow) {
+    if (!request || request != a->question.request || a->question_for >= a->pending.len) return;
+    Pending *p = &a->pending.items[a->question_for];
+    a->question.request = 0;
+    p->waiting = false;
+    if (allow) {
+        ArenaMark scratch = scratch_begin(NULL);
+        const JsonValue *input = json_parse(scratch.arena, str_from_cstr(p->input), NULL);
+        p->run = tool_start(a->env, str_from_cstr(p->name), input);
+        scratch_end(scratch);
+    } else {
+        p->done = p->is_error = true;
+        p->result = dup_str(S("The person declined to run this command. Do not run it again; "
+                              "ask them, or go on without it."));
+    }
+    a->transcript.revision++;
+    if (a->wake) a->wake(a->user);
+}
+
+static void tools_step(AiAgent *a) {
+    bool all = true;
+    ask_person(a);
+    for (usize i = 0; i < a->pending.len; i++) {
+        Pending *p = &a->pending.items[i];
+        if (p->waiting) {
+            all = false;
+            continue;
+        }
+        if (!p->done) {
+            ArenaMark scratch = scratch_begin(NULL);
+            Str text = S("");
+            if (p->run ? tool_poll(p->run, &text, &p->is_error)
+                       : mcp_result(p->server, p->call, scratch.arena, &text, &p->is_error)) {
+                p->done = true;
+                p->result = dup_str(str_sub(text, 0, MIN(text.len, TOOL_MAX_RESULT)));
+                command_detail(a, p);
+            }
+            scratch_end(scratch);
+        }
+        if (p->done) {
+            Note *note = transcript_find(&a->transcript, str_from_cstr(p->id));
+            NoteStatus status = p->is_error ? NOTE_FAILED : NOTE_DONE;
+            if (note && note->status != status) {
+                note->status = status;
+                a->transcript.revision++;
+            }
+        }
+        all &= p->done;
+    }
+    if (!all) return;
+    // Every result in one message, in the order of the calls.
+    AiMessage *m = ai_add_message(&a->conversation, false);
+    for (usize i = 0; i < a->pending.len; i++) {
+        Pending *p = &a->pending.items[i];
+        ai_add_block(m, AI_TOOL_RESULT, str_from_cstr(p->result), str_from_cstr(p->id), S(""),
+                     p->is_error);
+    }
+    pending_clear(a);
+    ask(a);
+}
+
+void ai_agent_poll(AiAgent *a) {
+    for (u32 i = 0; i < a->server_count; i++) mcp_poll(a->servers[i]);
+    if (a->phase == ASKING && !model_call_poll(a->call)) answer_arrived(a);
+    if (a->phase == TOOLS) tools_step(a);
+    if (a->phase == BACKOFF && os_now_ns() >= a->retry_at_ns) {
+        a->phase = IDLE;
+        ask(a);
+    }
+    // The turn is over: the next message waiting goes, unless the turn went
+    // wrong, and then the person decides.
+    if (a->phase == IDLE && a->queue.items.len && !a->queue.held) {
+        if (a->failed)
+            queue_hold(&a->queue, true);
+        else
+            take_next(a);
+    }
+}
+
+void ai_agent_stop(AiAgent *a) {
+    if (a->phase == IDLE) return;
+    if (a->phase == ASKING) forget_answer(a);
+    model_call_free(a->call);
+    a->call = NULL;
+    if (a->phase == TOOLS) {
+        // The calls were asked for: they get an answer, if only this one.
+        for (usize i = 0; i < a->transcript.notes.len; i++)
+            if (a->transcript.notes.items[i].status == NOTE_RUNNING)
+                a->transcript.notes.items[i].status = NOTE_FAILED;
+        answer_all(a, &array_last(&a->conversation.messages), "Stopped by the person.");
+        pending_clear(a);
+    }
+    a->phase = IDLE;
+    transcript_add(&a->transcript, NOTE_INFO, S("Stopped."));
+    queue_hold(&a->queue, true);
+}
+
+bool ai_agent_busy(const AiAgent *a) {
+    return a->phase != IDLE;
+}
+
+bool ai_agent_waiting(const AiAgent *a) {
+    return a->phase == BACKOFF || a->phase == TOOLS;
+}
+
+AiNotice ai_watch_step(AiWatch *w, bool busy, bool asking) {
+    AiNotice notice = AI_NOTICE_NONE;
+    if (asking && !w->asking)
+        notice = AI_NOTICE_ASKING;
+    else if (w->busy && !busy)
+        notice = AI_NOTICE_DONE;
+    w->busy = busy;
+    w->asking = asking;
+    return notice;
+}
+
+Transcript *ai_agent_transcript(AiAgent *a) {
+    return &a->transcript;
+}
+
+const AiConversation *ai_agent_conversation(const AiAgent *a) {
+    return &a->conversation;
+}
+
+void ai_agent_usage(const AiAgent *a, u64 *input_tokens, u64 *output_tokens) {
+    *input_tokens = a->input_tokens;
+    *output_tokens = a->output_tokens;
+}
+
+const char *ai_agent_rules(const AiAgent *a) {
+    return a->rules;
+}
+
+void ai_agent_stats(const AiAgent *a, AiUsage *out) {
+    *out = (AiUsage){.input = a->input_tokens,
+                     .output = a->output_tokens,
+                     .cache_read = a->cache_read,
+                     .cache_write = a->cache_write,
+                     .context = a->context,
+                     .rate = a->last_rate,
+                     .estimated = a->last_estimated};
+    if (a->phase == ASKING && a->call) {
+        // While it streams: this answer's speed, and its tokens so far.
+        ModelStream *s = model_call_stream(a->call);
+        bool estimated;
+        f64 rate = rate_value(&s->meter, 0, &estimated);
+        out->streaming = true;
+        if (rate > 0) {
+            out->rate = rate;
+            out->estimated = true;
+            out->output_estimated = true;
+            out->output += (u64)((f64)s->meter.chars / 4.0);
+        }
+    }
+}

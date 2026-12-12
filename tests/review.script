@@ -1,0 +1,31 @@
+# A local review: a new file reverted, a comment on a line, a file marked reviewed.
+wait idle
+wait 1500
+wait idle
+shot $OUT/local.bmp
+click 1188 244
+wait 200
+click 1150 244
+wait 2500
+wait idle
+# a comment on three lines: the + of the first pressed, the button released on the last
+move 293 339
+press 293 339
+move 700 375
+release 700 375
+wait 100
+text These three lines belong in a function.
+key enter cmd
+wait 300
+shot $OUT/local-range.bmp
+move 700 321
+key c shift
+wait 100
+text Why cog? Please rename it back to gear.
+key enter cmd
+wait 300
+move 700 303
+key r shift
+wait 300
+shot $OUT/local-after.bmp
+quit

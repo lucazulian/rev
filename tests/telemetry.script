@@ -1,0 +1,26 @@
+# The status bar with telemetry on: the performance panel, the telemetry panel, an export.
+wait idle
+wait 1500
+key j
+wait 300
+key k
+wait 800
+# the meter of the processor and the memory opens the performance panel
+click 1100 888
+wait 1300
+shot $OUT/performance.bmp
+click 1100 888
+wait 200
+# the button of telemetry, left of it
+click 890 888
+wait 800
+shot $OUT/telemetry.bmp
+# the same panel from the menu bar (macOS): closed, then open again
+menu View > Telemetry
+menu View > Telemetry
+menu View > Agent Panel
+wait 200
+# Export, in the panel's header
+click 1299 290
+wait 500
+quit

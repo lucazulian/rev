@@ -1066,6 +1066,138 @@ bool te_area(TextEdit *t, u64 id, f32 x, f32 y, f32 w, int min_lines, const char
     return submit;
 }
 
+void te_code(TextEdit *t, u64 id, f32 x, f32 y, f32 w, bool readonly, const u8 *styles,
+             const CodeMark *marks, u32 mark_count, f32 *h_out, f32 *cursor_y) {
+    bool focused = g.focus == id;
+    f32 lh = fm(F_MONO).line_height, pad = px(8);
+    usize count = 1;
+    for (usize i = 0; i < t->buf.len; i++) count += t->buf.items[i] == '\n';
+    f32 gutter = text_w(F_MONO, CS(fmt("%u", (u32)MAX(count, 100)))) + px(28);
+    f32 tx = x + gutter, inner = w - gutter - pad;
+    VLine *lines;
+    u32 n = te_wrap(t, F_MONO, inner, &lines);
+    usize len_before = t->buf.len;
+    if (focused) {
+        g.any_field = true;
+        bool submit = false;
+        bool key = g.ev.kind == EV_KEY_DOWN && !g.ev_used;
+        bool cmd = g.ev.mods & MOD_CMD;
+        // What would change the text.
+        bool edit =
+            g.ev.kind == EV_TEXT ||
+            (key && (g.ev.key == KEY_BACKSPACE || g.ev.key == KEY_DELETE || g.ev.key == KEY_ENTER ||
+                     g.ev.key == KEY_TAB || (cmd && (g.ev.key == 'x' || g.ev.key == 'v'))));
+        if (ui_key_any_focus(KEY_ESCAPE, 0)) {
+            ui_focus(0);
+        } else if (key && (g.ev.key == KEY_UP || g.ev.key == KEY_DOWN) && !cmd) {
+            u32 li = vline_of(lines, n, t->cur);
+            f32 cx = text_w(F_MONO, str_sub(te_str(t), lines[li].start, t->cur));
+            if (g.ev.key == KEY_UP)
+                t->cur = li > 0 ? vline_at_x(t, F_MONO, lines[li - 1], cx) : 0;
+            else
+                t->cur = li + 1 < n ? vline_at_x(t, F_MONO, lines[li + 1], cx) : t->buf.len;
+            if (!(g.ev.mods & MOD_SHIFT)) t->anchor = t->cur;
+            g.ev_used = true;
+        } else if (readonly && edit) {
+            // Nothing: the keys that move and copy still work.
+        } else if (key && g.ev.key == KEY_ENTER && !cmd) {
+            // The new line starts where this one does, and further in after an opening.
+            usize a = MIN(t->cur, t->anchor), ls = te_line_start(t, a), e = ls;
+            while (e < a && t->buf.items[e] == ' ') e++;
+            bool opens = a > ls && (t->buf.items[a - 1] == '{' || t->buf.items[a - 1] == '[');
+            te_replace(t, t->cur, t->anchor,
+                       CS(fmt("\n%*s", (int)MIN(e - ls, 80) + (opens ? 4 : 0), "")));
+            g.ev_used = true;
+            n = te_wrap(t, F_MONO, inner, &lines);
+        } else if (key && g.ev.key == KEY_TAB) {
+            te_replace(t, t->cur, t->anchor, S("    "));
+            g.ev_used = true;
+            n = te_wrap(t, F_MONO, inner, &lines);
+        } else if (te_keys(t, true, &submit)) {
+            n = te_wrap(t, F_MONO, inner, &lines);
+        }
+    }
+    // The colors and the marks are of the text as it was: after a key, of the next pass.
+    if (t->buf.len != len_before || g.ev_used) styles = NULL, mark_count = 0;
+    f32 h = lh * (f32)n + 2 * pad;
+    RectF r = {x, y, w, h};
+    if (ui_click(r)) {
+        ui_focus(id);
+        int li = (int)((g.ev.y - (y + pad)) / lh);
+        li = CLAMP(li, 0, (int)n - 1);
+        t->cur = t->anchor = vline_at_x(t, F_MONO, lines[li], g.ev.x - tx);
+        if (g.ev.clicks >= 2) {
+            t->anchor = te_word_left(t, te_word_right(t, t->cur));
+            t->cur = te_word_right(t, t->cur);
+        } else {
+            g.te_drag = id;
+        }
+    }
+    if (g.te_drag == id && g.mouse_down && g.ev.kind == EV_MOUSE_MOVE) {
+        int li = (int)((g.my - (y + pad)) / lh);
+        li = CLAMP(li, 0, (int)n - 1);
+        t->cur = vline_at_x(t, F_MONO, lines[li], g.mx - tx);
+    }
+    Str s = te_str(t);
+    usize sa = MIN(t->cur, t->anchor), sb = MAX(t->cur, t->anchor);
+    u32 cl = vline_of(lines, n, t->cur);
+    u32 number = 0;
+    *cursor_y = y + pad + lh * (f32)cl;
+    for (u32 i = 0; i < n; i++) {
+        bool first = lines[i].start == 0 || s.ptr[lines[i].start - 1] == '\n';
+        if (first) number++;
+        f32 ly = y + pad + lh * (f32)i;
+        if (!clip_visible(ly, lh)) continue;
+        const CodeMark *mark = NULL;
+        for (u32 k = 0; k < mark_count && !mark; k++)
+            if (marks[k].line == number) mark = &marks[k];
+        Color tint = mark ? (mark->error ? T.red : T.yellow) : T.faint;
+        if (mark)
+            draw_rect((RectF){x, ly, w, lh}, color_alpha(tint, 0.10f));
+        else if (focused && i == cl && sa == sb)
+            draw_rect((RectF){x, ly, w, lh}, color_alpha(T.hover, 0.5f));
+        if (first) {
+            const char *num = fmt("%u", number);
+            draw_text(F_MONO, CS(num), tx - px(16) - text_w(F_MONO, CS(num)), ly,
+                      mark                 ? tint
+                      : focused && i == cl ? T.text
+                                           : T.faint);
+        }
+        Str line = str_sub(s, lines[i].start, lines[i].end);
+        if (focused && sb > sa && sa <= lines[i].end && sb >= lines[i].start) {
+            usize a = MAX(sa, lines[i].start), b = MIN(sb, lines[i].end);
+            f32 ax = text_w(F_MONO, str_sub(s, lines[i].start, a));
+            f32 bx = text_w(F_MONO, str_sub(s, lines[i].start, b));
+            if (sb > lines[i].end) bx += px(5);
+            draw_rect((RectF){tx + ax, ly, bx - ax, lh}, T.sel);
+        }
+        // Runs of one color.
+        f32 rx = tx;
+        for (usize a = lines[i].start; a < lines[i].end;) {
+            usize b = a + 1;
+            while (b < lines[i].end && (!styles || styles[b] == styles[a])) b++;
+            Str run = str_sub(s, a, b);
+            draw_text(F_MONO, run, rx, ly, styles ? syn_color(styles[a]) : T.text);
+            rx += text_w(F_MONO, run);
+            a = b;
+        }
+        if (mark) {
+            // Under what is written on the line, not under its indentation.
+            Str lead = line;
+            while (lead.len && lead.ptr[0] == ' ') lead = str_sub(lead, 1, lead.len);
+            f32 from = tx + text_w(F_MONO, str_sub(line, 0, line.len - lead.len));
+            draw_rect((RectF){from, ly + lh - px(2), MAX(px(8), rx - from), MAX(1, px(1.5f))},
+                      tint);
+        }
+        if (focused && i == cl && blink_on()) {
+            f32 cx = text_w(F_MONO, str_sub(s, lines[i].start, t->cur));
+            draw_rect((RectF){tx + cx, ly, MAX(1, px(1.5f)), lh}, T.text);
+            if (g.painting) window_set_ime_rect(g.window, tx + cx, ly, 2, lh);
+        }
+    }
+    *h_out = h;
+}
+
 // --- wrapped text and Markdown ------------------------------------------------------------------
 
 typedef struct Wrap {

@@ -69,7 +69,7 @@ check "the repository was cloned" test -f "$FIX/data/repos/acme/widgets.git/HEAD
 check "what was reviewed is kept" sh -c "cat '$FIX'/data/review/*.json | grep -q '[0-9a-f]\{16\}'"
 
 echo "== local review: revert, comment, reviewed"
-"$HERE/run.sh" "$FIX" "$(script local.script)" review "$FIX/work" </dev/null >"$OUT/local.log" 2>&1
+"$HERE/run.sh" "$FIX" "$(script review.script)" review "$FIX/work" </dev/null >"$OUT/local.log" 2>&1
 check "the run ended well" test $? -eq 0
 check "the review was drawn" picture local.bmp
 check "the new file was reverted" test ! -e "$FIX/work/src/extra.h"
@@ -95,7 +95,70 @@ check "a reply to no thread fails" sh -c "! '$REV' agent reply 99 nothing"
 check "request-review" sh -c "'$REV' agent request-review 'ready' && cat '$FIX'/data/threads/*.json | grep -q '\"review_requested\": true'"
 "$REV" agent stop
 
-for log in "$OUT/github.log" "$OUT/local.log"; do
+echo "== the agent's panel: a review proposed, accepted, discussed; a line explained"
+# A fixture of its own, and a scripted model in place of a real one (tests/fake_model.c).
+AFIX=$WORK/agent-fixture
+"$HERE/make_fixture.sh" "$AFIX" >/dev/null || { echo "the fixture could not be made"; exit 1; }
+"$(dirname "$REV")/fake_model" --stay --port-file "$OUT/model.port" >/dev/null 2>&1 &
+MODEL=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do test -s "$OUT/model.port" && break; sleep 0.3; done
+mkdir -p "$AFIX/data/config"
+printf '{"ai": {"provider": "anthropic", "model": "test-model", "base_url": "http://127.0.0.1:%s", "api_key_env": "REV_TEST_AI_KEY"}}\n' \
+    "$(cat "$OUT/model.port")" > "$AFIX/data/config/settings.json"
+export REV_TEST_AI_KEY=test-key
+"$HERE/run.sh" "$AFIX" "$(script agent.script)" </dev/null >"$OUT/agent-panel.log" 2>&1
+check "the run ended well" test $? -eq 0
+ALOG=$AFIX/requests.log
+TALK=$AFIX/data/agent/acme--widgets--7.json
+check "the panel was drawn" picture agent-review.bmp
+check "the review was asked of the model" grep -q '"text": "Review this pull request"' "$TALK"
+check "its proposals are kept with the conversation" grep -q 'rev-comment path=\\"docs/notes.md\\" line=\\"1\\"' "$TALK"
+check "the accepted proposal was sent with the review" grep -q '"path": "docs/notes.md", "line": 1, "side": "RIGHT", "body": "This line needs a test."' "$ALOG"
+check "what was said about the second went to the model" grep -q '"text": "On proposal 2: Ask for a test instead."' "$TALK"
+check "and the proposal, written again, was sent on its two lines" grep -q '"line": 2, "side": "RIGHT", "start_line": 1, "start_side": "RIGHT", "body": "Please add a test for this line."' "$ALOG"
+check "the proposed summary is the text of the review" grep -q '"event": "COMMENT", "body": "Good, with two remarks."' "$ALOG"
+check "nothing else was sent: one review" test "$(grep -c 'POST /repos/acme/widgets/pulls/7/reviews' "$ALOG")" -eq 1
+check "the key of the model is in no file" sh -c "! grep -rq 'test-key' '$AFIX/data'"
+git -C "$AFIX/work" status --short > "$OUT/agent-before.txt"
+"$HERE/run.sh" "$AFIX" "$(script agent-local.script)" review "$AFIX/work" </dev/null >"$OUT/agent-local.log" 2>&1
+check "the local run ended well" test $? -eq 0
+check "a proposal accepted in a local review is a comment of the person" sh -c "cat '$AFIX'/data/threads/*.json | grep -B2 -A12 '\"line\": 1' | grep -q '\"body\": \"This line needs a test.\"'"
+check "a line was explained" sh -c "cat '$AFIX'/data/agent/local-*.json | grep -q '\"text\": \"Explain src/main.c:4\"'"
+check "and the answer shown" sh -c "cat '$AFIX'/data/agent/local-*.json | grep -q 'It adds a greeting'"
+check "the panel was made wider by its edge, and the width kept" grep -q '"agent_width": 600' "$AFIX/data/state.json"
+# From the field of a comment, on a conversation and comments started again.
+rm -rf "$AFIX/data/agent" "$AFIX/data/threads" "$AFIX/data/state.json"
+"$HERE/run.sh" "$AFIX" "$(script agent-compose.script)" review "$AFIX/work" </dev/null >"$OUT/agent-compose.log" 2>&1
+check "the run from a comment's field ended well" test $? -eq 0
+check "what was written in a comment's field was asked of the agent, about its line" sh -c "cat '$AFIX'/data/agent/local-*.json | grep -q '\"text\": \"src/main.c:4: Why five?\"'"
+check "a review of the line was asked from the same field" sh -c "cat '$AFIX'/data/agent/local-*.json | grep -q '\"text\": \"Review src/main.c:4\"'"
+check "and it came back as proposals" sh -c "cat '$AFIX'/data/agent/local-*.json | grep -q 'rev-comment path='"
+check "asking left no comment behind" sh -c "! cat '$AFIX'/data/threads/*.json 2>/dev/null | grep -q 'Why five'"
+check "the worktree is as it was" sh -c "git -C '$AFIX/work' status --short | cmp -s - '$OUT/agent-before.txt'"
+kill $MODEL 2>/dev/null
+wait $MODEL 2>/dev/null
+
+echo "== the status bar: the meters, the performance and telemetry panels"
+TFIX=$WORK/telemetry-fixture
+"$HERE/make_fixture.sh" "$TFIX" >/dev/null || { echo "the fixture could not be made"; exit 1; }
+mkdir -p "$TFIX/data/config"
+# No editor: an exported file is not handed to a program of the person's.
+echo '{"telemetry": true, "editor": ""}' > "$TFIX/data/config/settings.json"
+"$HERE/run.sh" "$TFIX" "$(script telemetry.script)" </dev/null >"$OUT/telemetry.log" 2>&1
+check "the run with telemetry ended well" test $? -eq 0
+check "the performance panel was drawn" picture performance.bmp
+if [ "$(uname)" = Darwin ]; then
+    check "the telemetry panel is in the View menu" grep -q '^menu View > Telemetry: chosen' "$OUT/telemetry.log"
+    check "Agent Panel is grey on the inbox" grep -q '^menu View > Agent Panel: disabled' "$OUT/telemetry.log"
+fi
+check "the telemetry panel was drawn" picture telemetry.bmp
+check "Export wrote what was measured" sh -c "grep -q '\"format\": *\"rev-telemetry\"' '$TFIX'/data/telemetry/telemetry-*.json"
+check "the delay from an input to its frame was measured" sh -c "grep -q 'input to frame' '$TFIX'/data/telemetry/telemetry-*.json"
+check "and the requests to the server" sh -c "grep -q '\"github\"' '$TFIX'/data/telemetry/telemetry-*.json"
+check "a session that ended well leaves no lock" sh -c "test -d '$TFIX/data/diagnostics' && ! ls '$TFIX'/data/diagnostics/session-*.lock >/dev/null 2>&1"
+check "without telemetry in the settings nothing is written" sh -c "! test -e '$FIX/data/diagnostics' && ! test -e '$FIX/data/telemetry'"
+
+for log in "$OUT/github.log" "$OUT/local.log" "$OUT/agent-panel.log" "$OUT/agent-local.log" "$OUT/agent-compose.log" "$OUT/telemetry.log"; do
     if grep -q "ERROR: \(Address\|UndefinedBehavior\)Sanitizer\|runtime error:" "$log"; then
         echo "  FAIL  sanitizer report in $log"; FAILED=1
     fi
