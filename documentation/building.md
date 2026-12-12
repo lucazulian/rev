@@ -103,6 +103,8 @@ In `src/app`:
 | `main.c` | Start-up, the event loop, tabs and history, global keys, the script runner |
 | `ui.c` | The theme, text, icons, buttons, text fields, Markdown, the logo |
 | `store.c` | Settings, the inbox, the outbox, drafts and local comments on disk |
+| `keymap.c` | The default keys, `keymap.json` |
+| `config.c` | `settings.json` and `keymap.json` in a tab, and their defaults |
 | `gh.c` | Requests to GitHub and reading their answers |
 | `sync.c` | Connecting, polling, clones, the outbox worker |
 | `repo.c` | git, reading diffs, syntax colors |

@@ -49,6 +49,7 @@ typedef enum LaunchKind {
     LA_REFRESH,
     LA_SYNC,
     LA_ABOUT,
+    LA_CONFIG, // number: CFG_*
     LA_REPO,
     LA_ITEM,
     LA_LOCAL,
@@ -82,6 +83,9 @@ static void launch(const LaunchEntry *e) {
         break;
     case LA_ABOUT:
         about_open();
+        break;
+    case LA_CONFIG:
+        config_open(e->number);
         break;
     case LA_SYNC:
         g.overlay = OV_SYNC;
@@ -144,13 +148,18 @@ void launcher_overlay(void) {
         LaunchKind kind;
         Icon icon;
         const char *label, *detail;
+        u32 number;
     } actions[] = {
-        {LA_INBOX, IC_INBOX, "Inbox", "Action"},
-        {LA_OPEN_FOLDER, IC_FOLDER, "Open local repository\xe2\x80\xa6", "Action"},
-        {LA_SETTINGS, IC_SETTINGS, "Settings", "Action"},
-        {LA_REFRESH, IC_REFRESH, "Refresh", "Action"},
-        {LA_SYNC, IC_CLOUD, "Sync status", "Action"},
-        {LA_ABOUT, IC_SETTINGS, "About Rev", "Action"},
+        {LA_INBOX, IC_INBOX, "Inbox", "Action", 0},
+        {LA_OPEN_FOLDER, IC_FOLDER, "Open local repository\xe2\x80\xa6", "Action", 0},
+        {LA_SETTINGS, IC_SETTINGS, "Settings page", "Action", 0},
+        {LA_CONFIG, IC_SETTINGS, "Open Settings", "settings.json", CFG_SETTINGS},
+        {LA_CONFIG, IC_SETTINGS, "Open Default Settings", "Action", CFG_DEFAULT_SETTINGS},
+        {LA_CONFIG, IC_SETTINGS, "Open Keymap", "keymap.json", CFG_KEYMAP},
+        {LA_CONFIG, IC_SETTINGS, "Open Default Keymap", "Action", CFG_DEFAULT_KEYMAP},
+        {LA_REFRESH, IC_REFRESH, "Refresh", "Action", 0},
+        {LA_SYNC, IC_CLOUD, "Sync status", "Action", 0},
+        {LA_ABOUT, IC_SETTINGS, "About Rev", "Action", 0},
     };
     u32 first_scored = n;
     for (u32 i = 0; i < ARRAY_LEN(actions) && n < ARRAY_LEN(entries); i++) {
@@ -160,6 +169,7 @@ void launcher_overlay(void) {
                                      .icon = actions[i].icon,
                                      .label = actions[i].label,
                                      .detail = actions[i].detail,
+                                     .number = actions[i].number,
                                      .score = score};
     }
     for (u32 i = 0; i < g.settings.recent_count && n < ARRAY_LEN(entries); i++) {
@@ -896,7 +906,7 @@ void settings_view(Page *p, RectF r) {
             if (chip(&tx, y, themes[t], s->theme == t)) {
                 s->theme = t;
                 settings_save();
-                theme_set(t == 1 || (t == 0 && window_dark_appearance(g.window)));
+                apply_theme();
             }
         y += px(50);
         draw_text(F_UI, S("GitHub account"), x, y, T.text);

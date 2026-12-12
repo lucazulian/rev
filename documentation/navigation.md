@@ -42,8 +42,9 @@ again or Escape closes it.
 | A path (`~/code/project`, `/abs/path`, `.`) | The local review of the repository there |
 | Part of a name | The actions and recent repositories that match |
 
-With nothing typed it lists the actions (Inbox, Open local repository…, Settings, Refresh, Sync
-status, About Rev) and the repositories opened recently, GitHub and local.
+With nothing typed it lists the actions (Inbox, Open local repository…, Settings page, Open
+Settings, Open Default Settings, Open Keymap, Open Default Keymap, Refresh, Sync status, About
+Rev) and the repositories opened recently, GitHub and local.
 
 A folder dropped on the window opens its local review.
 

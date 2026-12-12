@@ -17,7 +17,9 @@ In every page, Cmd is Command on macOS and Control on Linux.
 | [Keyboard](keyboard.md) | Shortcut hints, the cursor, every key in one place |
 | [Navigation](navigation.md) | Tabs, history, the launcher, the Go to menu, breadcrumbs |
 | [The menu bar](menus.md) | The menus of macOS, item by item |
-| [Settings](settings.md) | General, Inbox, Notifications, Storage, About; `settings.json` |
+| [Settings](settings.md) | `settings.json`, the configuration folder, the Settings page, themes. Every key with a comment is in [settings.example.jsonc](settings.example.jsonc) |
+| [Themes](themes.md) | The dark and the light theme, choosing one, their colors |
+| [Keymap](keymap.md) | `keymap.json`: changing the keys, contexts, the names of the actions |
 
 ## GitHub
 

@@ -14,7 +14,8 @@ Settings > About shows the folder in use.
 
 | Path | What it holds |
 | --- | --- |
-| `settings.json` | The settings, inbox groups, recent repositories. See [settings.md](settings.md) |
+| `state.json` | What Rev remembers by itself: the inbox's preview, recent repositories, the large repositories you agreed to copy |
+| `config/` | `settings.json` and `keymap.json`, only when `REV_DATA_DIR` is set; otherwise they are in `~/.config/rev` (see [settings.md](settings.md)) |
 | `token` | The personal access token, when you pasted one. Readable by you only. Absent when Rev uses the GitHub CLI |
 | `inbox.json` | The items of the inbox: which are in it, marked later, when each was marked Done and at which commit |
 | `outbox.json` | What is waiting to be sent to GitHub. See [sync.md](sync.md) |
@@ -38,7 +39,8 @@ Storage, or delete `repos/` while Rev is closed. They are cloned again when need
 
 ### Moving to another computer
 
-Copy `settings.json` for your groups and rules. Copy `review/`, `drafts/` and `threads/` to
+Copy `settings.json` and `keymap.json` from the configuration folder for your settings, groups
+and keys. Copy `review/`, `drafts/` and `threads/` to
 keep your progress, drafts and local comments; `threads/` and the local part of `review/` are
 tied to the path of each worktree, so they only match when the repositories are at the same
 paths.

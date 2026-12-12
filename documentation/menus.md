@@ -8,7 +8,10 @@ everything else is in the launcher, the Go to menu and the shortcut hints.
 | Menu | Item | Key | What it does |
 | --- | --- | --- | --- |
 | Rev | About Rev | | The About panel (see [settings.md](settings.md)) |
-| | Settings… | Cmd `,` | The settings page |
+| | Settings > Open Settings | Cmd `,` | `settings.json` in a tab (see [settings.md](settings.md)) |
+| | Settings > Open Default Settings | | Every setting at its default, read-only |
+| | Settings > Open Keymap | | `keymap.json` in a tab (see [keymap.md](keymap.md)) |
+| | Settings > Open Default Keymap | | Every key and its action, read-only |
 | | Install Command Line Tool | | Links `rev` into your PATH (see [command-line.md](command-line.md)) |
 | | Hide Rev, Hide Others, Show All | Cmd `H`, Alt Cmd `H` | The system's |
 | | Quit Rev | Cmd `Q` | Quits |

@@ -84,9 +84,9 @@ static void fonts_resize(void) {
     md_cache_clear();
 }
 
-static void apply_theme(void) {
-    bool dark = g.settings.theme == 1 ||
-                (g.settings.theme == 0 && (g.hidden || window_dark_appearance(g.window)));
+void apply_theme(void) {
+    bool dark = g.settings.theme == THEME_DARK || (g.settings.theme == THEME_SYSTEM &&
+                                                   (g.hidden || window_dark_appearance(g.window)));
     theme_set(dark);
 }
 
@@ -333,6 +333,12 @@ static const char *tab_title(const Page *p, Icon *icon, Color *color) {
     case PG_SETTINGS:
         *icon = IC_SETTINGS;
         return "Settings";
+    case PG_CONFIG: {
+        static const char *const names[] = {"settings.json", "keymap.json", "Default Settings",
+                                            "Default Keymap"};
+        *icon = IC_SETTINGS;
+        return names[p->section % ARRAY_LEN(names)];
+    }
     }
     return "";
 }
@@ -442,7 +448,7 @@ static void global_keys(void) {
         g.tab = (g.tab + (u32)g.tabs.len - 1) % (u32)g.tabs.len, g.focus = 0;
     if (ui_key('[', MOD_CMD)) nav_back();
     if (ui_key(']', MOD_CMD)) nav_forward();
-    if (ui_key(',', MOD_CMD)) nav_settings(SET_GENERAL);
+    if (ui_key_any_focus(',', MOD_CMD)) config_open(CFG_SETTINGS);
     if (ui_key('r', MOD_CMD)) {
         sync_now();
         ui_toast("Refreshing");
@@ -525,6 +531,9 @@ static void root(void) {
                 break;
             case PG_SETTINGS:
                 settings_view(p, r);
+                break;
+            case PG_CONFIG:
+                config_view(p, r);
                 break;
             }
         clip_pop();
@@ -621,11 +630,18 @@ static void paint(void) {
 static void tick(void) {
     sync_tick();
     ipc_poll();
+    config_poll();
     window_set_badge(g.window, inbox_count());
     g.dirty = true;
 }
 
-static void handle(const Event *ev) {
+// A key chosen from the menu bar is already the default key of its action.
+static bool g_untranslated;
+
+static void handle(const Event *given) {
+    Event translated = *given;
+    const Event *ev = &translated;
+    if (!g_untranslated && !keymap_translate(&translated)) return;
     switch (ev->kind) {
     case EV_QUIT:
         g.quit = true;
@@ -666,9 +682,11 @@ static void handle(const Event *ev) {
 
 void app_key(u32 key, u32 mods) {
     Event ev = {.kind = EV_KEY_DOWN, .key = key, .mods = mods};
+    g_untranslated = true;
     handle(&ev);
     ev.kind = EV_KEY_UP;
     handle(&ev);
+    g_untranslated = false;
 }
 
 static void live_redraw(void *user) {
@@ -837,12 +855,10 @@ int rev_main(int argc, char **argv) {
         window_set_icon(g.window, icon, ICON, ICON);
         free(icon);
     }
-    menus_install();
     g.pool = pool_new(0);
     pool_set_wake(g.pool, wake_main, g.window);
 
-    settings_load();
-    apply_theme();
+    config_reload();
     inbox_load();
     outbox_load();
     token_load();

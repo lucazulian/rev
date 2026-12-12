@@ -5,6 +5,9 @@ they are not heard while you type in a text field (Cmd chords still are).
 
 ## Using it
 
+The keys below are the defaults. They can be changed in `keymap.json`: see
+[keymap.md](keymap.md).
+
 ### Shortcut hints
 
 `/` shows, beside every button and action on screen, the key that triggers it. `/` again hides
@@ -39,7 +42,7 @@ moved last, the row under the pointer is the target of contextual keys instead; 
 | `G` | The Go to menu; `G` again for a new tab |
 | Cmd Shift `F` | Search all files of the repository shown |
 | Cmd `R` | Refresh |
-| Cmd `,` | Settings |
+| Cmd `,` | Open `settings.json` (see [settings.md](settings.md)) |
 | `/` | Shortcut hints |
 | Cmd `Q` | Quit |
 | Escape | Close a menu or a dialog, cancel a comment |

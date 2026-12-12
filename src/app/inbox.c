@@ -72,6 +72,104 @@ void inbox_filter_open(void) {
     ui_focus(ui_id("inbox-filter", 0));
 }
 
+// One row of the empty inbox: a name, and a key or a path at the right. True when chosen.
+static bool empty_row(f32 x, f32 *y, f32 w, Str label, Str detail) {
+    RectF row = {x - px(10), *y, w + px(20), px(28)};
+    bool hover = ui_hover(row);
+    if (hover) draw_box(row, T.hover, px(6), 0, T.hover);
+    f32 ty = *y + (px(28) - fm(F_UI).line_height) / 2;
+    f32 lw = text_w(F_UI, label);
+    draw_text(F_UI, label, x, ty, hover ? T.text : T.dim);
+    detail = text_fit(F_UI, detail, w - lw - px(24));
+    draw_text(F_UI, detail, x + w - text_w(F_UI, detail), ty, T.faint);
+    *y += px(29);
+    return ui_click(row);
+}
+
+// The inbox with nothing in it: the logo, what can be done from here, what was opened lately.
+// True when something was chosen: the pass is over for the inbox.
+static bool inbox_empty(RectF list) {
+    enum { OPEN, LOCAL, REFRESH, SETTINGS, KEYMAP, HINTS };
+    static const struct {
+        const char *label;
+        u32 key, mods;
+    } k_actions[] = {
+        [OPEN] = {"Open a Repository or a Pull Request", 't', MOD_CMD},
+        [LOCAL] = {"Review a Local Repository", 'o', MOD_CMD},
+        [REFRESH] = {"Refresh", 'r', MOD_CMD},
+        [SETTINGS] = {"Open Settings", ',', MOD_CMD},
+        [KEYMAP] = {"Open Keymap", 0, 0},
+        [HINTS] = {"Shortcut Hints", '/', 0},
+    };
+    const Settings *s = &g.settings;
+    u32 recent = MIN(s->recent_count, 5);
+    f32 w = MIN(px(300), list.w - px(48));
+    f32 total = px(64 + 22 + 30) + (f32)ARRAY_LEN(k_actions) * px(29) +
+                (recent ? px(42) + (f32)recent * px(29) : 0);
+    f32 x = list.x + (list.w - w) / 2;
+    f32 y = list.y + MAX(px(24), (list.h - total) * 0.42f);
+    draw_logo(list.x + list.w / 2 - px(32), y, px(64));
+    y += px(64 + 22);
+    Str msg = g.syncing ? S("Checking GitHub\xe2\x80\xa6") : S("All caught up");
+    draw_text(F_UI, msg, list.x + (list.w - text_w(F_UI, msg)) / 2, y, T.faint);
+    y += px(30);
+    for (u32 i = 0; i < ARRAY_LEN(k_actions); i++) {
+        const char *key = k_actions[i].key ? ui_key_text(k_actions[i].key, k_actions[i].mods) : "";
+        if (!empty_row(x, &y, w, CS(k_actions[i].label), CS(key))) continue;
+        switch (i) {
+        case OPEN:
+            g.overlay = OV_LAUNCHER;
+            te_set(&g.launcher, S(""));
+            g.launcher_cursor = 0;
+            break;
+        case LOCAL:
+            window_open_dialog(g.window, true, NULL);
+            break;
+        case REFRESH:
+            sync_now();
+            ui_toast("Refreshing");
+            break;
+        case SETTINGS:
+            config_open(CFG_SETTINGS);
+            break;
+        case KEYMAP:
+            config_open(CFG_KEYMAP);
+            break;
+        case HINTS:
+            g.hints = !g.hints;
+            break;
+        }
+        return true;
+    }
+    if (!recent) return false;
+    y += px(14);
+    draw_text(F_SMALL, S("Recent"), x, y, T.faint);
+    y += px(28);
+    for (u32 i = 0; i < recent; i++) {
+        const char *what = s->recent[i];
+        const char *slash = strrchr(what, '/');
+        if (!slash) continue;
+        bool local = what[0] == '/';
+        // By its name, and in full at the right: a folder with ~ for the home folder.
+        const char *home = getenv("HOME");
+        usize hl = home ? strlen(home) : 0;
+        const char *where = local && hl && strncmp(what, home, hl) == 0 && what[hl] == '/'
+                                ? fmt("~%s", what + hl)
+                                : what;
+        if (!empty_row(x, &y, w, CS(slash + 1), CS(where))) continue;
+        if (local) {
+            nav_local(what, LS_REVIEW, true);
+        } else {
+            char owner[64], repo[104];
+            copy_str(owner, sizeof owner, (Str){what, (usize)(slash - what)});
+            copy_str(repo, sizeof repo, CS(slash + 1));
+            nav_repo(owner, repo, RS_HOME, true);
+        }
+        return true;
+    }
+    return false;
+}
+
 void inbox_view(RectF r) {
     // What is kept on disk is read a few items at a time, so the first frame comes at once.
     u32 loaded = 0;
@@ -101,7 +199,8 @@ void inbox_view(RectF r) {
     if (g.inbox_cursor >= n) g.inbox_cursor = n ? n - 1 : 0;
     Item *sel = n ? items[g.inbox_cursor] : NULL;
 
-    bool preview = g.settings.preview && r.w > px(760);
+    // An empty inbox has nothing to preview: its actions take the whole width.
+    bool preview = g.settings.preview && r.w > px(760) && (n || (want.len && total));
     f32 list_w = preview ? MAX(px(400), roundf(r.w * 0.42f)) : r.w;
     RectF list = {r.x, r.y, list_w, r.h};
     RectF pane = {r.x + list_w, r.y, r.w - list_w, r.h};
@@ -199,17 +298,15 @@ void inbox_view(RectF r) {
     f32 content_top = y;
     u32 group = UINT32_MAX;
     f32 cursor_y = 0;
-    if (!n) {
+    if (!n && want.len && total) {
         f32 cy = list.y + list.h * 0.35f;
-        draw_icon(IC_CHECK, list.x + list.w / 2 - px(16), cy, px(32), T.green);
-        Str msg = g.syncing ? S("Checking GitHub\xe2\x80\xa6") : S("All caught up");
-        Str sub = S("Pull requests and issues that need you will show here.");
-        if (want.len && total) {
-            msg = S("Nothing matches");
-            sub = S("No item of the inbox is in a repository with that name.");
-        }
+        Str msg = S("Nothing matches");
+        Str sub = S("No item of the inbox is in a repository with that name.");
         draw_text_bold(F_BIG, msg, list.x + (list.w - text_w(F_BIG, msg)) / 2, cy + px(44), T.text);
         draw_text(F_UI, sub, list.x + (list.w - text_w(F_UI, sub)) / 2, cy + px(74), T.dim);
+    } else if (!n && inbox_empty(list)) {
+        clip_pop();
+        return;
     }
     for (u32 i = 0; i < n; i++) {
         Item *it = items[i];

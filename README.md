@@ -12,15 +12,15 @@ The inbox: what needs you on the left, the selected pull request's discussion on
 
 | | |
 | --- | --- |
-| ![The changes of a pull request](documentation/screenshots/changes.png) | ![A local review](documentation/screenshots/local-review.png) |
-| A pull request's changes, with a draft comment on a line | A local review of a branch, with a comment a coding agent can answer |
+| ![The changes of a pull request, in the light theme](documentation/screenshots/changes.png) | ![A local review, in the dark theme](documentation/screenshots/local-review.png) |
+| A pull request's changes, with a draft comment on a line, in the light theme | A local review of a branch, with a comment a coding agent can answer, in the dark theme |
 
 The pictures are of the stand-in for GitHub that the tests use (`make screenshots` takes them
 again).
 
 Rev is free software under the GPLv3 (see `LICENSE`).
 
-The full documentation, one page per feature, is in [documentation/](documentation/README.md).
+The full documentation, one page per feature, is in [documentation](documentation/README.md).
 
 ## Building
 
@@ -92,8 +92,13 @@ Settings > About > Install CLI links the program into your PATH.
 ## Where things are kept
 
 `~/Library/Application Support/Rev` on macOS, `$XDG_DATA_HOME/rev` on Linux (`REV_DATA_DIR`
-overrides): settings, the inbox, the outbox, cached discussions, clones of the repositories
-(Settings > Storage removes them), review progress, drafts and local comments.
+overrides): the inbox, the outbox, cached discussions, clones of the repositories (the
+Settings page > Storage removes them), review progress, drafts and local comments.
+
+Your settings and keys are two files, `settings.json` and `keymap.json`, in `~/.config/rev`
+(`REV_CONFIG_DIR` overrides). Cmd `,` opens the first; Rev > Settings in the menu bar, or the
+launcher, opens both and their defaults. See [settings](documentation/settings.md) and
+[keymap](documentation/keymap.md).
 
 ## Testing without a GitHub account
 

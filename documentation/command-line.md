@@ -50,6 +50,7 @@ Both fail, with exit code 1, when the path does not exist or is not in a git rep
 | Variable | What it does |
 | --- | --- |
 | `REV_DATA_DIR` | The [data folder](storage.md), instead of the default |
+| `REV_CONFIG_DIR` | The folder of `settings.json` and `keymap.json` (see [settings.md](settings.md)). Without it, and with `REV_DATA_DIR` set, it is `config` inside the data folder |
 | `REV_TOKEN` | The GitHub token, instead of the saved one or the GitHub CLI's |
 | `REV_API_BASE` | The address of the GitHub API (default `https://api.github.com`). Plain `http` is accepted for `localhost` and `127.0.0.1` only |
 | `REV_CLONE_BASE` | A folder of bare repositories (`<owner>/<repo>.git`) cloned from instead of github.com |

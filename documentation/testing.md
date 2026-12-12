@@ -27,7 +27,7 @@ in about 15 seconds, with no window, so it works on a machine without a display.
 | `tests/test_git.c`, `test_review.c` | Reading git's output; the store of reviewed changes |
 | `tests/test_hosting.c`, `test_tls.c` | The GitHub requests against `fake_github` (a stand-in in C, started as a child process); TLS |
 | `tests/test_properties.c` | Properties of those layers |
-| `tests/test_app.c` | The application's own logic: settings, the inbox's groups, local threads, the outbox, diffs read from git, syntax colors, reading GitHub's answers; examples and properties |
+| `tests/test_app.c` | The application's own logic: settings, the two themes, the keymap, the tabs of `settings.json` and `keymap.json`, the inbox's groups, local threads, the outbox, diffs read from git, syntax colors, reading GitHub's answers; examples and properties |
 | `tests/test_prop.c` | The property framework itself |
 
 Property tests and mutation testing have their own page:
@@ -44,7 +44,7 @@ runs `make unit` first, then `tests/smoke.sh` on the debug program, which checks
 | Part | What is checked |
 | --- | --- |
 | Command line | `--help`, `--version`, an unknown command fails, the agent's instructions, the icon written as a PNG |
-| GitHub | The inbox is drawn; a pull request is opened; a comment made on a line becomes a draft; the review reaches the server with its summary, the comment's file, line and side, and the right kind; Done deletes the notification; the outbox ends empty; the repository was cloned; the reviewed mark is saved |
+| GitHub | The inbox is drawn; a pull request is opened; a comment made on a line becomes a draft; the review reaches the server with its summary, the comment's file, line and side, and the right kind; Done, pressed with a key given by a `keymap.json`, deletes the notification; a second Done empties the inbox, whose Open Settings row opens `settings.json` in the dark theme, and saving other text in it writes the file and turns the application light; on macOS Open Keymap leaves the `keymap.json` there is and the default keymap is opened and drawn; the outbox ends empty; the repository was cloned; the reviewed mark is saved |
 | Menu bar (macOS only) | An item can be chosen; Back is grey with no history |
 | Local review | A new file is reverted (and deleted); another change is left alone; a comment is saved on its file |
 | Agent | `wait` returns the comment with its place; `reply`, `resolve`, `request-review`; a reply to a thread that does not exist fails |
@@ -135,6 +135,6 @@ What `make test` left (logs, requests, pictures) is kept as the artifact `test-o
 - Pictures are only checked for being there and not empty, not compared.
 - Not covered by a check: merging, closing and reopening, resolving threads on GitHub,
   suggestions, repositioning drafts, New changes, Later, the rules editor, system
-  notifications, the light theme, Linux.
+  notifications, following the system's light or dark mode, the Settings page, Linux.
 - Rev has never been run against the real GitHub in these tests: the stand-in answers what the
   code expects, which does not prove GitHub does.

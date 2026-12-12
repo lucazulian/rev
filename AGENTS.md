@@ -95,6 +95,8 @@ Everything outside `src/app` is a layer under the application (see "Do not edit"
 | `pull.c` | A pull request or issue: discussion, threads, status card, menus, the review dialog |
 | `diffview.c` | The diff view used by pull requests, commits and local reviews |
 | `files.c` | Files, blame, commits, search, a repository's page, a local repository's page |
+| `keymap.c` | The keys as named actions with their defaults, `keymap.json`, the key shown for an action |
+| `config.c` | `settings.json` and `keymap.json` in a tab, the defaults beside them, reading them again when they change |
 | `launcher.c` | The launcher, Go to, the sync panel, the base chooser, the connection page, settings |
 | `menus.c` | The menu bar of macOS: the table of items, which are grey, what choosing one does |
 | `cli.c` | `rev review`, `rev open`, `rev agent`, the hand-over to a running Rev, Install CLI, the icon as PNG |
@@ -193,8 +195,9 @@ Never run `clang-format` on the other source folders: they are not formatted uni
 
 There are two kinds. Unit tests and property tests (`tests/test_*.c`, one program,
 `rev_tests`) call the code directly: the layers, and the logic of `src/app` that needs no
-window (`tests/test_app.c`: what `store.c` saves and reads, the inbox's groups, the diffs and
-the lexer of `repo.c`, the parser of `gh.c`). The rest of the application is tested by running
+window (`tests/test_app.c`: what `store.c` saves and reads, the keymap and the files of
+`config.c`, the inbox's groups, the diffs and the lexer of `repo.c`, the parser of
+`gh.c`). The rest of the application is tested by running
 it: hidden, driven by a script, against `tests/fake_github.py` and the repositories of
 `tests/make_fixture.sh`. [documentation/testing.md](documentation/testing.md) describes the
 pieces and every script command;
@@ -244,7 +247,8 @@ Rules for running the application from an agent:
 - Redirect the run's output (`</dev/null >log 2>&1`): git may leave a background process that
   keeps a pipe open.
 
-Environment: `REV_DATA_DIR`, `REV_TOKEN`, `REV_API_BASE` (plain `http` only for `localhost`
+Environment: `REV_DATA_DIR`, `REV_CONFIG_DIR` (unset: `config` inside a given data folder),
+`REV_TOKEN`, `REV_API_BASE` (plain `http` only for `localhost`
 and `127.0.0.1`), `REV_CLONE_BASE` (a folder of bare repositories cloned from instead of
 github.com). Flags: `--script`, `--size WxH`, `--write-icon FILE SIZE`, `--help`, `--version`.
 
@@ -258,7 +262,9 @@ this file and in `documentation/building.md`.
 
 **A key.** Give it to the button it belongs to (`ui_button(&x, y, "Label", 'k', MOD_SHIFT,
 style)`) or test it with `ui_key` beside a `ui_hint`, so that `/` shows it. Add it to the
-feature's page and to `documentation/keyboard.md`.
+feature's page and to `documentation/keyboard.md`. To let the person change it, give it a row
+in `k_defaults` (`keymap.c`): its context, its key and a name; the views keep testing the
+default key. List the name in `documentation/keymap.md`.
 
 **An item of the menu bar.** A row in `k_bar` (`menus.c`) with the key the interface already
 hears: choosing the item presses that key. An action without a key gets a branch in
@@ -284,9 +290,11 @@ combined document, read it in `gh_parse_item`, and serve it from `tests/fake_git
 document cached by an older version lacks the key: treat it as empty.
 
 **A setting.** A field in `Settings` (`app.h`), its default and its reading in `settings_load`,
-its writing in `settings_save` (`store.c`), its control in `settings_view` (`launcher.c`), and
-the key in the `settings.json` example of `documentation/settings.md`. Unknown keys are
-ignored.
+its writing in `write_settings` (`store.c`), its control in `settings_view` (`launcher.c`), and
+the key in the `settings.json` example of `documentation/settings.md` and, with its comment, in
+`documentation/settings.example.jsonc` (a unit test fails when the two sets of keys differ).
+What Rev remembers by itself goes in `state.json` instead (`read_state`, `settings_save`).
+Unknown keys are ignored.
 
 **An icon.** A value in `Icon` (`app.h`) and its SVG string in `k_icons` (`ui.c`): one color,
 paths and simple shapes only (see `src/base/svg.h`). The files in `icons/` are embedded by the

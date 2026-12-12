@@ -201,7 +201,7 @@ PROP(settings_prop_any_file_gives_usable_settings, 400) {
         "preview", "own_pulls", "item_ping", "new_ping", "own_issues", "notifications"};
     Str text = gen_hostile(p, k_keys, ARRAY_LEN(k_keys));
     prop_note(p, "settings.json: %.*s", STR_ARG(text));
-    PROP_CHECK(os_write_file(store_path("settings.json"), text));
+    PROP_CHECK(os_write_file(config_path("settings.json"), text));
     settings_load();
     PROP_CHECK(settings_are_usable(&g.settings));
     // And they survive being written and read once more.
@@ -214,8 +214,10 @@ PROP(settings_prop_any_file_gives_usable_settings, 400) {
 
 TEST(settings_missing_file_gives_the_defaults) {
     app_begin();
-    os_remove_file(store_path("settings.json"));
+    os_remove_file(config_path("settings.json"));
+    os_remove_file(store_path("state.json"));
     settings_load();
+    CHECK_EQ(g.settings.theme, THEME_DARK);
     CHECK_EQ(g.settings.group_count, 2);
     CHECK_STR(CS(g.settings.groups[0].name), S("Requires me"));
     CHECK_EQ(g.settings.groups[0].rule_count, 1);
@@ -227,9 +229,598 @@ TEST(settings_missing_file_gives_the_defaults) {
     CHECK_STR(CS(g.settings.editor), S("code -g {file}:{line}"));
 }
 
+static u8 theme_of(const char *json) {
+    CHECK(os_write_file(config_path("settings.json"), str_from_cstr(json)));
+    settings_load();
+    return g.settings.theme;
+}
+
+TEST(settings_theme_is_a_name_or_a_mode_with_two_names) {
+    app_begin();
+    CHECK_EQ(theme_of("{\"theme\": \"rev-light\"}"), THEME_LIGHT);
+    CHECK_EQ(theme_of("{\"theme\": \"rev-dark\"}"), THEME_DARK);
+    CHECK_EQ(theme_of("{\"theme\": {\"mode\": \"system\", \"light\": \"rev-light\", "
+                      "\"dark\": \"rev-dark\"}}"),
+             THEME_SYSTEM);
+    CHECK_EQ(theme_of("{\"theme\": {\"mode\": \"light\"}}"), THEME_LIGHT);
+    // A theme Rev does not have leaves the default.
+    CHECK_EQ(theme_of("{\"theme\": \"solarized\"}"), THEME_DARK);
+    CHECK_EQ(theme_of("// a comment\n{\n}\n"), THEME_DARK);
+    os_remove_file(config_path("settings.json"));
+}
+
+// A file the person wrote, comments included, is left alone until a setting changes.
+TEST(settings_file_is_rewritten_only_when_a_setting_changed) {
+    app_begin();
+    Str mine = S("// mine\n{\"theme\": \"rev-light\"}\n");
+    CHECK(os_write_file(config_path("settings.json"), mine));
+    settings_load();
+    settings_add_recent("acme/widgets");
+    Str now;
+    CHECK(os_read_file(g.frame, config_path("settings.json"), &now));
+    CHECK_STR(now, mine);
+    g.settings.theme = THEME_DARK;
+    settings_save();
+    CHECK(os_read_file(g.frame, config_path("settings.json"), &now));
+    CHECK(!str_eq(now, mine));
+    settings_load();
+    CHECK_EQ(g.settings.theme, THEME_DARK);
+    CHECK_STR(CS(g.settings.recent[0]), S("acme/widgets"));
+    os_remove_file(config_path("settings.json"));
+}
+
+TEST(settings_default_text_reads_as_the_defaults) {
+    app_begin();
+    ByteBuf text = {0};
+    settings_default_text(&text);
+    CHECK(os_write_file(config_path("settings.json"), (Str){(char *)text.items, text.len}));
+    array_free(&text);
+    os_remove_file(store_path("state.json"));
+    settings_load();
+    Settings *read = arena_alloc(g.frame, Settings);
+    *read = g.settings;
+    os_remove_file(config_path("settings.json"));
+    settings_load();
+    CHECK(memcmp(read, &g.settings, sizeof *read) == 0);
+}
+
+// The example in the documentation is a settings.json: it is read without a message, says
+// what its comments say, and names every key Rev writes and no other.
+TEST(settings_example_of_the_documentation_is_read) {
+    app_begin();
+    Str text;
+    CHECK(os_read_file(g.frame, REV_SOURCE_DIR "/documentation/settings.example.jsonc", &text));
+    CHECK(os_write_file(config_path("settings.json"), text));
+    g.toast[0] = 0;
+    settings_load();
+    CHECK_STR(CS(g.toast), S(""));
+    const Settings *s = &g.settings;
+    CHECK_EQ(s->theme, THEME_SYSTEM);
+    CHECK_STR(CS(s->editor), S("zed {file}:{line}"));
+    CHECK(s->notifications && s->own_pulls && s->own_issues);
+    CHECK_EQ(s->group_count, 3);
+    CHECK_STR(CS(s->groups[0].name), S("Requires me"));
+    CHECK(s->groups[0].notify && s->groups[0].count);
+    CHECK_EQ(s->groups[0].rule_count, 1);
+    CHECK_EQ(s->groups[0].rules[0].new_ping, PING_MENTION | PING_REVIEW | PING_TEAM);
+    CHECK_STR(CS(s->groups[1].name), S("Work"));
+    CHECK_EQ(s->groups[1].rule_count, 2);
+    CHECK_STR(CS(s->groups[1].rules[0].repos), S("acme/*"));
+    CHECK_EQ(s->groups[1].rules[0].type, 1);
+    CHECK_STR(CS(s->groups[1].rules[1].authors), S("grace, linus"));
+    CHECK_EQ(s->groups[1].rules[1].item_ping, PING_MENTION | PING_REVIEW);
+    CHECK_STR(CS(s->groups[2].name), S("Everything else"));
+    CHECK_EQ(s->groups[2].rule_count, 0);
+
+    Str error = {0};
+    const JsonValue *example = json_parse(g.frame, text, &error);
+    ByteBuf written = {0};
+    settings_default_text(&written);
+    const JsonValue *defaults =
+        json_parse(g.frame, (Str){(char *)written.items, written.len}, &error);
+    CHECK(example && example->type == JSON_OBJECT && defaults && defaults->type == JSON_OBJECT);
+    if (example && defaults) {
+        CHECK_EQ(example->member_count, defaults->member_count);
+        for (u32 i = 0; i < defaults->member_count; i++) {
+            Str key = defaults->members[i].key;
+            if (!json_get(example, str_cstr(g.frame, key)))
+                fprintf(stderr, "settings.example.jsonc lacks \"%.*s\"\n", STR_ARG(key));
+            CHECK(json_get(example, str_cstr(g.frame, key)) != NULL);
+        }
+    }
+    array_free(&written);
+    os_remove_file(config_path("settings.json"));
+    settings_load();
+}
+
+// --- the keymap ------------------------------------------------------------------------------
+
+static void keymap_is(const char *json) {
+    g.connected = true;
+    g.overlay = OV_NONE;
+    g.focus = 0;
+    if (json)
+        CHECK(os_write_file(config_path("keymap.json"), str_from_cstr(json)));
+    else
+        os_remove_file(config_path("keymap.json"));
+    keymap_load();
+}
+
+// What a key becomes: "" when it does nothing.
+static const char *pressed(const char *keys) {
+    Event ev = {.kind = EV_KEY_DOWN};
+    CHECK(keymap_parse_keys(str_from_cstr(keys), &ev.key, &ev.mods));
+    if (!keymap_translate(&ev)) return "";
+    return keymap_keys_name(ev.key, ev.mods);
+}
+
+static void on_page(PageKind kind, u8 section) {
+    Tab t = {0};
+    Page *p = page_new(kind);
+    p->section = section;
+    array_push(&t.hist, p);
+    array_push(&g.tabs, t);
+    g.tab = (u32)g.tabs.len - 1;
+}
+
+static void off_page(void) {
+    Tab t = array_pop(&g.tabs);
+    page_free(t.hist.items[0]);
+    array_free(&t.hist);
+    g.tab = 0;
+}
+
+TEST(keymap_keys_are_read) {
+    app_begin();
+    u32 key, mods;
+    CHECK(keymap_parse_keys(S("cmd-shift-p"), &key, &mods));
+    CHECK_EQ(key, 'p');
+    CHECK_EQ(mods, MOD_CMD | MOD_SHIFT);
+    CHECK(keymap_parse_keys(S("ctrl-alt-pagedown"), &key, &mods));
+    CHECK_EQ(key, KEY_PAGE_DOWN);
+    CHECK_EQ(mods, MOD_CTRL | MOD_ALT);
+    CHECK(keymap_parse_keys(S("cmd--"), &key, &mods));
+    CHECK_EQ(key, '-');
+    CHECK(keymap_parse_keys(S("P"), &key, &mods));
+    CHECK_EQ(key, 'p');
+    CHECK(keymap_parse_keys(S("f12"), &key, &mods));
+    CHECK_EQ(key, KEY_F12);
+    CHECK(!keymap_parse_keys(S(""), &key, &mods));
+    CHECK(!keymap_parse_keys(S("cmd-"), &key, &mods));
+    CHECK(!keymap_parse_keys(S("cmd-k cmd-s"), &key, &mods));
+    CHECK(!keymap_parse_keys(S("hyper-p"), &key, &mods));
+    CHECK(!keymap_parse_keys(S("f13"), &key, &mods));
+    CHECK(!keymap_parse_keys(S(" "), &key, &mods));
+    CHECK(!keymap_parse_keys(S("\x80"), &key, &mods));
+    CHECK(!keymap_parse_keys(S("\x1f"), &key, &mods));
+    CHECK(keymap_parse_keys(S("!"), &key, &mods));
+    CHECK(keymap_parse_keys(S("~"), &key, &mods));
+    CHECK(keymap_parse_keys(S("A"), &key, &mods));
+    CHECK_EQ(key, 'a');
+    CHECK(keymap_parse_keys(S("Z"), &key, &mods));
+    CHECK_EQ(key, 'z');
+    CHECK(keymap_parse_keys(S("@"), &key, &mods));
+    CHECK_EQ(key, '@');
+    CHECK(keymap_parse_keys(S("["), &key, &mods));
+    CHECK_EQ(key, '[');
+    CHECK(keymap_parse_keys(S("space"), &key, &mods));
+    CHECK_EQ(key, ' ');
+    // A modifier alone is the name of nothing; twice, it is still one modifier.
+    CHECK(!keymap_parse_keys(S("shift-"), &key, &mods));
+    CHECK(keymap_parse_keys(S("cmd-cmd-p"), &key, &mods));
+    CHECK_EQ(mods, MOD_CMD);
+}
+
+TEST(keymap_without_a_file_leaves_every_key) {
+    app_begin();
+    // What an earlier file bound is forgotten with the file.
+    keymap_is("[{\"bindings\": {\"x\": \"next-row\", \"y\": \"previous-row\"}}]");
+    keymap_is(NULL);
+    CHECK_STR(CS(pressed("y")), S("y"));
+    CHECK_STR(CS(pressed("cmd-t")), S("cmd-t"));
+    CHECK_STR(CS(pressed("x")), S("x"));
+}
+
+TEST(keymap_a_bound_key_presses_the_default_key_of_its_action) {
+    app_begin();
+    keymap_is("// mine\n[{\"bindings\": {\"cmd-shift-r\": \"refresh\", \"x\": \"next-row\",},},]");
+    CHECK_STR(CS(pressed("cmd-shift-r")), S("cmd-r"));
+    CHECK_STR(CS(pressed("x")), S("j"));
+    // The default key still works, and a key nobody bound is itself.
+    CHECK_STR(CS(pressed("cmd-r")), S("cmd-r"));
+    CHECK_STR(CS(pressed("z")), S("z"));
+    keymap_is(NULL);
+}
+
+TEST(keymap_null_unbinds_and_an_unknown_action_does_nothing) {
+    app_begin();
+    keymap_is("[{\"bindings\": {\"cmd-w\": null, \"cmd-y\": \"no-such-action\"}}]");
+    CHECK_STR(CS(pressed("cmd-w")), S(""));
+    CHECK_STR(CS(pressed("cmd-y")), S(""));
+    keymap_is(NULL);
+}
+
+TEST(keymap_a_context_holds_only_on_its_page) {
+    app_begin();
+    keymap_is("[{\"context\": \"inbox\", \"bindings\": {\"x\": \"done\"}},"
+              " {\"context\": \"diff\", \"bindings\": {\"x\": \"toggle-reviewed\"}},"
+              " {\"bindings\": {\"y\": \"done\"}}]");
+    on_page(PG_INBOX, 0);
+    CHECK_STR(CS(pressed("x")), S("shift-d"));
+    CHECK_STR(CS(pressed("y")), S("shift-d"));
+    off_page();
+    on_page(PG_LOCAL, LS_REVIEW);
+    CHECK_STR(CS(pressed("x")), S("shift-r"));
+    // Done is not an action of a local review.
+    CHECK_STR(CS(pressed("y")), S(""));
+    off_page();
+    on_page(PG_SETTINGS, 0);
+    CHECK_STR(CS(pressed("x")), S("x"));
+    off_page();
+    keymap_is(NULL);
+}
+
+TEST(keymap_every_page_has_its_contexts) {
+    app_begin();
+    keymap_is("[{\"context\": \"pull\", \"bindings\": {\"x\": \"merge\"}},"
+              " {\"context\": \"diff\", \"bindings\": {\"y\": \"review\"}},"
+              " {\"context\": \"files\", \"bindings\": {\"z\": \"toggle-blame\"}}]");
+    static const struct {
+        PageKind kind;
+        u8 section;
+        const char *x, *y, *z;
+    } k_pages[] = {
+        {PG_INBOX, 0, "x", "y", "z"},
+        {PG_ITEM, SEC_DISCUSSION, "shift-m", "y", "z"},
+        {PG_ITEM, SEC_CHANGES, "shift-m", "r", "z"},
+        {PG_ITEM, SEC_COMMITS, "shift-m", "r", "z"},
+        {PG_REPO, RS_HOME, "x", "y", "z"},
+        {PG_REPO, RS_FILES, "x", "y", "b"},
+        {PG_REPO, RS_COMMITS, "x", "y", "z"},
+        {PG_LOCAL, LS_REVIEW, "x", "r", "z"},
+        {PG_LOCAL, LS_FILES, "x", "y", "b"},
+        {PG_LOCAL, LS_COMMITS, "x", "r", "z"},
+        {PG_LOCAL, LS_DISCUSSION, "x", "y", "z"},
+        {PG_SETTINGS, 0, "x", "y", "z"},
+    };
+    for (usize i = 0; i < ARRAY_LEN(k_pages); i++) {
+        on_page(k_pages[i].kind, k_pages[i].section);
+        CHECK_STR(CS(pressed("x")), CS(k_pages[i].x));
+        CHECK_STR(CS(pressed("y")), CS(k_pages[i].y));
+        CHECK_STR(CS(pressed("z")), CS(k_pages[i].z));
+        off_page();
+    }
+    // In a pull request's changes the diff's key wins over the pull request's.
+    keymap_is("[{\"context\": \"pull\", \"bindings\": {\"x\": \"merge\"}},"
+              " {\"context\": \"diff\", \"bindings\": {\"q\": \"resolve-thread\"}}]");
+    on_page(PG_ITEM, SEC_CHANGES);
+    CHECK_STR(CS(pressed("q")), S("shift-s"));
+    off_page();
+    keymap_is(NULL);
+}
+
+TEST(keymap_what_cannot_be_read_is_left_out) {
+    app_begin();
+    // Not a list: nothing is bound.
+    keymap_is("{\"bindings\": {\"x\": \"next-row\"}}");
+    CHECK_STR(CS(pressed("x")), S("x"));
+    keymap_is("[{\"bindings\": {\"x\": \"next-row\"}");
+    CHECK_STR(CS(pressed("x")), S("x"));
+    // A group without bindings, keys that name none and a context too long are skipped; the
+    // bindings around them are read. A value that is not a name unbinds.
+    keymap_is("[7, {\"context\": \"inbox\"}, {\"bindings\": [1]},"
+              " {\"bindings\": {\"hyper-q\": \"refresh\", \"x\": \"next-row\", \"y\": 3}},"
+              " {\"context\": \"a-context-far-too-long\", \"bindings\": {\"z\": \"refresh\"}},"
+              " {\"bindings\": {\"q\": \"previous-row\"}}]");
+    CHECK_STR(CS(pressed("x")), S("j"));
+    CHECK_STR(CS(pressed("y")), S(""));
+    CHECK_STR(CS(pressed("z")), S("z"));
+    CHECK_STR(CS(pressed("q")), S("k"));
+    // The first binding of a key is the one that holds; a key up is never changed.
+    keymap_is("[{\"bindings\": {\"x\": \"next-row\"}}, {\"bindings\": {\"x\": \"refresh\"}}]");
+    CHECK_STR(CS(pressed("x")), S("j"));
+    Event up = {.kind = EV_KEY_UP, .key = 'x'};
+    CHECK(keymap_translate(&up));
+    CHECK_EQ(up.key, 'x');
+    // Before the connection there are no pages, and no keys of theirs.
+    g.connected = false;
+    CHECK_STR(CS(pressed("x")), S("x"));
+    // The character a key types counts as the key, Shift aside.
+    g.connected = true;
+    Event ev = {.kind = EV_KEY_DOWN, .key = '7', .mods = MOD_SHIFT, .key_char = 'x'};
+    CHECK(keymap_translate(&ev));
+    CHECK_EQ(ev.key, 'j');
+    CHECK_EQ(ev.mods, 0);
+    CHECK_EQ(ev.key_char, 0);
+    keymap_is(NULL);
+}
+
+TEST(keymap_the_key_shown_follows_the_page) {
+    app_begin();
+    keymap_is("[{\"context\": \"inbox\", \"bindings\": {\"x\": \"done\", \"s\": null}}]");
+    u32 key = 'd', mods = MOD_SHIFT;
+    keymap_shown(&key, &mods);
+    CHECK_EQ(mods, MOD_SHIFT);
+    on_page(PG_INBOX, 0);
+    keymap_shown(&key, &mods);
+    CHECK_EQ(key, 'x');
+    CHECK_EQ(mods, 0);
+    key = 's', mods = 0;
+    keymap_shown(&key, &mods);
+    CHECK_EQ(key, 0);
+    // A menu or a dialog shows its own keys.
+    g.overlay = OV_ABOUT;
+    key = 'd', mods = MOD_SHIFT;
+    keymap_shown(&key, &mods);
+    CHECK_EQ(key, 'd');
+    g.overlay = OV_NONE;
+    off_page();
+    key = 'd', mods = MOD_SHIFT;
+    keymap_shown_anywhere(&key, &mods);
+    CHECK_EQ(key, 'd');
+    keymap_is(NULL);
+}
+
+TEST(keymap_says_what_it_cannot_read) {
+    app_begin();
+    g.toast[0] = 0;
+    keymap_is("[{\"bindings\": {\"x\": \"next-row\"}}]");
+    CHECK_STR(CS(g.toast), S(""));
+    keymap_is("[{\"bindings\": {\"hyper-q\": \"refresh\"}}]");
+    CHECK_STR(CS(g.toast), S("keymap: cannot read \"hyper-q\""));
+    keymap_is("{}");
+    CHECK_STR(CS(g.toast), S("keymap.json: must be a list of groups"));
+    g.toast[0] = 0;
+    keymap_is("[{");
+    CHECK(str_starts_with(CS(g.toast), S("keymap.json: ")));
+    // An action of another page is not an unknown one: the key does nothing, in silence.
+    keymap_is("[{\"bindings\": {\"x\": \"merge\", \"y\": \"no-such-action\"}}]");
+    g.toast[0] = 0;
+    CHECK_STR(CS(pressed("x")), S(""));
+    CHECK_STR(CS(g.toast), S(""));
+    CHECK_STR(CS(pressed("y")), S(""));
+    CHECK_STR(CS(g.toast), S("unknown action \"no-such-action\""));
+    g.toast[0] = 0;
+    keymap_is(NULL);
+}
+
+TEST(keymap_a_text_field_keeps_the_plain_keys) {
+    app_begin();
+    keymap_is("[{\"bindings\": {\"x\": \"next-row\", \"cmd-e\": \"refresh\"}},"
+              " {\"context\": \"field\", \"bindings\": {\"cmd-d\": \"send\"}}]");
+    CHECK_STR(CS(pressed("cmd-d")), S("cmd-d"));
+    g.focus = 7;
+    CHECK_STR(CS(pressed("x")), S("x"));
+    CHECK_STR(CS(pressed("cmd-e")), S("cmd-r"));
+    CHECK_STR(CS(pressed("cmd-d")), S("cmd-enter"));
+    g.focus = 0;
+    // A menu or a dialog hears its own keys.
+    g.overlay = OV_ABOUT;
+    CHECK_STR(CS(pressed("x")), S("x"));
+    keymap_is(NULL);
+}
+
+TEST(keymap_the_key_shown_is_the_persons) {
+    app_begin();
+    keymap_is("[{\"bindings\": {\"cmd-shift-r\": \"refresh\", \"cmd-w\": null}}]");
+    u32 key = 'r', mods = MOD_CMD;
+    keymap_shown_anywhere(&key, &mods);
+    CHECK_STR(CS(keymap_keys_name(key, mods)), S("cmd-shift-r"));
+    key = 'w', mods = MOD_CMD;
+    keymap_shown_anywhere(&key, &mods);
+    CHECK_EQ(key, 0);
+    key = 't', mods = MOD_CMD;
+    keymap_shown(&key, &mods);
+    CHECK_STR(CS(keymap_keys_name(key, mods)), S("cmd-t"));
+    keymap_is(NULL);
+}
+
+// The default keymap is a keymap.json: read as one, it changes no key.
+TEST(keymap_default_text_is_a_keymap_that_changes_nothing) {
+    app_begin();
+    ByteBuf text = {0};
+    keymap_default_text(&text);
+    array_push(&text, 0);
+    Arena *a = arena_new(KB(64));
+    Str error = {0};
+    JsonValue *v = json_parse(a, (Str){(char *)text.items, text.len - 1}, &error);
+    CHECK(v && v->type == JSON_ARRAY);
+    u32 seen = 0;
+    keymap_is((const char *)text.items);
+    for (u32 i = 0; v && i < v->item_count; i++) {
+        const JsonValue *b = json_get(v->items[i], "bindings");
+        Str context = json_str(json_get(v->items[i], "context"), S(""));
+        g.focus = str_eq(context, S("field")) ? 7 : 0;
+        if (str_eq(context, S("inbox"))) on_page(PG_INBOX, 0);
+        if (str_eq(context, S("pull"))) on_page(PG_ITEM, SEC_DISCUSSION);
+        if (str_eq(context, S("diff"))) on_page(PG_LOCAL, LS_REVIEW);
+        if (str_eq(context, S("files"))) on_page(PG_LOCAL, LS_FILES);
+        for (u32 k = 0; b && k < b->member_count; k++, seen++) {
+            const char *keys = str_cstr(a, b->members[k].key);
+            // In a field the plain keys are text.
+            if (g.focus && !strstr(keys, "cmd-") && !strstr(keys, "ctrl-")) continue;
+            CHECK_STR(CS(pressed(keys)), CS(keys));
+        }
+        if (context.len && !str_eq(context, S("field"))) off_page();
+    }
+    CHECK(seen > 60);
+    g.focus = 0;
+    arena_free(a);
+    array_free(&text);
+    keymap_is(NULL);
+}
+
+TEST(keymap_template_is_read_and_binds_nothing) {
+    app_begin();
+    ByteBuf text = {0};
+    keymap_template_text(&text);
+    array_push(&text, 0);
+    keymap_is((const char *)text.items);
+    array_free(&text);
+    CHECK_STR(CS(pressed("x")), S("x"));
+    CHECK_STR(CS(pressed("cmd-shift-r")), S("cmd-shift-r"));
+    keymap_is(NULL);
+}
+
+// Any name of a key that is read is written back as a name that reads the same.
+PROP(keymap_prop_keys_read_back, 300) {
+    app_begin();
+    static const char *const names[] = {"a",     "z",    "0",      "/",     "[",   "-",
+                                        ",",     "left", "pageup", "enter", "tab", "escape",
+                                        "space", "f1",   "f12",    "delete"};
+    const char *name = names[prop_range_u32(p, 0, (u32)ARRAY_LEN(names) - 1)];
+    u32 m = prop_range_u32(p, 0, 15);
+    const char *keys = fmt("%s%s%s%s%s", (m & 1) ? "ctrl-" : "", (m & 2) ? "alt-" : "",
+                           (m & 4) ? "cmd-" : "", (m & 8) ? "shift-" : "", name);
+    prop_note(p, "keys: %s", keys);
+    u32 key, mods, key2, mods2;
+    PROP_CHECK(keymap_parse_keys(str_from_cstr(keys), &key, &mods));
+    const char *back = keymap_keys_name(key, mods);
+    prop_note(p, "back: %s", back);
+    PROP_CHECK(keymap_parse_keys(str_from_cstr(back), &key2, &mods2));
+    PROP_CHECK(key == key2 && mods == mods2);
+}
+
+// --- the files in a tab ------------------------------------------------------------------------
+
+static bool same_color(Color a, Color b) {
+    return memcmp(&a, &b, sizeof a) == 0;
+}
+
+TEST(theme_dark_and_light_are_the_two_palettes) {
+    app_begin();
+    theme_set(true);
+    CHECK(same_color(T.bg, color_rgb(0x282c33)));
+    CHECK(same_color(T.text, color_rgb(0xacb2be)));
+    CHECK(same_color(T.accent, color_rgb(0x74ade8)));
+    CHECK(same_color(T.add_bg, color_rgb(0x39413e)));
+    CHECK(same_color(T.del_bg, color_rgb(0x40363d)));
+    CHECK(same_color(T.syn_keyword, color_rgb(0xb477cf)));
+    theme_set(false);
+    CHECK(same_color(T.bg, color_rgb(0xfafafa)));
+    CHECK(same_color(T.text, color_rgb(0x24292e)));
+    CHECK(same_color(T.accent, color_rgb(0x1d6fe0)));
+    theme_set(true);
+}
+
+// The tabs a test opened, closed again; the first stands for the inbox.
+static void tabs_begin(void) {
+    g.connected = true;
+    g.overlay = OV_NONE;
+    g.focus = 0;
+    on_page(PG_INBOX, 0);
+}
+
+static void tabs_end(void) {
+    while (g.tabs.len) off_page();
+}
+
+TEST(config_open_writes_the_file_there_is_not) {
+    app_begin();
+    tabs_begin();
+    os_remove_file(config_path("settings.json"));
+    os_remove_file(config_path("keymap.json"));
+    settings_load();
+    config_open(CFG_SETTINGS);
+    config_open(CFG_KEYMAP);
+    Str text;
+    CHECK(os_read_file(g.frame, config_path("settings.json"), &text));
+    CHECK(str_find(text, S("\"theme\": \"rev-dark\"")) != STR_NPOS);
+    CHECK(os_read_file(g.frame, config_path("keymap.json"), &text));
+    CHECK(str_starts_with(text, S("// Rev keymap.")));
+    // The defaults are not files.
+    config_open(CFG_DEFAULT_SETTINGS);
+    config_open(CFG_DEFAULT_KEYMAP);
+    CHECK_EQ(g.tabs.len, 5);
+    CHECK_EQ(g.tabs.items[4].hist.items[0]->kind, PG_CONFIG);
+    CHECK_EQ(g.tabs.items[4].hist.items[0]->section, CFG_DEFAULT_KEYMAP);
+    tabs_end();
+    os_remove_file(config_path("settings.json"));
+    os_remove_file(config_path("keymap.json"));
+}
+
+TEST(config_open_keeps_the_file_there_is_and_one_tab_for_it) {
+    app_begin();
+    tabs_begin();
+    Str mine = S("// mine\n[]\n");
+    CHECK(os_write_file(config_path("keymap.json"), mine));
+    config_open(CFG_KEYMAP);
+    config_open(CFG_DEFAULT_KEYMAP);
+    config_open(CFG_KEYMAP);
+    CHECK_EQ(g.tabs.len, 3);
+    CHECK_EQ(g.tab, 1);
+    Str text;
+    CHECK(os_read_file(g.frame, config_path("keymap.json"), &text));
+    CHECK_STR(text, mine);
+    // What is not one of the four opens nothing, and neither does the connection page.
+    config_open(CFG_DEFAULT_KEYMAP + 1);
+    g.connected = false;
+    config_open(CFG_SETTINGS);
+    CHECK_EQ(g.tabs.len, 3);
+    tabs_end();
+    os_remove_file(config_path("keymap.json"));
+}
+
+// A file changed by another program is read again, and a tab showing it reads it again too.
+TEST(config_poll_applies_a_file_that_changed) {
+    app_begin();
+    tabs_begin();
+    CHECK(os_write_file(config_path("settings.json"), S("{\"theme\": \"rev-light\"}")));
+    os_remove_file(config_path("keymap.json"));
+    config_reload();
+    CHECK_EQ(g.settings.theme, THEME_LIGHT);
+    CHECK_STR(CS(pressed("x")), S("x"));
+    config_open(CFG_SETTINGS);
+    Page *tab = g.tabs.items[1].hist.items[0];
+    tab->config_loaded = true;
+    // Nothing changed: nothing is read.
+    g.settings.theme = THEME_SYSTEM;
+    config_poll();
+    CHECK_EQ(g.settings.theme, THEME_SYSTEM);
+    CHECK(tab->config_loaded);
+    usleep(20000);
+    CHECK(os_write_file(config_path("settings.json"), S("{\"theme\": \"rev-dark\"}")));
+    config_poll();
+    CHECK_EQ(g.settings.theme, THEME_DARK);
+    CHECK(!tab->config_loaded);
+    // The keymap appearing is a change as well.
+    CHECK(os_write_file(config_path("keymap.json"), S("[{\"bindings\": {\"x\": \"next-row\"}}]")));
+    config_poll();
+    CHECK_STR(CS(pressed("x")), S("j"));
+    os_remove_file(config_path("keymap.json"));
+    config_poll();
+    CHECK_STR(CS(pressed("x")), S("x"));
+    tabs_end();
+    os_remove_file(config_path("settings.json"));
+    settings_load();
+}
+
+// A keymap.json of any content is read without harm, and a key then pressed is a key or nothing.
+PROP(keymap_prop_any_file_is_read, 400) {
+    app_begin();
+    static const char *const k_keys[] = {"context", "bindings", "cmd-t", "j",     "shift-d",
+                                         "inbox",   "refresh",  "done",  "cmd-,", "enter"};
+    Str text = gen_hostile(p, k_keys, ARRAY_LEN(k_keys));
+    prop_note(p, "keymap.json: %.*s", STR_ARG(text));
+    PROP_CHECK(os_write_file(config_path("keymap.json"), text));
+    g.connected = true;
+    g.overlay = OV_NONE;
+    g.focus = 0;
+    keymap_load();
+    static const char *const tries[] = {"j", "cmd-t", "shift-d", "enter", "cmd-,"};
+    for (usize i = 0; i < ARRAY_LEN(tries); i++) {
+        Event ev = {.kind = EV_KEY_DOWN};
+        PROP_CHECK(keymap_parse_keys(str_from_cstr(tries[i]), &ev.key, &ev.mods));
+        if (keymap_translate(&ev)) PROP_CHECK(keymap_keys_name(ev.key, ev.mods)[0] != 0);
+    }
+    os_remove_file(config_path("keymap.json"));
+    keymap_load();
+}
+
 TEST(settings_recent_keeps_the_newest_first_and_once) {
     app_begin();
-    os_remove_file(store_path("settings.json"));
+    os_remove_file(config_path("settings.json"));
+    os_remove_file(store_path("state.json"));
     settings_load();
     settings_add_recent("acme/widgets");
     settings_add_recent("acme/gears");

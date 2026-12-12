@@ -237,13 +237,15 @@ typedef struct Group {
     u32 rule_count;
 } Group;
 
+enum { THEME_SYSTEM, THEME_DARK, THEME_LIGHT };
+
 typedef struct Settings {
     Group groups[MAX_GROUPS]; // the last is the fallback: no rules
     u32 group_count;
     bool own_pulls, own_issues;
     bool notifications;
     char editor[200]; // "code -g {file}:{line}"
-    u8 theme;         // 0 system, 1 dark, 2 light
+    u8 theme;         // THEME_*
     bool preview;     // the inbox's preview pane
     char recent[12][300];
     u32 recent_count;
@@ -408,12 +410,14 @@ void local_agent_disconnect(const char *top);
 
 // --- pages and tabs ------------------------------------------------------------------------------
 
-typedef enum PageKind { PG_INBOX, PG_ITEM, PG_REPO, PG_LOCAL, PG_SETTINGS } PageKind;
+typedef enum PageKind { PG_INBOX, PG_ITEM, PG_REPO, PG_LOCAL, PG_SETTINGS, PG_CONFIG } PageKind;
 
 enum { SEC_DISCUSSION, SEC_CHANGES, SEC_COMMITS };           // an item
 enum { RS_HOME, RS_FILES, RS_COMMITS, RS_PULLS, RS_ISSUES }; // a repository
 enum { LS_REVIEW, LS_FILES, LS_COMMITS, LS_DISCUSSION };     // a local repository
 enum { SET_GENERAL, SET_INBOX, SET_NOTIFICATIONS, SET_STORAGE, SET_ABOUT };
+// What a PG_CONFIG page shows: the person's two files, and the defaults, which are not files.
+enum { CFG_SETTINGS, CFG_KEYMAP, CFG_DEFAULT_SETTINGS, CFG_DEFAULT_KEYMAP };
 enum { FILTER_UNREVIEWED, FILTER_REVIEWED, FILTER_ALL };
 
 typedef struct DiffRow DiffRow;
@@ -551,6 +555,9 @@ typedef struct Page {
     bool readme_loaded;
     bool was_listening;
     bool request_seen;
+    // PG_CONFIG: the text is in `comment`
+    bool config_loaded;
+    f32 config_h;
 } Page;
 
 typedef struct Tab {
@@ -628,6 +635,7 @@ typedef struct App {
     u64 out_next_id;
     bool out_busy;
     char data_dir[900];
+    char config_dir[900]; // settings.json and keymap.json
 
     // sync
     bool syncing;
@@ -708,6 +716,9 @@ void ui_tip(RectF r, const char *text);
 // A scroll offset moved by the wheel over r and kept within the content.
 void ui_scroll(RectF r, f32 content_h, f32 *scroll);
 void ui_scrollbar(RectF r, f32 content_h, f32 scroll);
+// A key as it is written beside an action ("\xe2\x8c\x98T"), the person's own when keymap.json
+// gave the action one; "" when it has none. In the frame's arena.
+const char *ui_key_text(u32 key, u32 mods);
 // A key badge, shown while hints are on.
 f32 ui_hint(f32 x, f32 y, u32 key, u32 mods);
 f32 ui_hint_w(u32 key, u32 mods);
@@ -750,7 +761,12 @@ void copy_str(char *out, usize cap, Str s);
 // ---------------------------------------------------------------------------------------
 
 void store_init(void);
-const char *store_path(const char *name); // <data>/name, in the frame's arena
+const char *store_path(const char *name);  // <data>/name, in the frame's arena
+const char *config_path(const char *name); // <configuration folder>/name, likewise
+// What settings.json would say with every key at its default.
+void settings_default_text(ByteBuf *out);
+// Writes settings.json as the settings now are, even when nothing changed.
+void settings_write_file(void);
 void settings_load(void);
 void settings_save(void);
 void settings_add_recent(const char *what);
@@ -918,6 +934,27 @@ void about_version(char *out, usize cap);
 
 // main.c
 int rev_main(int argc, char **argv); // the whole program; main (entry.c) only calls it
+
+// keymap.c
+// "cmd-shift-p" as a key and its modifiers. False when it names no key.
+bool keymap_parse_keys(Str s, u32 *key, u32 *mods);
+const char *keymap_keys_name(u32 key, u32 mods); // the reverse, in the frame's arena
+void keymap_load(void);                          // reads keymap.json; toasts what it cannot read
+// Turns a key the person bound into the default key of its action. False: the key does nothing.
+bool keymap_translate(Event *ev);
+// The key to show for what a default key does: where the keyboard now is, and in the menu bar.
+// Both zero when the person unbound it.
+void keymap_shown(u32 *key, u32 *mods);
+void keymap_shown_anywhere(u32 *key, u32 *mods);
+void keymap_default_text(ByteBuf *out);
+void keymap_template_text(ByteBuf *out); // what a new keymap.json holds
+
+// config.c
+void config_open(u32 which); // CFG_*: in a tab, creating the file when there is none
+void config_view(Page *p, RectF r);
+void config_reload(void); // reads settings.json and keymap.json again and applies them
+void config_poll(void);   // the same when one of the two changed on disk
+void apply_theme(void);   // main.c
 
 // menus.c
 void menus_install(void);

@@ -41,6 +41,20 @@ void store_init(void) {
 #endif
     }
     mkdirs(g.data_dir);
+    // The configuration folder, where the person's own files are. With a data folder given
+    // and no configuration folder, it is inside the data folder, so that a test or a demo
+    // that names a throwaway data folder never reads the person's settings.
+    const char *config = getenv("REV_CONFIG_DIR");
+    const char *xdg_config = getenv("XDG_CONFIG_HOME");
+    if (config && *config)
+        snprintf(g.config_dir, sizeof g.config_dir, "%s", config);
+    else if (over && *over)
+        snprintf(g.config_dir, sizeof g.config_dir, "%s/config", over);
+    else if (xdg_config && *xdg_config)
+        snprintf(g.config_dir, sizeof g.config_dir, "%s/rev", xdg_config);
+    else
+        snprintf(g.config_dir, sizeof g.config_dir, "%s/.config/rev", home);
+    mkdirs(g.config_dir);
     static const char *const subs[] = {"cache", "repos", "review", "drafts", "threads", "ipc"};
     for (u32 i = 0; i < ARRAY_LEN(subs); i++) {
         char p[1100];
@@ -51,6 +65,10 @@ void store_init(void) {
 
 const char *store_path(const char *name) {
     return fmt("%s/%s", g.data_dir, name);
+}
+
+const char *config_path(const char *name) {
+    return fmt("%s/%s", g.config_dir, name);
 }
 
 static bool write_atomic(const char *path, Str data) {
@@ -91,9 +109,12 @@ static JsonValue *read_json(Arena *arena, const char *path) {
 
 // --- settings ---------------------------------------------------------------------------------
 
-static void settings_defaults(void) {
-    Settings *s = &g.settings;
-    *s = (Settings){.own_pulls = true, .own_issues = false, .notifications = true, .preview = true};
+static void settings_defaults(Settings *s) {
+    *s = (Settings){.own_pulls = true,
+                    .own_issues = false,
+                    .notifications = true,
+                    .preview = true,
+                    .theme = THEME_DARK};
     snprintf(s->editor, sizeof s->editor, "code -g {file}:{line}");
     s->group_count = 2;
     s->groups[0] = (Group){.name = "Requires me", .notify = true, .count = true, .rule_count = 1};
@@ -101,63 +122,103 @@ static void settings_defaults(void) {
     s->groups[1] = (Group){.name = "Everything else", .notify = false, .count = true};
 }
 
-void settings_load(void) {
-    settings_defaults();
-    Arena *a = arena_new(KB(64));
-    JsonValue *v = read_json(a, store_path("settings.json"));
-    if (v && v->type == JSON_OBJECT) {
-        Settings *s = &g.settings;
-        s->own_pulls = json_bool(json_get(v, "own_pulls"), s->own_pulls);
-        s->own_issues = json_bool(json_get(v, "own_issues"), s->own_issues);
-        s->notifications = json_bool(json_get(v, "notifications"), s->notifications);
-        s->preview = json_bool(json_get(v, "preview"), s->preview);
-        s->theme = (u8)json_int(json_get(v, "theme"), 0);
-        if (json_get(v, "editor")) jcopy(s->editor, sizeof s->editor, json_get(v, "editor"));
-        JsonValue *groups = json_get(v, "groups");
-        if (groups && groups->type == JSON_ARRAY && groups->item_count) {
-            s->group_count = 0;
-            for (u32 i = 0; i < groups->item_count && s->group_count < MAX_GROUPS; i++) {
-                JsonValue *gv = groups->items[i];
-                Group *gr = &s->groups[s->group_count++];
-                *gr = (Group){0};
-                jcopy(gr->name, sizeof gr->name, json_get(gv, "name"));
-                gr->notify = json_bool(json_get(gv, "notify"), false);
-                gr->count = json_bool(json_get(gv, "count"), true);
-                JsonValue *rules = json_get(gv, "rules");
-                for (u32 k = 0; rules && k < rules->item_count && gr->rule_count < MAX_RULES; k++) {
-                    JsonValue *rv = rules->items[k];
-                    Rule *r = &gr->rules[gr->rule_count++];
-                    jcopy(r->repos, sizeof r->repos, json_get(rv, "repos"));
-                    jcopy(r->authors, sizeof r->authors, json_get(rv, "authors"));
-                    r->type = (u8)json_int(json_get(rv, "type"), 0);
-                    r->item_ping = (u8)json_int(json_get(rv, "item_ping"), 0);
-                    r->new_ping = (u8)json_int(json_get(rv, "new_ping"), 0);
-                }
-            }
-            // The last group is the fallback.
-            s->groups[s->group_count - 1].rule_count = 0;
-        }
-        JsonValue *recent = json_get(v, "recent");
-        for (u32 i = 0; recent && i < recent->item_count && i < ARRAY_LEN(s->recent); i++)
-            jcopy(s->recent[s->recent_count++], sizeof s->recent[0], recent->items[i]);
-        JsonValue *large = json_get(v, "large_ok");
-        for (u32 i = 0; large && i < large->item_count && i < ARRAY_LEN(s->large_ok); i++)
-            jcopy(s->large_ok[s->large_ok_count++], sizeof s->large_ok[0], large->items[i]);
+// "theme": a name, or { "mode": "system", "light": NAME, "dark": NAME }. A number is what
+// earlier versions wrote. False when it names a theme Rev does not have.
+static bool read_theme(const JsonValue *v, u8 *theme) {
+    if (!v) return true;
+    if (v->type == JSON_NUMBER) {
+        i64 n = json_int(v, THEME_DARK);
+        if (n >= THEME_SYSTEM && n <= THEME_LIGHT) *theme = (u8)n;
+        return true;
     }
-    arena_free(a);
+    if (v->type == JSON_OBJECT) {
+        Str mode = json_str(json_get(v, "mode"), S("system"));
+        Str light = json_str(json_get(v, "light"), S("rev-light"));
+        Str dark = json_str(json_get(v, "dark"), S("rev-dark"));
+        if (!str_eq(light, S("rev-light")) || !str_eq(dark, S("rev-dark"))) return false;
+        *theme = str_eq(mode, S("light"))  ? THEME_LIGHT
+                 : str_eq(mode, S("dark")) ? THEME_DARK
+                                           : THEME_SYSTEM;
+        return true;
+    }
+    if (v->type != JSON_STRING) return true; // a value of the wrong type is ignored
+    if (str_eq(v->string, S("rev-dark")))
+        *theme = THEME_DARK;
+    else if (str_eq(v->string, S("rev-light")))
+        *theme = THEME_LIGHT;
+    else
+        return false;
+    return true;
 }
 
-void settings_save(void) {
-    const Settings *s = &g.settings;
-    ByteBuf out = {0};
-    JsonWriter w = json_writer_pretty(&out, 2);
+// The settings in an object; what it leaves out keeps the value it has.
+static void read_settings(const JsonValue *v, Settings *s) {
+    s->own_pulls = json_bool(json_get(v, "own_pulls"), s->own_pulls);
+    s->own_issues = json_bool(json_get(v, "own_issues"), s->own_issues);
+    s->notifications = json_bool(json_get(v, "notifications"), s->notifications);
+    if (!read_theme(json_get(v, "theme"), &s->theme))
+        ui_toast("theme \"%.*s\" not found",
+                 (int)MIN(json_str(json_get(v, "theme"), S("")).len, 60),
+                 json_str(json_get(v, "theme"), S("")).ptr);
+    if (json_get(v, "editor")) jcopy(s->editor, sizeof s->editor, json_get(v, "editor"));
+    JsonValue *groups = json_get(v, "groups");
+    if (groups && groups->type == JSON_ARRAY && groups->item_count) {
+        s->group_count = 0;
+        for (u32 i = 0; i < groups->item_count && s->group_count < MAX_GROUPS; i++) {
+            JsonValue *gv = groups->items[i];
+            Group *gr = &s->groups[s->group_count++];
+            *gr = (Group){0};
+            jcopy(gr->name, sizeof gr->name, json_get(gv, "name"));
+            gr->notify = json_bool(json_get(gv, "notify"), false);
+            gr->count = json_bool(json_get(gv, "count"), true);
+            JsonValue *rules = json_get(gv, "rules");
+            for (u32 k = 0; rules && k < rules->item_count && gr->rule_count < MAX_RULES; k++) {
+                JsonValue *rv = rules->items[k];
+                Rule *r = &gr->rules[gr->rule_count++];
+                jcopy(r->repos, sizeof r->repos, json_get(rv, "repos"));
+                jcopy(r->authors, sizeof r->authors, json_get(rv, "authors"));
+                r->type = (u8)json_int(json_get(rv, "type"), 0);
+                r->item_ping = (u8)json_int(json_get(rv, "item_ping"), 0);
+                r->new_ping = (u8)json_int(json_get(rv, "new_ping"), 0);
+            }
+        }
+        // The last group is the fallback.
+        s->groups[s->group_count - 1].rule_count = 0;
+    }
+}
+
+// What Rev itself remembers, apart from the settings a person writes: read from state.json,
+// or from the settings file of an earlier version, which held both.
+static void read_state(const JsonValue *v, Settings *s) {
+    s->preview = json_bool(json_get(v, "preview"), s->preview);
+    s->recent_count = s->large_ok_count = 0;
+    JsonValue *recent = json_get(v, "recent");
+    for (u32 i = 0; recent && i < recent->item_count && i < ARRAY_LEN(s->recent); i++)
+        jcopy(s->recent[s->recent_count++], sizeof s->recent[0], recent->items[i]);
+    JsonValue *large = json_get(v, "large_ok");
+    for (u32 i = 0; large && i < large->item_count && i < ARRAY_LEN(s->large_ok); i++)
+        jcopy(s->large_ok[s->large_ok_count++], sizeof s->large_ok[0], large->items[i]);
+}
+
+// The settings as the text of settings.json.
+static void write_settings(ByteBuf *out, const Settings *s, const char *comment) {
+    array_append(out, (const u8 *)comment, strlen(comment));
+    JsonWriter w = json_writer_pretty(out, 4);
     json_begin_object(&w);
+    json_key(&w, "theme");
+    if (s->theme == THEME_SYSTEM) {
+        json_begin_object(&w);
+        wstr(&w, "mode", "system");
+        wstr(&w, "light", "rev-light");
+        wstr(&w, "dark", "rev-dark");
+        json_end_object(&w);
+    } else {
+        json_write_str(&w, s->theme == THEME_LIGHT ? S("rev-light") : S("rev-dark"));
+    }
+    wstr(&w, "editor", s->editor);
+    wbool(&w, "notifications", s->notifications);
     wbool(&w, "own_pulls", s->own_pulls);
     wbool(&w, "own_issues", s->own_issues);
-    wbool(&w, "notifications", s->notifications);
-    wbool(&w, "preview", s->preview);
-    wint(&w, "theme", s->theme);
-    wstr(&w, "editor", s->editor);
     json_key(&w, "groups");
     json_begin_array(&w);
     for (u32 i = 0; i < s->group_count; i++) {
@@ -182,6 +243,84 @@ void settings_save(void) {
         json_end_object(&w);
     }
     json_end_array(&w);
+    json_end_object(&w);
+    array_push(out, '\n');
+}
+
+#define SETTINGS_COMMENT "// Rev settings. Saved changes apply at once.\n"
+
+void settings_default_text(ByteBuf *out) {
+    Settings *s = malloc(sizeof *s);
+    ASSERT(s);
+    settings_defaults(s);
+    write_settings(out, s,
+                   "// The settings Rev uses when settings.json leaves a key out. This "
+                   "is not a file:\n// copy a key from here into settings.json to "
+                   "change it.\n");
+    free(s);
+}
+
+// The text settings.json has when it says what the settings now are: compared before writing,
+// so that a file the person wrote, with its comments, is only replaced when a setting changed.
+static ByteBuf g_settings_text;
+
+static void remember_settings_text(void) {
+    g_settings_text.len = 0;
+    write_settings(&g_settings_text, &g.settings, SETTINGS_COMMENT);
+}
+
+void settings_load(void) {
+    settings_defaults(&g.settings);
+    Arena *a = arena_new(KB(64));
+    const char *path = config_path("settings.json");
+    bool old_place = false;
+    if (!os_file_info(path).exists && os_file_info(store_path("settings.json")).exists) {
+        // An earlier version kept the settings, and what Rev remembers, in the data folder.
+        path = store_path("settings.json");
+        old_place = true;
+    }
+    Str text, error = {0};
+    if (os_read_file(a, path, &text)) {
+        JsonValue *v = json_parse(a, text, &error);
+        if (v && v->type == JSON_OBJECT) {
+            read_settings(v, &g.settings);
+            if (old_place) read_state(v, &g.settings);
+        } else if (v) {
+            ui_toast("settings.json: must be an object");
+        } else {
+            ui_toast("settings.json: %.*s", (int)MIN(error.len, 160), error.ptr);
+        }
+    }
+    if (!old_place) {
+        JsonValue *state = read_json(a, store_path("state.json"));
+        if (state && state->type == JSON_OBJECT) read_state(state, &g.settings);
+    }
+    arena_free(a);
+    if (old_place) {
+        g_settings_text.len = 0;
+        settings_save();
+        os_remove_file(store_path("settings.json"));
+    }
+    remember_settings_text();
+}
+
+void settings_write_file(void) {
+    g_settings_text.len = 0;
+    settings_save();
+}
+
+void settings_save(void) {
+    const Settings *s = &g.settings;
+    ByteBuf out = {0};
+    write_settings(&out, s, SETTINGS_COMMENT);
+    if (out.len != g_settings_text.len || memcmp(out.items, g_settings_text.items, out.len) != 0) {
+        write_atomic(config_path("settings.json"), (Str){(char *)out.items, out.len});
+        remember_settings_text();
+    }
+    out.len = 0;
+    JsonWriter w = json_writer_pretty(&out, 2);
+    json_begin_object(&w);
+    wbool(&w, "preview", s->preview);
     json_key(&w, "recent");
     json_begin_array(&w);
     for (u32 i = 0; i < s->recent_count; i++) json_write_str(&w, str_from_cstr(s->recent[i]));
@@ -191,7 +330,7 @@ void settings_save(void) {
     for (u32 i = 0; i < s->large_ok_count; i++) json_write_str(&w, str_from_cstr(s->large_ok[i]));
     json_end_array(&w);
     json_end_object(&w);
-    write_atomic(store_path("settings.json"), (Str){(char *)out.items, out.len});
+    write_atomic(store_path("state.json"), (Str){(char *)out.items, out.len});
     array_free(&out);
 }
 

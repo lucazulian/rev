@@ -81,9 +81,33 @@ whole inbox. The number on the Inbox tab does not change.
 ### When it is updated
 
 GitHub is asked every 60 seconds, and at once with Cmd `R` or Refresh in the
-[sync panel](sync.md). When the inbox is empty it says "All caught up".
+[sync panel](sync.md).
+
+### When it is empty
+
+An inbox with nothing in it shows, in place of the list and the preview, the logo, "All caught
+up" ("Checking GitHub…" while it asks) and what can be done from there. A row is chosen with a
+click; its key is at the right, and is yours when [keymap.json](keymap.md) changed it.
+
+| Row | Key | What it does |
+| --- | --- | --- |
+| Open a Repository or a Pull Request | Cmd `T` | The launcher (see [navigation.md](navigation.md)) |
+| Review a Local Repository | Cmd `O` | Picks a folder and opens its [local review](local-review.md) |
+| Refresh | Cmd `R` | Asks GitHub again |
+| Open Settings | Cmd `,` | `settings.json` in a tab (see [settings.md](settings.md)) |
+| Open Keymap | | `keymap.json` in a tab |
+| Shortcut Hints | `/` | Shows or hides the keys beside the buttons |
+
+Under **Recent** are the five repositories opened last, GitHub's and local: a click opens the
+repository's page, or the local review, in a new tab.
 
 ## Limits
+
+- The rows of the empty inbox are chosen with the pointer or with their own keys: there is no
+  cursor to move among them. An inbox whose filter matches nothing says "Nothing matches"
+  instead.
+- `make test` empties the inbox, checks that it was drawn and chooses Open Settings from it.
+  The other rows and Recent were only looked at in a picture.
 
 - Notifications that are not about a pull request or an issue (releases, discussions, security
   alerts, CI runs) are not shown.

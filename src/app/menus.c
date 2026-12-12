@@ -15,7 +15,11 @@ static const MenuDef k_bar[] = {
     {0, REV_NAME, NULL, 0, 0},
     {1, "About " REV_NAME, "about", 0, 0},
     {1, "-", NULL, 0, 0},
-    {1, "Settings\xe2\x80\xa6", "settings", MOD_CMD, ','},
+    {1, "Settings", NULL, 0, 0},
+    {2, "Open Settings", "open-settings", MOD_CMD, ','},
+    {2, "Open Default Settings", "open-default-settings", 0, 0},
+    {2, "Open Keymap", "open-keymap", 0, 0},
+    {2, "Open Default Keymap", "open-default-keymap", 0, 0},
     {1, "Install Command Line Tool", "install-cli", 0, 0},
     {1, "-", NULL, 0, 0},
     {1, "Hide " REV_NAME, "native:hide", MOD_CMD, 'h'},
@@ -103,13 +107,17 @@ void menus_install(void) {
         const MenuDef *d = &k_bar[i];
         // A key without Cmd or Ctrl is not given to the system: it would take the letter from
         // a text field.
-        bool chord = (d->mods & (MOD_CMD | MOD_CTRL)) != 0;
+        u32 key = d->key, mods = d->mods;
+        // The key keymap.json gave the action, when it gave one.
+        if (key && !(d->action && strncmp(d->action, "native:", 7) == 0))
+            keymap_shown_anywhere(&key, &mods);
+        bool chord = key && (mods & (MOD_CMD | MOD_CTRL)) != 0;
         items[i] = (MenuItem){.level = d->level,
                               .separator = d->title[0] == '-' && !d->title[1],
                               .title = d->title,
                               .action = d->action,
-                              .mods = chord ? d->mods : 0,
-                              .key = chord ? d->key : 0};
+                              .mods = chord ? mods : 0,
+                              .key = chord ? key : 0};
     }
     window_set_menus(g.window, items, (u32)ARRAY_LEN(items), menus_enabled, NULL);
 }
@@ -121,6 +129,14 @@ void menus_action(const char *action) {
         g.quit = true;
     } else if (is(action, "about")) {
         about_open();
+    } else if (is(action, "open-settings")) {
+        config_open(CFG_SETTINGS);
+    } else if (is(action, "open-default-settings")) {
+        config_open(CFG_DEFAULT_SETTINGS);
+    } else if (is(action, "open-keymap")) {
+        config_open(CFG_KEYMAP);
+    } else if (is(action, "open-default-keymap")) {
+        config_open(CFG_DEFAULT_KEYMAP);
     } else if (is(action, "sync-status")) {
         g.overlay = OV_SYNC;
     } else if (is(action, "install-cli")) {

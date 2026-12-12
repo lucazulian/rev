@@ -143,6 +143,7 @@ The application's own logic (`tests/test_app.c`):
 | Area | Properties |
 | --- | --- |
 | Settings | saved settings load back the same; a `settings.json` of any content gives usable settings (a fallback group, counts within their arrays) that survive another save and load |
+| Keymap | the name of any key reads back as the same key; a `keymap.json` of any content is read without harm, and a key pressed after it is a key or nothing |
 | Inbox groups | an item is in the first group whose rule names its repository, exactly or by its owner, whatever the case of the letters; a rule for another owner never takes it |
 | Local threads | saved threads load back the same; a threads file of any content (it is written by an agent) is read without harm and can be written and read again unchanged |
 | Outbox | saved entries load back the same, in order, with their drafts; an `outbox.json` of any content is read without harm |
@@ -236,11 +237,18 @@ Runs set `REV_PROP_SHRINK=0`, since a property that fails is enough to kill a mu
 | --- | --- | --- | --- |
 | `src/base/base64.c` | all | `base64` | 92.8% of 249 mutants |
 | `src/app/store.c` | the inbox's groups (`list_has`, `rule_matches`, `item_pings`, `item_group`) | `inbox_` | 94.1% of 136 mutants |
+| `src/app/keymap.c` | all | `keymap_` | 85.0% of 267 mutants |
 
 The first run on the inbox's groups scored 86.0%: nothing told the three pings apart, and no
 group had a second rule. Two tests were added for that. Eight survivors are left; most cannot
 change the behaviour (the index of the last group, which has no rules) or need a one-letter
-pattern to show. No other file has been run yet.
+pattern to show.
+
+The first run on the keymap scored 68.2%: no test went through the pages and their contexts,
+read a file with parts that cannot be read, or looked at the messages. Tests were added for
+the three. Of the 40 survivors, most are lengths of messages and of buffers, the second
+initialisation of the default table, and the text of the default keymap beyond what reading it
+back shows. No other file has been run yet.
 
 ## Limits
 

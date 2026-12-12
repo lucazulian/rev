@@ -32,11 +32,32 @@ wait idle
 key 1 cmd
 wait 200
 key j
-key d shift
+# Done, by the key the test's keymap.json gives it
+key x
 wait 1500
 wait idle
 shot $OUT/done.bmp
 menu Go > Back
+# the other item too: the inbox is empty, and shows what can be done
+key d shift
+wait 1500
+wait idle
+shot $OUT/empty.bmp
+# settings.json in a tab, from the empty inbox: replaced with other settings and saved
+click 700 495
+wait 300
+shot $OUT/settings-file.bmp
+click 700 300
+key a cmd
+text {"theme": "rev-light", "editor": "vi {file}"}
+key s cmd
+wait 300
+shot $OUT/settings-saved.bmp
+menu Rev > Settings > Open Keymap
+wait 300
+menu Rev > Settings > Open Default Keymap
+wait 300
+shot $OUT/default-keymap.bmp
 menu Rev > About Rev
 wait 200
 key enter

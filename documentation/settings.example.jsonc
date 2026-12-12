@@ -1,0 +1,84 @@
+// settings.example.jsonc: every key Rev reads from settings.json, with example values.
+//
+// Copy it to the configuration folder as settings.json:
+//   $REV_CONFIG_DIR/settings.json, else $REV_DATA_DIR/config/settings.json when
+//   REV_DATA_DIR is set, else $XDG_CONFIG_HOME/rev/settings.json,
+//   else ~/.config/rev/settings.json
+// or open the file Rev uses with Cmd , (Rev > Settings > Open Settings) and paste from here.
+//
+// Comments and trailing commas are allowed. Every key is optional: a missing key keeps the
+// default, an unknown key is ignored, and a file that does not parse gives the defaults and
+// a message that says why. The file is read again when it changes.
+//
+// "default:" in a comment is the value used when the key is absent.
+//
+// A change made in the Settings page writes the whole file again, without these comments.
+// The keys are in a second file, keymap.json: see keymap.md.
+{
+    // --- Appearance ----------------------------------------------------------------
+
+    // "rev-dark" (default), "rev-light", or an object that follows the system:
+    "theme": {
+        "mode": "system",               // "system", "light" or "dark"; default: "system"
+        "light": "rev-light",           // the theme of the light mode; only "rev-light"
+        "dark": "rev-dark",             // the theme of the dark mode; only "rev-dark"
+    },
+
+    // --- Editor --------------------------------------------------------------------
+
+    // The command that opens a file at a line: Cmd Shift Click in a local review, and
+    // "Open in editor" in its files. {file} and {line} are replaced; the file is quoted
+    // for the shell. Default: "code -g {file}:{line}"
+    "editor": "zed {file}:{line}",
+
+    // --- Notifications -------------------------------------------------------------
+
+    // A system notification when new activity arrives in a group whose "notify" is true
+    // while Rev is not the front window, and when an agent asks for a review.
+    "notifications": true,              // default: true
+
+    // --- Inbox ---------------------------------------------------------------------
+
+    "own_pulls": true,                  // your open pull requests are in the inbox; default: true
+    "own_issues": true,                 // and your own open issues; default: false
+
+    // The groups of the inbox, in the order they are shown: at most 12. An item is in the
+    // first group one of whose rules matches it. The last group takes what is left: its
+    // rules are not read. Default: "Requires me" (new mentions, review requests and team
+    // mentions; notify and count) and "Everything else" (count only).
+    "groups": [
+        {
+            "name": "Requires me",
+            "notify": true,             // system notifications for this group; default: false
+            "count": true,              // its items count in the badge; default: true
+            // At most 8 rules. A rule matches when all its conditions hold; an empty
+            // condition holds for everything.
+            "rules": [
+                {
+                    "repos": "",        // "owner/repo, owner/*": any one of them; "": any
+                    "authors": "",      // logins, separated by commas: any one; "": any
+                    "type": 0,          // 0 any, 1 pull requests, 2 issues
+                    // Why you were pinged, as a sum: 1 mention, 2 review request, 4 team.
+                    "item_ping": 0,     // any one, across all the activity of the item
+                    "new_ping": 7,      // any one, since you last marked it Done
+                },
+            ],
+        },
+        {
+            "name": "Work",
+            "notify": false,
+            "count": true,
+            "rules": [
+                { "repos": "acme/*", "authors": "", "type": 1, "item_ping": 0, "new_ping": 0 },
+                {
+                    "repos": "acme/widgets",
+                    "authors": "grace, linus",
+                    "type": 2,
+                    "item_ping": 3,     // a mention or a review request
+                    "new_ping": 0,
+                },
+            ],
+        },
+        { "name": "Everything else", "notify": false, "count": true, "rules": [] },
+    ],
+}

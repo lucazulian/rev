@@ -18,6 +18,14 @@ check() { # check <name> <command...>
     if "$@" >/dev/null 2>&1; then echo "  ok    $name"; else echo "  FAIL  $name"; FAILED=1; fi
 }
 script() { sed "s|\$OUT|$OUT|g" "$HERE/$1" > "$OUT/$1"; echo "$OUT/$1"; }
+# Whether the middle of a picture is light: the theme it was taken with.
+light() { python3 -c 'import sys
+d = open(sys.argv[1], "rb").read()
+start = int.from_bytes(d[10:14], "little")
+middle = start + (len(d) - start) // 2
+part = d[middle:middle + 3000]
+sys.exit(0 if sum(part) / len(part) > 170 else 1)' "$OUT/$1"; }
+dark() { test -s "$OUT/$1" && ! light "$1"; }
 picture() { test -s "$OUT/$1" && [ "$(wc -c < "$OUT/$1")" -gt 100000 ]; }
 
 echo "== command line"
@@ -30,6 +38,8 @@ check "the icon as a PNG" sh -c "'$REV' --write-icon '$OUT/icon.png' 64 && file 
 "$HERE/make_fixture.sh" "$FIX" >/dev/null || { echo "the fixture could not be made"; exit 1; }
 
 echo "== GitHub: inbox, pull request, review, Done"
+mkdir -p "$FIX/data/config"
+printf '[{"context": "inbox", "bindings": {"x": "done"}}]\n' > "$FIX/data/config/keymap.json"
 "$HERE/run.sh" "$FIX" "$(script github.script)" </dev/null >"$OUT/github.log" 2>&1
 check "the run ended well" test $? -eq 0
 LOG=$FIX/requests.log
@@ -39,11 +49,21 @@ check "the review was sent" grep -q 'POST /repos/acme/widgets/pulls/7/reviews' "
 check "with its summary" grep -q '"body": "Looks good overall."' "$LOG"
 check "with the comment on src/main.c:4" grep -q '"path": "src/main.c", "line": 4, "side": "RIGHT", "body": "This needs a test."' "$LOG"
 check "as a comment, not an approval" grep -q '"event": "COMMENT"' "$LOG"
-check "Done reached GitHub" grep -q 'DELETE /notifications/threads/102' "$LOG"
+check "Done, by a key of keymap.json, reached GitHub" grep -q 'DELETE /notifications/threads/102' "$LOG"
 if [ "$(uname)" = Darwin ]; then
     check "an item of the menu bar was chosen" grep -q '^menu Rev > About Rev: chosen' "$OUT/github.log"
     check "Back is grey with no history" grep -q '^menu Go > Back: disabled' "$OUT/github.log"
+    check "Open Keymap left the keymap.json there was" grep -q '"x": "done"' "$FIX/data/config/keymap.json"
+    check "and was chosen" grep -q '^menu Rev > Settings > Open Keymap: chosen' "$OUT/github.log"
+    check "the default keymap was opened" grep -q '^menu Rev > Settings > Open Default Keymap: chosen' "$OUT/github.log"
+    check "and drawn" picture default-keymap.bmp
 fi
+check "the second Done emptied the inbox" grep -q 'DELETE /notifications/threads/101' "$LOG"
+check "the empty inbox was drawn" picture empty.bmp
+check "its Open Settings opened settings.json in a tab" picture settings-file.bmp
+check "in the dark theme" dark settings-file.bmp
+check "Save wrote what was typed" grep -q '^{"theme": "rev-light", "editor": "vi {file}"}' "$FIX/data/config/settings.json"
+check "and the light theme was applied at once" light settings-saved.bmp
 check "the outbox is empty" sh -c "! grep -q '\"kind\"' '$FIX/data/outbox.json'"
 check "the repository was cloned" test -f "$FIX/data/repos/acme/widgets.git/HEAD"
 check "what was reviewed is kept" sh -c "cat '$FIX'/data/review/*.json | grep -q '[0-9a-f]\{16\}'"

@@ -13,74 +13,76 @@
 
 Theme T;
 
+// rev-dark and rev-light. The dark one has the colors of One Dark; the tints of a diff's
+// lines are the theme's green and red laid thinly over its background.
 void theme_set(bool dark) {
     if (dark) {
         T = (Theme){
-            .bg = color_rgb(0x0f1115),
-            .panel = color_rgb(0x15181e),
-            .raised = color_rgb(0x1c2028),
-            .border = color_rgb(0x2a2f3a),
-            .text = color_rgb(0xe6e8ec),
-            .dim = color_rgb(0x9aa2b1),
-            .faint = color_rgb(0x626a7a),
-            .accent = color_rgb(0x5b8def),
-            .on_accent = color_rgb(0xffffff),
-            .sel = color_rgb(0x1f2a44),
-            .hover = color_rgb(0x1a1e26),
-            .green = color_rgb(0x3fb950),
-            .red = color_rgb(0xf0635c),
-            .purple = color_rgb(0xa371f7),
-            .yellow = color_rgb(0xd9a441),
-            .blue = color_rgb(0x4c9aff),
-            .orange = color_rgb(0xe08a45),
-            .add_bg = color_rgb(0x12261a),
-            .del_bg = color_rgb(0x2d1618),
-            .add_word = color_rgb(0x1f5a32),
-            .del_word = color_rgb(0x6e2529),
-            .hunk_bg = color_rgb(0x171c28),
-            .input = color_rgb(0x0b0d11),
-            .code_bg = color_rgb(0x1a1e27),
-            .shadow = {0, 0, 0, 0.55f},
-            .syn_keyword = color_rgb(0xff7b72),
-            .syn_string = color_rgb(0xa5d6ff),
-            .syn_comment = color_rgb(0x7d8590),
-            .syn_number = color_rgb(0x79c0ff),
-            .syn_type = color_rgb(0xffa657),
-            .syn_func = color_rgb(0xd2a8ff),
+            .bg = color_rgb(0x282c33),
+            .panel = color_rgb(0x2f343e),
+            .raised = color_rgb(0x363c46),
+            .border = color_rgb(0x464b57),
+            .text = color_rgb(0xacb2be),
+            .dim = color_rgb(0x878a98),
+            .faint = color_rgb(0x5d636f),
+            .accent = color_rgb(0x74ade8),
+            .on_accent = color_rgb(0x1e2127),
+            .sel = color_rgb(0x3a4b5e),
+            .hover = color_rgb(0x2c313a),
+            .green = color_rgb(0xa1c181),
+            .red = color_rgb(0xd07277),
+            .purple = color_rgb(0xb477cf),
+            .yellow = color_rgb(0xdec184),
+            .blue = color_rgb(0x74ade8),
+            .orange = color_rgb(0xbf956a),
+            .add_bg = color_rgb(0x39413e),
+            .del_bg = color_rgb(0x40363d),
+            .add_word = color_rgb(0x52604e),
+            .del_word = color_rgb(0x63444b),
+            .hunk_bg = color_rgb(0x2f343e),
+            .input = color_rgb(0x21252b),
+            .code_bg = color_rgb(0x23272e),
+            .shadow = {0, 0, 0, 0.45f},
+            .syn_keyword = color_rgb(0xb477cf),
+            .syn_string = color_rgb(0xa1c181),
+            .syn_comment = color_rgb(0x5d636f),
+            .syn_number = color_rgb(0xbf956a),
+            .syn_type = color_rgb(0x6eb4bf),
+            .syn_func = color_rgb(0x73ade9),
         };
     } else {
         T = (Theme){
-            .bg = color_rgb(0xffffff),
-            .panel = color_rgb(0xf6f7f9),
+            .bg = color_rgb(0xfafafa),
+            .panel = color_rgb(0xeceef1),
             .raised = color_rgb(0xffffff),
-            .border = color_rgb(0xd9dde4),
-            .text = color_rgb(0x1c2028),
-            .dim = color_rgb(0x596273),
-            .faint = color_rgb(0x8e96a5),
-            .accent = color_rgb(0x2f6feb),
+            .border = color_rgb(0xd0d2d5),
+            .text = color_rgb(0x24292e),
+            .dim = color_rgb(0x6b737c),
+            .faint = color_rgb(0x9ca0a8),
+            .accent = color_rgb(0x1d6fe0),
             .on_accent = color_rgb(0xffffff),
-            .sel = color_rgb(0xdde8ff),
-            .hover = color_rgb(0xeef0f4),
-            .green = color_rgb(0x1a7f37),
-            .red = color_rgb(0xcf222e),
-            .purple = color_rgb(0x8250df),
-            .yellow = color_rgb(0x9a6700),
-            .blue = color_rgb(0x0969da),
-            .orange = color_rgb(0xbc4c00),
-            .add_bg = color_rgb(0xe6ffec),
-            .del_bg = color_rgb(0xffebe9),
-            .add_word = color_rgb(0xabf2bc),
-            .del_word = color_rgb(0xffc0c0),
-            .hunk_bg = color_rgb(0xeef4ff),
+            .sel = color_rgb(0xcadcf8),
+            .hover = color_rgb(0xf0f0f0),
+            .green = color_rgb(0x2a9d4a),
+            .red = color_rgb(0xd03a3a),
+            .purple = color_rgb(0x7048e8),
+            .yellow = color_rgb(0xb7791f),
+            .blue = color_rgb(0x1d6fe0),
+            .orange = color_rgb(0xe67700),
+            .add_bg = color_rgb(0xe3f1e6),
+            .del_bg = color_rgb(0xf8e3e3),
+            .add_word = color_rgb(0xbbdec4),
+            .del_word = color_rgb(0xf0bfbf),
+            .hunk_bg = color_rgb(0xeceef1),
             .input = color_rgb(0xffffff),
-            .code_bg = color_rgb(0xf0f2f5),
+            .code_bg = color_rgb(0xf0f1f3),
             .shadow = {0, 0, 0, 0.25f},
-            .syn_keyword = color_rgb(0xcf222e),
-            .syn_string = color_rgb(0x0a3069),
-            .syn_comment = color_rgb(0x6e7781),
-            .syn_number = color_rgb(0x0550ae),
-            .syn_type = color_rgb(0x953800),
-            .syn_func = color_rgb(0x8250df),
+            .syn_keyword = color_rgb(0xa626a4),
+            .syn_string = color_rgb(0x50a14f),
+            .syn_comment = color_rgb(0x9ca0a8),
+            .syn_number = color_rgb(0x986801),
+            .syn_type = color_rgb(0xc18401),
+            .syn_func = color_rgb(0x4078f2),
         };
     }
 }
@@ -549,6 +551,8 @@ static const char *key_label(u32 key, u32 mods) {
     default:
         if (key >= 'a' && key <= 'z')
             snprintf(name, sizeof name, "%c", (char)(key - 32));
+        else if (key <= ' ' || key >= 127)
+            key_to_name(key, name, sizeof name) || snprintf(name, sizeof name, "?");
         else
             snprintf(name, sizeof name, "%c", (char)key);
     }
@@ -562,13 +566,22 @@ static const char *key_label(u32 key, u32 mods) {
 #endif
 }
 
+const char *ui_key_text(u32 key, u32 mods) {
+    keymap_shown(&key, &mods);
+    return key ? key_label(key, mods) : "";
+}
+
 f32 ui_hint_w(u32 key, u32 mods) {
     if (!g.hints || !key) return 0;
+    keymap_shown(&key, &mods);
+    if (!key) return 0;
     return text_w(F_SMALL, CS(key_label(key, mods))) + px(10);
 }
 
 f32 ui_hint(f32 x, f32 y, u32 key, u32 mods) {
     if (!g.hints || !key) return x;
+    keymap_shown(&key, &mods);
+    if (!key) return x;
     Str label = CS(key_label(key, mods));
     f32 w = text_w(F_SMALL, label) + px(8), h = fm(F_SMALL).line_height + px(2);
     draw_box((RectF){x, y, w, h}, T.yellow, px(4), 0, T.yellow);
@@ -591,7 +604,7 @@ bool ui_button(f32 *x, f32 y, const char *label, u32 key, u32 mods, int style) {
     bool hover = ui_hover(r);
     Color fill = T.raised, text = T.text, border = T.border;
     if (style == BTN_PRIMARY) fill = T.accent, text = T.on_accent, border = T.accent;
-    if (style == BTN_GREEN) fill = T.green, text = color_rgb(0xffffff), border = T.green;
+    if (style == BTN_GREEN) fill = T.green, text = T.on_accent, border = T.green;
     if (style == BTN_DANGER) text = T.red;
     if (style == BTN_GHOST) fill = (Color){0}, border = (Color){0}, text = T.dim;
     if (hover) {
