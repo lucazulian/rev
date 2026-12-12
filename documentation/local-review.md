@@ -50,7 +50,8 @@ The view is the one described in [changes.md](changes.md): the file tree, hunks,
 
 ### Comments
 
-Shift `C` on a line (held, to select several) writes a comment. It is saved at once, on this
+Shift `C` on a line, or its `+`, writes a comment; dragging from the `+`, or holding Shift
+`C`, selects several lines (see [changes.md](changes.md)). It is saved at once, on this
 computer only; there are no drafts and no review to submit.
 
 Comments follow the code: when the file changes, a comment is placed where the text of its line

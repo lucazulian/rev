@@ -448,7 +448,9 @@ typedef struct DiffView {
     u64 compose_edit;  // a draft being changed
     bool compose_suggest;
     TextEdit compose;
-    bool selecting; // Shift C held: lines being selected with the pointer
+    // Lines being selected with the pointer, from select_row to the row under it: while
+    // Shift C is held, or while the button pressed on a line's + is (select_drag).
+    bool selecting, select_drag;
     u32 select_row;
     u64 reposition;    // a stale draft waiting for its new line
     u64 show_original; // a thread whose original lines are shown

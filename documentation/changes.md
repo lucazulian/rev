@@ -61,8 +61,12 @@ cursor's line.
 
 ### Comments on lines
 
-Shift `C` on a line, or the `+` that appears at its left, opens a box under it. To comment on
-several lines, hold Shift `C` and move the pointer to the last line, then release.
+Shift `C` on a line, or a click on the `+` that appears at its left, opens a box under it.
+
+To comment on several lines, press the `+` of the first (or of the last), drag to the other end
+and release: the lines between are highlighted while you drag, and the box opens under the
+last. From the keyboard, hold Shift `C` on one end, move the pointer to the other and release
+the key. The comment quotes all the lines.
 
 On a pull request such a comment is a draft of your [review](reviews.md). Threads already on
 the pull request are shown under their lines, with Reply (Shift `C`) and Resolve (Shift `S`).
@@ -85,6 +89,11 @@ In the diff of one commit, only the threads that sit exactly on its lines are sh
 
 - One column only: no side-by-side view.
 - Whole files that are binary are named but not shown; images are not rendered.
+- A selection of several lines does not scroll the view: both ends must be on screen. Its
+  lines must be of one file, and on a pull request of one hunk (see [reviews.md](reviews.md)).
+  The button released elsewhere comments on the line it was pressed on.
+- Dragging from the `+` is checked by `make test` in a local review, not on a pull request;
+  holding Shift `C` has no check.
 - Lines longer than 600 bytes are cut.
 - Whitespace changes cannot be hidden.
 - Syntax colors come from a small built-in lexer (keywords, strings, comments, numbers), not a

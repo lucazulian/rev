@@ -112,7 +112,8 @@ tests/run.sh /tmp/revtest script.txt review /tmp/revtest/work
 ```
 
 A script is lines of `key <k> [cmd+shift]`, `text <text>`, `click x y`, `cmdclick x y`,
-`move x y`, `scroll x y dy`, `wait <ms|idle>`, `shot <file.bmp>`, `quit`.
+`press x y`, `release x y`, `move x y`, `scroll x y dy`, `wait <ms|idle>`, `shot <file.bmp>`,
+`quit`.
 
 ## What it does not do
 

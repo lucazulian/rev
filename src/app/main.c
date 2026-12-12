@@ -771,6 +771,18 @@ static void run_script(const char *path) {
             ev.kind = EV_MOUSE_UP;
             handle(&ev);
             settle(60);
+        } else if (strcmp(cmd, "press") == 0 || strcmp(cmd, "release") == 0) {
+            float x = 0, y = 0;
+            sscanf(rest, "%f %f", &x, &y);
+            Event mv = {.kind = EV_MOUSE_MOVE, .x = x * g.scale, .y = y * g.scale};
+            handle(&mv);
+            Event ev = {.kind = cmd[0] == 'p' ? EV_MOUSE_DOWN : EV_MOUSE_UP,
+                        .x = mv.x,
+                        .y = mv.y,
+                        .button = 1,
+                        .clicks = 1};
+            handle(&ev);
+            settle(60);
         } else if (strcmp(cmd, "move") == 0) {
             float x = 0, y = 0;
             sscanf(rest, "%f %f", &x, &y);

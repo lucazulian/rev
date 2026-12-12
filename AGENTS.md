@@ -220,8 +220,8 @@ tests/run.sh /tmp/revtest my.script review /tmp/revtest/work   # a local review
 ```
 
 A script is one command per line: `key <k> [cmd+shift]`, `text <text>`, `click x y`,
-`cmdclick x y`, `move x y`, `scroll x y dy`, `wait <ms>`, `wait idle`, `menu <path>`,
-`shot <file.bmp>`, `quit`. Coordinates are in points; the tests use a 1400x900 window.
+`cmdclick x y`, `move x y`, `press x y`, `release x y`, `scroll x y dy`, `wait <ms>`,
+`wait idle`, `menu <path>`, `shot <file.bmp>`, `quit`. Coordinates are in points; the tests use a 1400x900 window.
 
 To see what a change looks like, take a picture and read it:
 

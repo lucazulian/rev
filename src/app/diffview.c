@@ -1174,15 +1174,24 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
             }
         }
     }
-    if (dv->selecting && g.ev.kind == EV_KEY_UP && (g.ev.key == 'c' || g.ev.key_char == 'C')) {
-        dv->selecting = false;
+    // The selection ends where it is released: the key that was held, or the button.
+    bool released = dv->select_drag
+                        ? g.ev.kind == EV_MOUSE_UP && g.ev.button == 1
+                        : g.ev.kind == EV_KEY_UP && (g.ev.key == 'c' || g.ev.key_char == 'C');
+    if (dv->selecting && released) {
+        bool drag = dv->select_drag;
+        dv->selecting = dv->select_drag = false;
         u32 a = dv->select_row, b = dv->use_hover && hover >= 0 ? (u32)hover : dv->select_row;
         if (a < dv->rows.len && b < dv->rows.len) {
+            const struct DiffRow *ra = &dv->rows.items[a], *rb = &dv->rows.items[b];
+            // The button released off the lines of the file comments on the line it was
+            // pressed on.
+            if (drag && (rb->kind != ROW_LINE || rb->file != ra->file)) b = a, rb = ra;
             if (a > b) {
                 u32 t = a;
                 a = b, b = t;
+                ra = &dv->rows.items[a], rb = &dv->rows.items[b];
             }
-            const struct DiffRow *ra = &dv->rows.items[a], *rb = &dv->rows.items[b];
             if (ra->kind == ROW_LINE && rb->kind == ROW_LINE && ra->file == rb->file) {
                 const DFile *file = &d->files[rb->file];
                 const DLine *la = &file->hunks[ra->hunk].lines[ra->line];
@@ -1335,8 +1344,11 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
                 draw_icon(IC_PLUS, plus.x + px(2), plus.y + (row->h - px(14)) / 2, px(14),
                           T.on_accent);
                 ui_hint(plus.x + px(22), y, 'c', MOD_SHIFT);
+                // Pressed: the comment is on this line, or on the lines down to where the
+                // button is released.
                 if (ui_click(plus)) {
-                    compose_open_line(dv, row->file, l, 0);
+                    dv->selecting = dv->select_drag = true;
+                    dv->select_row = (u32)i;
                     break;
                 }
             }

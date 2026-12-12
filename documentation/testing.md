@@ -46,8 +46,8 @@ runs `make unit` first, then `tests/smoke.sh` on the debug program, which checks
 | Command line | `--help`, `--version`, an unknown command fails, the agent's instructions, the icon written as a PNG |
 | GitHub | The inbox is drawn; a pull request is opened; a comment made on a line becomes a draft; the review reaches the server with its summary, the comment's file, line and side, and the right kind; Done, pressed with a key given by a `keymap.json`, deletes the notification; a second Done empties the inbox, whose Open Settings row opens `settings.json` in the dark theme, and saving other text in it writes the file and turns the application light; on macOS Open Keymap leaves the `keymap.json` there is and the default keymap is opened and drawn; the outbox ends empty; the repository was cloned; the reviewed mark is saved |
 | Menu bar (macOS only) | An item can be chosen; Back is grey with no history |
-| Local review | A new file is reverted (and deleted); another change is left alone; a comment is saved on its file |
-| Agent | `wait` returns the comment with its place; `reply`, `resolve`, `request-review`; a reply to a thread that does not exist fails |
+| Local review | A new file is reverted (and deleted); another change is left alone; a comment is saved on its file; a comment made by dragging from the `+` of a line is on the three lines dragged over |
+| Agent | `wait` returns the comments with their place, the one on several lines with its lines; `reply`, `resolve`, `request-review`; a reply to a thread that does not exist fails |
 | Sanitizers | No report in the logs of the runs |
 
 It needs a display: the window is hidden, but it is a real window. Each check prints `ok` or
@@ -88,6 +88,7 @@ from the top left of the window, whose size is 1400x900 in the tests (`--size`).
 | `click <x> <y>` | Moves the pointer there and clicks |
 | `cmdclick <x> <y>` | The same with Cmd held |
 | `move <x> <y>` | Moves the pointer |
+| `press <x> <y>`, `release <x> <y>` | Moves the pointer there and presses, or releases, the button: the two ends of a drag |
 | `scroll <x> <y> <dy>` | Scrolls at that point |
 | `wait <ms>` | Lets the application run for that long |
 | `wait idle` | Waits until no background work is left |

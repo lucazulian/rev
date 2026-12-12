@@ -75,6 +75,7 @@ check "the review was drawn" picture local.bmp
 check "the new file was reverted" test ! -e "$FIX/work/src/extra.h"
 check "the other change was left" sh -c "git -C '$FIX/work' status --short | grep -q '^ M src/main.c'"
 check "the comment is kept" sh -c "cat '$FIX'/data/threads/*.json | grep -q 'rename it back to gear'"
+check "a comment made by dragging from a line's + is on the lines 4 to 6" sh -c "cat '$FIX'/data/threads/*.json | grep -A1 '\"line\": 6' | grep -q '\"start_line\": 4'"
 check "on its file" sh -c "cat '$FIX'/data/threads/*.json | grep -q '\"path\": \"src/main.c\"'"
 
 echo "== agent"
@@ -85,10 +86,11 @@ WAIT=$!
 wait $WAIT
 check "wait ends with the comment" test $? -eq 0
 check "and prints it" grep -q 'person: Why cog' "$OUT/agent.txt"
-check "with its place" grep -q '^\[thread 1\] src/main.c:4' "$OUT/agent.txt"
-check "reply" sh -c "'$REV' agent reply 1 'Renamed back to gear.' | grep -q 'Replied to thread 1'"
+check "with its place" grep -q '^\[thread 3\] src/main.c:4$' "$OUT/agent.txt"
+check "and the comment on three lines, with their text" sh -c "grep -A3 '^\[thread 1\] src/main.c:6 (lines 4-6)' '$OUT/agent.txt' | grep -q 'widget_free(w);'"
+check "reply" sh -c "'$REV' agent reply 3 'Renamed back to gear.' | grep -q 'Replied to thread 3'"
 check "the reply is in the thread" sh -c "'$REV' agent threads | grep -q 'agent: Renamed back to gear.'"
-check "resolve" sh -c "'$REV' agent resolve 1 && '$REV' agent threads | grep -q 'No open threads'"
+check "resolve" sh -c "'$REV' agent resolve 1 && '$REV' agent resolve 3 && '$REV' agent threads | grep -q 'No open threads'"
 check "a reply to no thread fails" sh -c "! '$REV' agent reply 99 nothing"
 check "request-review" sh -c "'$REV' agent request-review 'ready' && cat '$FIX'/data/threads/*.json | grep -q '\"review_requested\": true'"
 "$REV" agent stop
