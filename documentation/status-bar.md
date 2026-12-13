@@ -15,7 +15,7 @@ From the right edge:
 
 | Meter | What it shows |
 | --- | --- |
-| `3.60 ms 110 fps` and a graph | The time Rev spent producing each of the last 120 frames, averaged, and how many it draws a second. Green within 8 ms, the budget; red over it. One bar per frame: green under half the budget, yellow under it, red over it |
+| `3.60 ms 110 fps` and a graph | The time Rev spent producing each of the last 120 frames, averaged, and how many it draws a second. Green within 8 ms, the budget; red over it. One bar per frame: green under half the budget, yellow under it, red over it. The graph is as wide on every display, so on one without high-density pixels it has room for only the last 60 |
 | `CPU 2%`, `RAM 238 MB` and two graphs | The processor Rev uses, as a share of one core (above 100% with several threads busy; yellow from 90%), and its memory, each over the last half minute, sampled twice a second |
 | `Input 17.6 ms` | Only while telemetry is on: see below |
 
@@ -136,6 +136,8 @@ format (`"format": "rev-telemetry", "version": 1`).
 - Memory by part names only two parts of Rev, both estimates; the rest is "Other".
 - The frame time is the time Rev spends producing a frame, not the time until the screen
   shows it.
+- On a display without high-density pixels the graph of the frames shows the last 60 frames,
+  not 120: a bar is at least one pixel wide.
 - The watchdog measures time spent busy, not time spent waiting for input: Rev left idle is
   not hung. It reports a hang once, and logs how long it lasted when it ends.
 - A crash report has the backtrace of the thread that crashed; a hang report has the main

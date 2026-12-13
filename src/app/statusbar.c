@@ -168,14 +168,30 @@ static void sample_memory(void) {
         memory_parts(parts, n, u->last_memory, u->memory_parts, ARRAY_LEN(u->memory_parts));
 }
 
-// The last USAGE_SAMPLES samples, one bar each, oldest on the left, scaled to `full`.
+// A graph of the bar is as wide in points at every scale, so the items of the bar are where
+// they are whatever the display: bars of whole pixels, as many of the newest samples as fit.
+typedef struct BarGraph {
+    f32 bar_w, w;
+    u32 slots;
+} BarGraph;
+
+static BarGraph bar_graph(f32 points_per_sample, u32 samples) {
+    BarGraph b;
+    b.w = px(points_per_sample * (f32)samples);
+    b.bar_w = MAX(1, roundf(g.scale * points_per_sample));
+    b.slots = MIN(samples, (u32)(b.w / b.bar_w));
+    return b;
+}
+
+// The newest samples that fit, one bar each, oldest on the left, scaled to `full`.
 static void sparkline(const UsageMeter *u, const f32 *values, f32 full, f32 x, f32 base, f32 h,
-                      f32 bar_w, Color c) {
-    u32 n = MIN(u->count, USAGE_SAMPLES);
-    for (u32 i = 0; i < n; i++) {
+                      BarGraph b, Color c) {
+    u32 n = MIN(u->count, USAGE_SAMPLES), shown = MIN(n, b.slots);
+    f32 right = x + b.w;
+    for (u32 i = n - shown; i < n; i++) {
         f32 v = usage_at(u, values, n, i);
         f32 bh = MAX(1, roundf(h * CLAMP(v / full, 0.04f, 1.0f)));
-        draw_rect((RectF){x + (f32)(USAGE_SAMPLES - n + i) * bar_w, base - bh, bar_w, bh}, c);
+        draw_rect((RectF){right - (f32)(n - i) * b.bar_w, base - bh, b.bar_w, bh}, c);
     }
 }
 
@@ -188,8 +204,8 @@ static f32 pill_h(void) {
 static f32 usage_draw(const UsageMeter *u, f32 right, f32 top) {
     if (!u->count) return right;
     f32 pad = px(6);
-    f32 bar_w = MAX(1, roundf(g.scale * 0.75f));
-    f32 graph_w = bar_w * USAGE_SAMPLES;
+    BarGraph graph = bar_graph(1.0f, USAGE_SAMPLES);
+    f32 graph_w = graph.w;
     f32 cpu = usage_at(u, u->cpu, 1, 0), mem = usage_at(u, u->memory, 1, 0);
     const char *cs = fmt("CPU %.0f%%", (double)cpu);
     const char *ms =
@@ -213,20 +229,20 @@ static f32 usage_draw(const UsageMeter *u, f32 right, f32 top) {
     f32 cx = x + pad;
     draw_text(F_SMALL, CS(cs), cx, ty, cpu >= 90 ? T.yellow : T.text);
     cx += cw + pad;
-    sparkline(u, u->cpu, cpu_full, cx, base, gh, bar_w, T.accent);
+    sparkline(u, u->cpu, cpu_full, cx, base, gh, graph, T.accent);
     cx += graph_w + 2 * pad;
     draw_text(F_SMALL, CS(ms), cx, ty, T.text);
     cx += mw + pad;
     // Memory relative to the most it reached, so growth shows.
-    sparkline(u, u->memory, mem_full, cx, base, gh, bar_w, color_alpha(T.green, 0.9f));
+    sparkline(u, u->memory, mem_full, cx, base, gh, graph, color_alpha(T.green, 0.9f));
     return x;
 }
 
 // The time of the frames. Returns its left edge.
 static f32 meter_draw(const FrameMeter *m, f32 right, f32 top, f32 budget_ms) {
     f32 pad = px(6);
-    f32 bar_w = MAX(1, roundf(g.scale * 0.5f));
-    f32 graph_w = bar_w * METER_SAMPLES;
+    BarGraph graph = bar_graph(0.5f, METER_SAMPLES);
+    f32 graph_w = graph.w, bar_w = graph.bar_w;
     const char *label = fmt("%.2f ms %3.0f fps", (double)m->shown_work_ms, (double)m->shown_fps);
     // As wide as the widest usual reading, so the box does not move as the numbers change.
     f32 label_w = ceilf(MAX(text_w(F_SMALL, CS(label)), text_w(F_SMALL, S("88.88 ms 888 fps"))));
@@ -236,19 +252,20 @@ static f32 meter_draw(const FrameMeter *m, f32 right, f32 top, f32 budget_ms) {
     draw_box((RectF){x, y, w, h}, T.raised, px(5), MAX(1, px(1)), T.border);
     draw_text(F_SMALL, CS(label), x + pad, y + pad * 0.5f,
               m->shown_work_ms <= budget_ms ? T.green : T.red);
-    // One bar per frame, oldest on the left; full height is twice the budget.
+    // One bar per frame, the newest that fit, oldest on the left; full height is twice the
+    // budget.
     f32 graph_x = x + 2 * pad + label_w;
     f32 graph_h = h - 2 * pad;
     f32 base = y + h - pad;
-    for (u32 i = 0; i < m->count; i++) {
+    u32 shown = MIN(m->count, graph.slots);
+    for (u32 i = m->count - shown; i < m->count; i++) {
         u32 idx = (m->head + METER_SAMPLES - m->count + i) % METER_SAMPLES;
         f32 ms = m->work_ms[idx];
         f32 frac = CLAMP(ms / (budget_ms * 2), 0.06f, 1.0f);
         Color c = ms <= budget_ms * 0.5f ? T.green : ms <= budget_ms ? T.yellow : T.red;
         f32 bh = MAX(1, roundf(graph_h * frac));
-        draw_rect(
-            (RectF){graph_x + (f32)(METER_SAMPLES - m->count + i) * bar_w, base - bh, bar_w, bh},
-            c);
+        draw_rect((RectF){graph_x + graph_w - (f32)(m->count - i) * bar_w, base - bh, bar_w, bh},
+                  c);
     }
     draw_rect((RectF){graph_x, base - roundf(graph_h * 0.5f), graph_w, MAX(1, px(1))}, T.border);
     return x;
