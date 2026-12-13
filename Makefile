@@ -23,6 +23,9 @@
 #   make format-check  fail if they are not formatted
 #   make werror     the debug build with warnings as errors, in build/werror
 #   make check      everything a change must pass: format-check, werror, test
+#   make ci-linux   the Linux jobs of GitHub in a container (needs Docker): make headless
+#                   with clang and -Werror, then with gcc; CI_CC=gcc for one of them
+#   make ci-linux-shell  a shell in that container, on the build of CI_CC (default clang)
 #   make clean
 
 ARGS ?=
@@ -31,7 +34,7 @@ PORT ?= 8765
 SANITIZE := address,undefined
 APP_SOURCES := $(wildcard src/app/*.c src/app/*.h tests/*.c tests/*.h)
 
-.PHONY: all debug sanopt release run demo unit headless test properties mutate screenshots app install format format-check werror check clean
+.PHONY: all debug sanopt release run demo unit headless test properties mutate screenshots app install format format-check werror check ci-linux ci-linux-image ci-linux-shell clean
 
 all: debug
 
@@ -147,6 +150,36 @@ check:
 		echo "== make $$t"; $(MAKE) --no-print-directory $$t || exit 1; \
 	done
 	@echo "check: all passed"
+
+# The Linux jobs of .github/workflows/ci.yml, in a container of the runner's Ubuntu
+# (packaging/ci/Dockerfile): `make headless` with each compiler of CI_CC, clang with -Werror
+# and gcc without, as the workflow's matrix. The repository is mounted, not copied, and each
+# compiler has its build folder in build/ci-linux, mounted where the container expects build/:
+# the builds of this machine are not touched and a second run rebuilds only what changed. Like
+# the matrix, a compiler that fails does not stop the other.
+CI_CC ?= clang gcc
+CI_IMAGE := rev-ci-linux
+CI_RUN = docker run --rm $(2) --user $$(id -u):$$(id -g) -e HOME=/tmp -e CC=$(1) \
+	-e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src \
+	-v "$(CURDIR)":/src -v "$(CURDIR)/build/ci-linux/$(1)":/src/build $(CI_IMAGE)
+
+ci-linux-image:
+	@docker build -q -t $(CI_IMAGE) - < packaging/ci/Dockerfile > /dev/null
+
+ci-linux: ci-linux-image
+	@failed=""; for cc in $(CI_CC); do \
+		[ $$cc = clang ] && werror=ON || werror=OFF; \
+		echo "== ci-linux: $$cc (WERROR=$$werror)"; \
+		mkdir -p build/ci-linux/$$cc; \
+		$(call CI_RUN,$$cc) make headless WERROR=$$werror || failed="$$failed $$cc"; \
+	done; \
+	if [ -n "$$failed" ]; then echo "ci-linux: failed with$$failed"; exit 1; fi; \
+	echo "ci-linux: passed with $(CI_CC)"
+
+# A shell where `make ci-linux` ran, to run one test again or a debugger on it.
+ci-linux-shell: ci-linux-image
+	@mkdir -p build/ci-linux/$(firstword $(CI_CC))
+	@$(call CI_RUN,$(firstword $(CI_CC)),-it) bash
 
 clean:
 	rm -rf build compile_commands.json

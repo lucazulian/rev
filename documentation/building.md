@@ -37,6 +37,8 @@ macOS and OpenGL elsewhere.
 | `make format-check` | Fails if they are not formatted |
 | `make werror` | Debug build with warnings as errors, in `build/werror` |
 | `make check` | `format-check`, `werror` and `test`, stopping at the first failure |
+| `make ci-linux` | The Linux jobs GitHub runs, in a container: `make headless` with clang and warnings as errors, then with gcc. Needs Docker running. `CI_CC=gcc` runs one of them. See [testing.md](testing.md#on-your-machine-as-on-github) |
+| `make ci-linux-shell` | A shell in that container, on the build of clang (`CI_CC=gcc` for the other) |
 | `make clean` | Removes `build` |
 
 `PORT` (default 8765) is the port of the stand-in for GitHub in `make demo` and `make test`.
@@ -120,7 +122,8 @@ In `src/app`:
 
 ## Limits
 
-- Tested on macOS only. The Linux build has not been run.
+- Tested on macOS only. On Linux the layers under the application have been built and tested
+  in a container (`make ci-linux`); the application has not been built there.
 - No Windows build.
 - The logo is written into `src/app/ui.c` as well as `assets/logo.svg`: changing one does not
   change the other.

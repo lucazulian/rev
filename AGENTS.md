@@ -34,6 +34,7 @@ Everything goes through the Makefile, a thin wrapper around CMake.
 | `make werror` | The debug build with `-Werror`, in `build/werror` |
 | `make format` / `make format-check` | `clang-format` on `src/app`, applied or only checked |
 | `make check` | `format-check`, `werror`, `test`, in turn, stopping at the first failure |
+| `make ci-linux` | The Linux jobs of GitHub in a container of Ubuntu 24.04 (`packaging/ci/Dockerfile`): `make headless` with clang and `-Werror`, then with gcc, each in `build/ci-linux/<compiler>`. Needs Docker running. `CI_CC=gcc` runs one; `make ci-linux-shell` opens a shell there |
 | `make release` / `make run ARGS="review ."` | Optimised build without sanitizers, `build/release/rev`, and running it |
 | `make demo` | The visible application against the stand-in for GitHub, on throwaway data in `build/demo` |
 | `make screenshots` | macOS: takes the pictures of the README again, into `documentation/screenshots` |
@@ -78,6 +79,7 @@ not to hide.
 | `cmake` | `version.cmake`: writes `version.h` (channel, commit) into the build folder at every build |
 | `packaging/macos` | `Info.plist` of the bundle; `embedded.plist`, linked into the program so that the menu bar says Rev outside the bundle |
 | `.github/workflows` | `ci.yml`, what GitHub runs on a pull request |
+| `packaging/ci` | `Dockerfile`: the image `make ci-linux` runs the Linux jobs in |
 | `packaging/nix`, `default.nix` | The Nix package (`nix-build`); it has never been built |
 
 Everything outside `src/app` is a layer under the application (see "Do not edit").
@@ -395,7 +397,8 @@ The one secret Rev handles is the GitHub token.
   `make headless` on Linux with clang and with gcc, and on macOS `make werror`, `make unit`,
   `make test`, the release build, the bundle and the OpenGL renderer; `make format-check`;
   every night, `make properties`. A failure of `make test` fails the run. `make check` on a
-  machine with a display is still what to run before pushing.
+  machine with a display is still what to run before pushing; `make ci-linux`, where Docker
+  runs, adds the two Linux jobs, for a change outside `src/app`.
 - A global gitignore can hide a new file from git (a rule `local.*` once kept a test script
   out of the repository, and the run on GitHub failed for it): after adding a file, check
   that `git status` shows it.

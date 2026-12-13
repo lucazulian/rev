@@ -133,6 +133,41 @@ the artifact `test-output`.
 sanitizers; `CC=gcc make headless` chooses the compiler, `WERROR=ON` makes warnings errors.
 It leaves out `tests/test_app.c`, which needs the application.
 
+### On your machine, as on GitHub
+
+No command runs the workflow whole on your machine, but each job can be run closely.
+
+| Job | On your machine | Needs |
+| --- | --- | --- |
+| Linux clang, Linux gcc | `make ci-linux` | Docker running |
+| macOS | `make check`, `make app`, and the build with the OpenGL renderer below | macOS, a display |
+| Format | `make format-check` | clang-format 23.1.4 |
+| Properties | `make properties` | Nothing else |
+
+`make ci-linux` builds an image of Ubuntu 24.04, the system of the runner, from
+`packaging/ci/Dockerfile` (named `rev-ci-linux`; the first time needs the network), and runs
+`make headless` in it twice: with clang and warnings as errors, then with gcc, as the two
+Linux jobs do. Your working tree is mounted in the container, so it tests what you have now,
+uncommitted changes included. Each compiler keeps its build in `build/ci-linux/clang` or
+`build/ci-linux/gcc`: your own builds are not touched, and a second run rebuilds only what
+changed. A compiler that fails does not stop the other; the last line names those that failed.
+
+```sh
+make ci-linux              # both compilers
+make ci-linux CI_CC=gcc    # one of them
+make ci-linux-shell        # a shell in the container, on the clang build (CI_CC=gcc for the other)
+```
+
+In the shell the repository is `/src` and the build is `/src/build`, so
+`build/headless/rev_tests word` runs the tests whose name contains `word`.
+
+The macOS job also compiles the OpenGL renderer, which nothing else does on macOS:
+
+```sh
+cmake -S . -B build/opengl -G Ninja -DCMAKE_BUILD_TYPE=Release -DREV_RENDERER=OPENGL -DCMAKE_C_FLAGS=-Werror
+cmake --build build/opengl
+```
+
 ## Limits
 
 - On GitHub the workflow ran three times before the Linux job, the agent's panel and the
@@ -141,9 +176,14 @@ It leaves out `tests/test_app.c`, which needs the application.
   stand-in for GitHub passed. The workflow as it is now has not run yet: the Linux job was
   only run in a container (Ubuntu 24.04, arm64, clang and gcc), and whether the scripts of
   the local review and of the agent pass on the runner is not known.
-- `src/telemetry` and its tests were added after the last run in a container: on Linux they
-  have not been built or run, with clang or with gcc. Two of its tests start a child process
-  that crashes or hangs on purpose.
+- On Linux the layers and their tests, `src/telemetry` included, have only been run with
+  `make ci-linux`: in a container, on arm64, with clang and with gcc, where they pass. Two of
+  the tests of `src/telemetry` start a child process that crashes or hangs on purpose.
+- `make ci-linux` is close to the Linux jobs, not identical. The container has the processor
+  of your machine (arm64 on Apple silicon; the runners are x86-64), the versions of clang, gcc
+  and CMake that Ubuntu 24.04 packages, which the runner's image may have replaced with newer
+  ones, and none of the other programs a runner has installed. It runs as your user. The
+  macOS job on GitHub has its own versions of Xcode and of the Homebrew packages.
 - The Linux job builds and tests the layers only. The application has not been built on
   Linux, and the runners' Ubuntu has no SDL3 package.
 - gcc reports warnings (possible truncation in `snprintf`) that clang does not: with gcc

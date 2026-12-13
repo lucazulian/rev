@@ -51,6 +51,7 @@ make screenshots  # macOS: the pictures of this page again
 make app        # macOS: build/Rev.app, with its icon
 make install    # links the program into ~/.local/bin
 make check      # format-check, warnings as errors, test
+make ci-linux   # the Linux jobs of GitHub in a container: make headless with clang, then gcc (Docker)
 ```
 
 With Nix instead: `nix-build` (see [documentation/building.md](documentation/building.md#nix)).
