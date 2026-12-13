@@ -157,3 +157,13 @@ rendering, networking, diff, Markdown, git).
 Rev is free software under the GPLv3, written and maintained in spare time. If it saves you
 time on code review, you can [sponsor its development](https://github.com/sponsors/lucazulian):
 it goes toward prebuilt releases, more platforms and faster fixes.
+
+## License
+
+Copyright (C) 2026 Luca Zulian
+
+Rev is free software: you can redistribute it and/or modify it under the terms of the GNU
+General Public License as published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version. It is distributed in the hope that it will be
+useful, but without any warranty; without even the implied warranty of merchantability or
+fitness for a particular purpose. The full text is in [LICENSE](LICENSE).
