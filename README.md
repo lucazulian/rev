@@ -151,3 +151,9 @@ A script is lines of `key <k> [cmd+shift]`, `text <text>`, `click x y`, `cmdclic
 
 `src/app` is the application; the other source folders are the layers under it (the window,
 rendering, networking, diff, Markdown, git).
+
+## Sponsoring
+
+Rev is free software under the GPLv3, written and maintained in spare time. If it saves you
+time on code review, you can [sponsor its development](https://github.com/sponsors/lucazulian):
+it goes toward prebuilt releases, more platforms and faster fixes.
