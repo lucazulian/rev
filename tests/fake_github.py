@@ -4,8 +4,12 @@
 Usage: fake_github.py <fixture dir> [port]
 Serves one repository, acme/widgets, with a pull request (#7), an issue (#3) and
 notifications for both. Every change asked for is written to <fixture>/requests.log.
+Avatars (/<login>.png) and the images of the pull request (/images/<name>.png) are generated
+pictures; each one asked for is written to <fixture>/images.log. The repository is private: a
+picture attached to it (/user-attachments/assets/<id>) is not served at that address, only at the
+signed one GraphQL's bodyHTML gives, as GitHub does.
 """
-import json, subprocess, sys, time
+import json, struct, subprocess, sys, time, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -24,13 +28,28 @@ BASE = git("rev-parse", "refs/heads/main")
 COMMITS = git("rev-list", "--reverse", BASE + ".." + HEAD).split()
 
 
+def png(w, h, rgb):
+    """A picture of one color, w x h, as the bytes of a PNG file."""
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    rows = b"".join(b"\0" + bytes(rgb) * w for _ in range(h))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+IMAGES = {"diagram": (320, 120, (70, 130, 220)), "badge": (60, 16, (40, 170, 90))}
+ASSET = "7387a75a-4193-4150-a2d1-1c29c493db1f"
+ATTACHED = "http://127.0.0.1:%d/user-attachments/assets/%s" % (PORT, ASSET)
+SIGNED = "http://127.0.0.1:%d/private-user-images/1/2-%s.png?jwt=test&amp;v=1" % (PORT, ASSET)
+
+
 def iso(ago):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - ago))
 
 
 H, D = 3600, 86400
 user = lambda login: {"login": login, "id": abs(hash(login)) % 100000}
-REPO = {"id": 1, "name": "widgets", "full_name": "acme/widgets", "private": False, "size": 120,
+REPO = {"id": 1, "name": "widgets", "full_name": "acme/widgets", "private": True, "size": 120,
         "default_branch": "main", "allow_squash_merge": True, "allow_merge_commit": True,
         "allow_rebase_merge": False, "permissions": {"push": True, "pull": True},
         "html_url": "https://github.com/acme/widgets"}
@@ -77,7 +96,10 @@ def issue_json(n):
                 "updated_at": iso(H), "comments": len(state["issue_comments"][7]),
                 "labels": [{"name": "enhancement"}], "html_url": "https://github.com/acme/widgets/pull/7",
                 "pull_request": {"url": "x"}, "draft": False,
-                "body": "The widget now **owns** its name, and there is `widget_scale`.\n\n- [x] copy the name\n- [x] free it\n- [ ] tests"}
+                "body": "The widget now **owns** its name, and there is `widget_scale`.\n\n- [x] copy the name\n- [x] free it\n- [ ] tests\n\n"
+                        "Build <img src=\"http://127.0.0.1:%d/images/badge.png\" alt=\"passing\">\n\n"
+                        "![How the name is owned](http://127.0.0.1:%d/images/diagram.png)\n\n"
+                        "![Screenshot](%s)" % (PORT, PORT, ATTACHED)}
     if n == 3:
         return {"number": 3, "title": "Negative sizes print garbage", "user": user("linus"),
                 "state": state["issue_state"], "node_id": "I_3", "created_at": iso(3 * D),
@@ -133,6 +155,13 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def send_png(self, data):
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def body(self):
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n) if n else b""
@@ -148,6 +177,21 @@ class Handler(BaseHTTPRequestHandler):
         parts = p.split("/")[1:]
         if p == "/user":
             return self.send(200, user(ME))
+        if parts[:2] in (["user-attachments", "assets"], ["private-user-images", "1"]):
+            with open(FIX + "/images.log", "a") as f:
+                f.write("GET %s\n" % self.path)
+            if parts[0] == "private-user-images" and q.get("jwt") == ["test"] and q.get("v") == ["1"]:
+                return self.send_png(png(200, 150, (200, 120, 40)))
+            return self.send(404, {"message": "Not Found"})
+        if p.endswith(".png") and len(parts) in (1, 2):
+            with open(FIX + "/images.log", "a") as f:
+                f.write("GET %s\n" % p)
+            name = parts[-1][:-4]
+            if len(parts) == 1:
+                seed = sum(name.encode())
+                return self.send_png(png(96, 96, ((seed * 37) % 200, (seed * 91) % 200, (seed * 53) % 200)))
+            if parts[0] == "images" and name in IMAGES:
+                return self.send_png(png(*IMAGES[name]))
         if p == "/notifications":
             if page > 1:
                 return self.send(200, [])
@@ -214,6 +258,10 @@ class Handler(BaseHTTPRequestHandler):
                           "comments": {"nodes": [{"databaseId": c["id"]}]}} for c in firsts]
                 return self.send(200, {"data": {"repository": {"pullRequest": {"reviewThreads": {
                     "nodes": nodes, "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}})
+            if "bodyHTML" in query:
+                html = '<p><a href="%s"><img src="%s" alt="Screenshot"></a></p>' % (SIGNED, SIGNED)
+                return self.send(200, {"data": {"repository": {"issueOrPullRequest": {
+                    "bodyHTML": html, "comments": {"nodes": []}, "reviews": {"nodes": []}}}}})
             tid = str((b.get("variables") or {}).get("id", "")).replace("T_", "")
             if "unresolveReviewThread" in query:
                 state["resolved"][tid] = False

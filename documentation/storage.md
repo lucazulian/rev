@@ -20,6 +20,7 @@ Settings > About shows the folder in use.
 | `inbox.json` | The items of the inbox: which are in it, marked later, when each was marked Done and at which commit |
 | `outbox.json` | What is waiting to be sent to GitHub. See [sync.md](sync.md) |
 | `cache/<owner>_<repo>_<number>.json` | A pull request or issue as GitHub last described it: the discussion, threads, checks |
+| `images/` | The pictures of discussions and the avatars, as downloaded, one file each. See [pull-requests.md](pull-requests.md) |
 | `repos/<owner>/<repo>.git` | The copy of a repository: a bare clone. See [repositories.md](repositories.md) |
 | `review/<id>.json` | What you marked as reviewed, one file per pull request, per commit page, and per local worktree and branch |
 | `drafts/` | Draft review comments, one file per pull request |
@@ -40,7 +41,7 @@ The files are JSON, written whole and replaced atomically.
 The copies of repositories are by far the largest part. Remove them one by one in Settings >
 Storage, or delete `repos/` while Rev is closed. They are cloned again when needed.
 
-`cache/` can be deleted too; it is fetched again.
+`cache/` and `images/` can be deleted too; they are fetched again.
 
 ### Moving to another computer
 
@@ -61,3 +62,4 @@ Close Rev and delete the folder. At the next start Rev asks to connect again.
 - The folder is not meant to be shared between two running copies of Rev, or synced between
   machines while Rev runs.
 - Reviewed marks of a deleted branch or a closed pull request are not cleaned up.
+- `images/` is never emptied by Rev: it grows with every picture seen.

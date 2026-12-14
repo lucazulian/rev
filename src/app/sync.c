@@ -134,6 +134,7 @@ static void item_apply(Item *it, ItemData *d, ItemKind kind) {
     it->generation++;
     copy_str(it->title, sizeof it->title, d->title);
     d->fetched = (i64)time(NULL);
+    images_learn(d->signed_images, d->signed_image_count);
 }
 
 static void item_job_done(void *arg) {

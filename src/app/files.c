@@ -1093,8 +1093,12 @@ static void local_discussion(Page *p, RectF r) {
         shown++;
         TComment *cs = arena_alloc_n(g.frame, TComment, t->comments.len + 1);
         for (usize k = 0; k < t->comments.len; k++)
-            cs[k] = (TComment){CS(t->comments.items[k].author), CS(t->comments.items[k].body),
-                               t->comments.items[k].time, false, false};
+            cs[k] = (TComment){CS(t->comments.items[k].author),
+                               CS(t->comments.items[k].body),
+                               t->comments.items[k].time,
+                               false,
+                               false,
+                               false};
         ThreadView tv = {.id = t->id,
                          .path = CS(t->path),
                          .line = t->line,

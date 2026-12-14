@@ -958,6 +958,7 @@ int rev_main(int argc, char **argv) {
     inbox_save();
     settings_save();
     status_shutdown();
+    images_shutdown();
     pool_free(g.pool);
     window_close(g.window);
     return 0;

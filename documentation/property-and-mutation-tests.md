@@ -151,6 +151,7 @@ The application's own logic (`tests/test_app.c`):
 | Syntax colors | any line of any file gets one known color for each byte, and nothing is written past the line |
 | The tabs of settings | any text is colored with one known color for each byte and nothing written past it, and checked without harm: text that is not JSON gets exactly one error, a warning names a line of the text |
 | GitHub's answers | an item's combined document of any content gives nothing or an item whose lists can be walked |
+| Images | a picture of one color made smaller fits the size asked, is never larger than it was, and keeps its color; any address, redirect and login is judged without harm, and a redirect followed is a full address; any answer of GitHub gives a list of at most 200 signed addresses, each with a picture's id |
 | The agent's answers | any text, with pieces of proposal blocks in any order, is scanned without harm: no more proposals than there is room for, numbered from 1, each with a text, a first line before its last; a conversation file of any content is read without harm |
 
 The agent's layer (`tests/test_ai.c`): a path made of any parts that Rev Agent's tools accept

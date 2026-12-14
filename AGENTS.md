@@ -106,6 +106,7 @@ Everything outside `src/app` is a layer under the application (see "Do not edit"
 | `agentpanel.c` | The agent's panel beside a pull request or a local review: the conversation with a model or an external agent, the comments it proposes (accepted, discussed, dismissed), an external agent's model and options, the figures of the conversation, the panel's width, what is kept on disk |
 | `statusbar.c` | The status bar at the bottom: the meters of frames, processor and memory, the performance panel, the telemetry panel; what the main loop reports to `src/telemetry` |
 | `menus.c` | The menu bar of macOS: the table of items, which are grey, what choosing one does |
+| `images.c` | Pictures from the network: the images of Markdown and the avatars; downloaded in the pool, kept in `images/` of the data folder, made into textures within a budget |
 | `cli.c` | `rev review`, `rev open`, `rev agent`, the hand-over to a running Rev, Install CLI, the icon as PNG |
 
 ### Dependency rule
@@ -157,10 +158,12 @@ Breaking one of these is a design error, not a style issue.
   refused. What it proposes becomes a comment only when the person accepts it, and then as a
   draft or a local comment: it reaches GitHub through the review and the outbox like any
   other. The key of a model is read from the environment and never written anywhere.
-- **Rev downloads one thing, and checks it.** `src/ai/install.c` fetches `claude-agent-acp`
+- **Rev downloads one program, and checks it.** `src/ai/install.c` fetches `claude-agent-acp`
   when the person chooses Claude Agent and allows it (`download_agents`): over HTTPS, checked
-  against the SHA-256 its release lists before it runs. No test downloads anything. Do not
-  add another download without the same checks.
+  against the SHA-256 its release lists before it runs. No test downloads anything from
+  outside. Do not add another download of something that runs without the same checks. The
+  other download is of pictures (`images.c`): images of discussions and avatars, over HTTPS,
+  bounded in size, never with the token, and only ever decoded, never run.
 - **Local review never changes the repository by itself.** Marking reviewed stages nothing.
   Only Revert and Save (of the built-in editor) write to the worktree, each on an explicit
   action.

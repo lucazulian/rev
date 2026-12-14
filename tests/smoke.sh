@@ -45,6 +45,16 @@ check "the run ended well" test $? -eq 0
 LOG=$FIX/requests.log
 check "the inbox was drawn" picture inbox.bmp
 check "the changes were drawn" picture changes.bmp
+IMG=$FIX/images.log
+check "the pull request was drawn" picture pull.bmp
+check "the image of its description was downloaded" grep -q '^GET /images/diagram.png$' "$IMG"
+check "and its badge, written as <img>" grep -q '^GET /images/badge.png$' "$IMG"
+check "the avatar of its author" grep -q '^GET /grace.png$' "$IMG"
+check "and of a reviewer" grep -q '^GET /linus.png$' "$IMG"
+check "the picture attached to the private repository, from its signed address" grep -q '^GET /private-user-images/1/2-7387a75a-4193-4150-a2d1-1c29c493db1f.png?jwt=test&v=1$' "$IMG"
+check "and never from the address only a browser may read" sh -c "! grep -q '^GET /user-attachments/' '$IMG'"
+check "the pictures are kept in the data folder" sh -c "[ \$(ls '$FIX/data/images' | wc -l) -ge 5 ]"
+check "and each was downloaded once" sh -c "[ \$(sort '$IMG' | uniq -d | wc -l) -eq 0 ]"
 check "the review was sent" grep -q 'POST /repos/acme/widgets/pulls/7/reviews' "$LOG"
 check "with its summary" grep -q '"body": "Looks good overall."' "$LOG"
 check "with the comment on src/main.c:4" grep -q '"path": "src/main.c", "line": 4, "side": "RIGHT", "body": "This needs a test."' "$LOG"

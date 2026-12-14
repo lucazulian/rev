@@ -101,6 +101,7 @@ f32 thread_draw(const ThreadView *tv, f32 x, f32 y, f32 w, int *action) {
             draw_box((RectF){tx, cy + px(6), px(6), px(6)}, T.blue, px(3), 0, T.blue);
             tx += px(11);
         }
+        if (c->github) tx += avatar_draw(c->author, tx, cy, fm(F_UI).line_height) + px(6);
         tx = draw_text_bold(F_UI, c->author, tx, cy, T.text);
         tx = draw_text(F_SMALL, CS(time_ago(c->time)), tx + px(8), cy + px(2), T.faint);
         if (c->sending)
@@ -273,14 +274,18 @@ static void disc_thread(Disc *dc, const Thread *t) {
     u32 n = 0;
     bool any_new = false;
     for (u32 i = 0; i < t->count; i++) {
-        comments[n++] = (TComment){t->comments[i].author, t->comments[i].body, t->comments[i].time,
-                                   t->comments[i].is_new, false};
+        comments[n++] = (TComment){t->comments[i].author,
+                                   t->comments[i].body,
+                                   t->comments[i].time,
+                                   t->comments[i].is_new,
+                                   false,
+                                   true};
         if (t->comments[i].is_new) any_new = true;
     }
     for (usize i = 0; i < g.outbox.len; i++) {
         const OutEntry *e = g.outbox.items[i];
         if (e->kind == OUT_REPLY && e->target == t->id && e->number == it->number)
-            comments[n++] = (TComment){CS(g.login), CS(e->body), e->created, false, true};
+            comments[n++] = (TComment){CS(g.login), CS(e->body), e->created, false, true, true};
     }
     if (any_new) disc_new(dc, dc->y);
     ThreadView tv = {.id = t->id,
@@ -340,6 +345,7 @@ static void disc_card(Disc *dc, Str author, const char *verb, Color verb_color, 
         draw_box((RectF){tx, ty + px(6), px(6), px(6)}, T.blue, px(3), 0, T.blue);
         tx += px(12);
     }
+    tx += avatar_draw(author, tx, ty, fm(F_UI).line_height) + px(6);
     tx = draw_text_bold(F_UI, author, tx, ty, T.text);
     tx = draw_text(F_UI, CS(verb), tx + px(6), ty, verb_color);
     tx = draw_text(F_SMALL, CS(time_ago(time)), tx + px(8), ty + px(2), T.faint);
@@ -1055,7 +1061,8 @@ void item_view(Page *p, RectF r) {
                                                     : "Open";
         f32 tx = label(x, y, state, ic);
         if (pull) {
-            tx = draw_text_bold(F_SMALL, d->author, tx + px(2), y + px(1), T.dim);
+            tx += avatar_draw(d->author, tx + px(2), y, fm(F_SMALL).line_height + px(2)) + px(6);
+            tx = draw_text_bold(F_SMALL, d->author, tx, y + px(1), T.dim);
             tx = draw_text(F_SMALL, S(" wants to merge "), tx, y + px(1), T.dim);
             tx = draw_text(F_MONO, d->head_ref, tx, y - px(1), T.accent);
             tx = draw_text(F_SMALL, S(" into "), tx, y + px(1), T.dim);
@@ -1064,7 +1071,8 @@ void item_view(Page *p, RectF r) {
             tx = draw_text(F_SMALL, CS(fmt("\xe2\x88\x92%u", d->deletions)), tx + px(5), y + px(1),
                            T.red);
         } else {
-            tx = draw_text_bold(F_SMALL, d->author, tx + px(2), y + px(1), T.dim);
+            tx += avatar_draw(d->author, tx + px(2), y, fm(F_SMALL).line_height + px(2)) + px(6);
+            tx = draw_text_bold(F_SMALL, d->author, tx, y + px(1), T.dim);
             tx = draw_text(F_SMALL, CS(fmt(" opened this %s ago", time_ago(d->created))), tx,
                            y + px(1), T.dim);
         }

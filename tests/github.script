@@ -5,6 +5,10 @@ wait idle
 shot $OUT/inbox.bmp
 key enter
 wait idle
+# the pull request's discussion, once its images and avatars have arrived
+wait 300
+wait idle
+shot $OUT/pull.bmp
 key c
 wait idle
 wait 1200

@@ -2214,3 +2214,218 @@ TEST(settings_ai_and_agents_are_read_and_written_back) {
     unsetenv("REV_TEST_AGENT_KEY");
     unsetenv("REV_TEST_MODEL_KEY");
 }
+
+// --- images.c --------------------------------------------------------------------------------
+
+TEST(images_avatar_url_by_host) {
+    app_begin();
+    CHECK_STR(avatar_url(g.frame, S("https://api.github.com"), S("octocat"), 96),
+              S("https://avatars.githubusercontent.com/octocat?s=96"));
+    // A bot's avatar is its account's.
+    CHECK_STR(avatar_url(g.frame, S("https://api.github.com/"), S("coderabbitai[bot]"), 64),
+              S("https://avatars.githubusercontent.com/coderabbitai?s=64"));
+    CHECK_STR(avatar_url(g.frame, S("https://git.example.com/api/v3"), S("ada"), 96),
+              S("https://git.example.com/ada.png?size=96"));
+    CHECK_STR(avatar_url(g.frame, S("http://127.0.0.1:8765"), S("grace"), 96),
+              S("http://127.0.0.1:8765/grace.png?size=96"));
+    // Not a login: a name with a space, a path, nothing.
+    CHECK_EQ(avatar_url(g.frame, S("https://api.github.com"), S("Ada Lovelace"), 96).len, 0);
+    CHECK_EQ(avatar_url(g.frame, S("https://api.github.com"), S("../x"), 96).len, 0);
+    CHECK_EQ(avatar_url(g.frame, S("https://api.github.com"), S("a/b"), 96).len, 0);
+    CHECK_EQ(avatar_url(g.frame, S("https://api.github.com"), S(""), 96).len, 0);
+    // The letters of a login, at the ends of their ranges, and nothing next to them.
+    const char *ok[] = {"a", "z", "A", "Z", "0", "9", "-", "_", ".", "aZ09-_."};
+    for (usize i = 0; i < ARRAY_LEN(ok); i++)
+        CHECK(avatar_url(g.frame, S("https://api.github.com"), CS(ok[i]), 96).len > 0);
+    const char *bad[] = {"`", "{", "@", "[", "/", ":", "~", "a b", "\xc3\xa8"};
+    for (usize i = 0; i < ARRAY_LEN(bad); i++)
+        CHECK_EQ(avatar_url(g.frame, S("https://api.github.com"), CS(bad[i]), 96).len, 0);
+    char login[101];
+    memset(login, 'x', sizeof login);
+    CHECK(avatar_url(g.frame, S("https://api.github.com"), (Str){login, 100}, 96).len > 0);
+    CHECK_EQ(avatar_url(g.frame, S("https://api.github.com"), (Str){login, 101}, 96).len, 0);
+}
+
+TEST(images_shrink_averages_what_it_joins) {
+    // Four pixels in a row, made two: each the average of a pair, rounded.
+    u8 *rgba = malloc(4 * 1 * 4);
+    ASSERT(rgba);
+    const u8 v[4] = {0, 101, 200, 251};
+    for (int i = 0; i < 4; i++) memset(rgba + i * 4, v[i], 4);
+    int w = 4, h = 1;
+    rgba = image_shrink(rgba, &w, &h, 2);
+    CHECK_EQ(w, 2);
+    CHECK_EQ(h, 1);
+    CHECK_EQ(rgba[0], 51);  // (0 + 101) / 2, rounded
+    CHECK_EQ(rgba[4], 226); // (200 + 251) / 2, rounded
+    free(rgba);
+    // A column of three made one: the three together.
+    rgba = malloc(1 * 3 * 4);
+    ASSERT(rgba);
+    for (int i = 0; i < 3; i++) memset(rgba + i * 4, (u8)(i * 30), 4);
+    w = 1, h = 3;
+    rgba = image_shrink(rgba, &w, &h, 1);
+    CHECK_EQ(w, 1);
+    CHECK_EQ(h, 1);
+    CHECK_EQ(rgba[3], 30);
+    free(rgba);
+    // A square of four made one, each pixel of a channel of its own.
+    rgba = calloc(2 * 2 * 4, 1);
+    ASSERT(rgba);
+    rgba[0] = 40, rgba[4 + 1] = 80, rgba[8 + 2] = 120, rgba[12 + 3] = 200;
+    w = 2, h = 2;
+    rgba = image_shrink(rgba, &w, &h, 1);
+    CHECK_EQ(rgba[0], 10);
+    CHECK_EQ(rgba[1], 20);
+    CHECK_EQ(rgba[2], 30);
+    CHECK_EQ(rgba[3], 50);
+    free(rgba);
+}
+
+TEST(images_only_https_and_this_machine) {
+    CHECK(image_url_allowed(S("https://example.com/a.png")));
+    CHECK(image_url_allowed(S("http://127.0.0.1:8765/a.png")));
+    CHECK(image_url_allowed(S("http://localhost/a.png")));
+    CHECK(!image_url_allowed(S("http://example.com/a.png")));
+    CHECK(!image_url_allowed(S("file:///etc/passwd")));
+    CHECK(!image_url_allowed(S("data:image/png;base64,AAAA")));
+    CHECK(!image_url_allowed(S("/relative.png")));
+    CHECK(!image_url_allowed(S("https://example.com/a b.png")));
+    CHECK(!image_url_allowed(S("https://example.com/a\n.png")));
+    CHECK(!image_url_allowed(S("")));
+    CHECK(!image_url_allowed(S("https://example.com/a\x7f.png")));
+    CHECK(!image_url_allowed(S("https://example.com/a\t.png")));
+    CHECK(image_url_allowed(S("https://example.com/~a\xc3\xa8.png")));
+    // Up to what a job can hold.
+    char long_url[2100];
+    memset(long_url, 'a', sizeof long_url);
+    memcpy(long_url, "https://e.com/", 14);
+    CHECK(image_url_allowed((Str){long_url, 2047}));
+    CHECK(!image_url_allowed((Str){long_url, 2048}));
+}
+
+TEST(images_redirects_are_followed_to_full_addresses) {
+    app_begin();
+    CHECK_STR(image_redirect(g.frame, S("https://a.com/x"), S("https://b.com/y")),
+              S("https://b.com/y"));
+    CHECK_STR(image_redirect(g.frame, S("https://a.com:444/x/y?q"), S("/z.png")),
+              S("https://a.com:444/z.png"));
+    CHECK_STR(image_redirect(g.frame, S("https://a.com"), S("/z")), S("https://a.com/z"));
+    CHECK_EQ(image_redirect(g.frame, S("https://a.com/x"), S("//evil.com/z")).len, 0);
+    CHECK_EQ(image_redirect(g.frame, S("https://a.com/x"), S("z.png")).len, 0);
+    CHECK_EQ(image_redirect(g.frame, S("https://a.com/x"), S("")).len, 0);
+}
+
+TEST(images_round_clears_the_corners) {
+    int w = 10, h = 10;
+    u8 *px4 = malloc((usize)w * (usize)h * 4);
+    ASSERT(px4);
+    memset(px4, 255, (usize)w * (usize)h * 4);
+    image_round(px4, w, h);
+    CHECK_EQ(px4[3], 0);                      // a corner
+    CHECK_EQ(px4[(5 * 10 + 5) * 4 + 3], 255); // the middle
+    // Premultiplied: no color is left where there is no coverage.
+    CHECK_EQ(px4[0], 0);
+    free(px4);
+    // Wider than tall: the circle is as wide as the height, in the middle.
+    w = 10, h = 8;
+    px4 = malloc((usize)w * (usize)h * 4);
+    ASSERT(px4);
+    memset(px4, 200, (usize)w * (usize)h * 4);
+    image_round(px4, w, h);
+#define PX(x, y, c) px4[((y) * w + (x)) * 4 + (c)]
+    for (int c = 0; c < 4; c++) {
+        CHECK_EQ(PX(0, 4, c), 0);
+        CHECK_EQ(PX(9, 4, c), 0);
+        CHECK_EQ(PX(5, 0, c), PX(4, 7, c)); // top and bottom alike
+        CHECK_EQ(PX(1, 3, c), PX(8, 4, c)); // left and right alike
+        CHECK(PX(1, 4, c) > 180 && PX(1, 4, c) < 200);
+        CHECK_EQ(PX(5, 4, c), 200);
+    }
+#undef PX
+    free(px4);
+}
+
+PROP(images_prop_shrink_fits_and_keeps_a_plain_color, 200) {
+    int w = (int)prop_range_u32(p, 1, 300), h = (int)prop_range_u32(p, 1, 300);
+    int side = (int)prop_range_u32(p, 1, 128);
+    u8 color[4] = {(u8)prop_u32(p, 255), (u8)prop_u32(p, 255), (u8)prop_u32(p, 255), 0};
+    color[3] = (u8)MAX(MAX(color[0], color[1]), MAX(color[2], (u8)prop_u32(p, 255)));
+    u8 *rgba = malloc((usize)w * (usize)h * 4);
+    ASSERT(rgba);
+    for (int i = 0; i < w * h; i++) memcpy(rgba + i * 4, color, 4);
+    int nw = w, nh = h;
+    rgba = image_shrink(rgba, &nw, &nh, side);
+    prop_note(p, "%dx%d to %d: %dx%d", w, h, side, nw, nh);
+    PROP_CHECK(nw >= 1 && nh >= 1);
+    PROP_CHECK(nw <= MAX(side, 1) || (w <= side && h <= side));
+    PROP_CHECK(nw <= w && nh <= h);
+    if (w <= side && h <= side)
+        PROP_CHECK(nw == w && nh == h);
+    else
+        PROP_CHECK_EQ(MAX(nw, nh), side); // as large as allowed
+    for (int i = 0; i < nw * nh; i++) PROP_CHECK(memcmp(rgba + i * 4, color, 4) == 0);
+    free(rgba);
+}
+
+PROP(images_prop_any_address_is_judged_without_harm, 500) {
+    app_begin();
+    Str url = prop_bytes(p, 300), loc = prop_bytes(p, 300);
+    if (prop_bool(p)) url = str_concat(prop_arena(p), S("https://"), url);
+    (void)image_url_allowed(url);
+    Str to = image_redirect(prop_arena(p), url, loc);
+    PROP_CHECK(!to.len || str_starts_with(to, S("http")));
+    (void)avatar_url(g.frame, url, loc, 96);
+}
+
+TEST(images_asset_id_is_found_in_either_address) {
+    CHECK_STR(image_asset_id(S("https://github.com/user-attachments/assets/"
+                               "7387a75a-4193-4150-a2d1-1c29c493db1f")),
+              S("7387a75a-4193-4150-a2d1-1c29c493db1f"));
+    CHECK_STR(image_asset_id(S("https://private-user-images.githubusercontent.com/961448/"
+                               "740967821-7387A75A-4193-4150-a2d1-1c29c493db1f.png?jwt=e")),
+              S("7387A75A-4193-4150-a2d1-1c29c493db1f"));
+    // Not in the query, not part of a longer run, not short of a digit.
+    CHECK_EQ(image_asset_id(S("https://a.com/x?id=7387a75a-4193-4150-a2d1-1c29c493db1f")).len, 0);
+    CHECK_EQ(image_asset_id(S("https://a.com/07387a75a-4193-4150-a2d1-1c29c493db1f")).len, 0);
+    CHECK_EQ(image_asset_id(S("https://a.com/7387a75a-4193-4150-a2d1-1c29c493db1f0")).len, 0);
+    CHECK_EQ(image_asset_id(S("https://a.com/7387a75a-4193-4150-a2d1-1c29c493db1")).len, 0);
+    CHECK_EQ(image_asset_id(S("https://a.com/7387a75a-4193-4150-a2d1x1c29c493db1f")).len, 0);
+    CHECK_EQ(image_asset_id(S("https://a.com/x.png")).len, 0);
+}
+
+TEST(gh_signed_images_are_read_from_the_rendered_html) {
+    app_begin();
+    Str answer =
+        S("{\"data\":{\"repository\":{\"issueOrPullRequest\":{\"bodyHTML\":\"<p><a href=\\\""
+          "https://private-user-images.githubusercontent.com/1/2-7387a75a-4193-4150-a2d1-"
+          "1c29c493db1f.png?jwt=abc&amp;v=1\\\"><img src=\\\"https://private-user-images."
+          "githubusercontent.com/1/2-7387a75a-4193-4150-a2d1-1c29c493db1f.png?jwt=abc&amp;v=1\\\""
+          "></a> <a href=\\\"https://example.com/page?jwt=x\\\">no id</a> <img src=\\\"https://"
+          "camo.example.com/2656b876-e7fa-4bdc-92f4-ec94b848f8e5\\\"></p>\",\"comments\":{\"nodes"
+          "\":[{\"bodyHTML\":\"<img src='https://p.example.com/2656b876-e7fa-4bdc-92f4-"
+          "ec94b848f8e5.png?jwt=z'>\"}]}}}}}");
+    Str urls = gh_signed_images(g.frame, answer);
+    CHECK_STR(urls, S("[\"https://private-user-images.githubusercontent.com/1/2-7387a75a-4193-"
+                      "4150-a2d1-1c29c493db1f.png?jwt=abc&v=1\",\"https://p.example.com/"
+                      "2656b876-e7fa-4bdc-92f4-ec94b848f8e5.png?jwt=z\"]"));
+    CHECK_STR(gh_signed_images(g.frame, S("not json")), S("[]"));
+    CHECK_STR(gh_signed_images(g.frame, S("{\"errors\":[{\"message\":\"x\"}]}")), S("[]"));
+}
+
+PROP(gh_prop_any_answer_gives_signed_images_without_harm, 300) {
+    app_begin();
+    Str answer = prop_bytes(p, 400);
+    if (prop_bool(p))
+        answer =
+            str_fmt(prop_arena(p), "{\"a\":[\"%.*s\"]}",
+                    STR_ARG(prop_from(p, S("https://jwt=&amp;<>'\"-0123456789abcdef/?. "), 200)));
+    Str urls = gh_signed_images(prop_arena(p), answer);
+    JsonValue *v = json_parse(prop_arena(p), urls, NULL);
+    PROP_CHECK(v && v->type == JSON_ARRAY && v->item_count <= 200);
+    for (u32 i = 0; v && i < v->item_count; i++) {
+        PROP_CHECK(v->items[i]->type == JSON_STRING);
+        PROP_CHECK(str_find(v->items[i]->string, S("jwt=")) != STR_NPOS);
+        PROP_CHECK(image_asset_id(v->items[i]->string).len == 36);
+    }
+}

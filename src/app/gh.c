@@ -67,6 +67,96 @@ bool gh_pages(Arena *arena, Str url, u32 max_pages, ByteBuf *out, Str *error) {
     return true;
 }
 
+// --- the pictures of a private repository ----------------------------------------------------
+//
+// Markdown names a picture attached to a private repository by an address of the web host
+// (github.com/user-attachments/assets/<id>) that only a signed-in browser may read. The HTML
+// GitHub renders of the same text names it at another address, signed: a "jwt" in the query is
+// the permission, for a few minutes. These are found in that HTML, and only these are kept.
+
+#define MAX_SIGNED 200
+#define SIGNED_QUERY                                                                               \
+    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issueOrPullRequest("        \
+    "number:$n){... on Issue{bodyHTML comments(last:100){nodes{bodyHTML}}}"                        \
+    "... on PullRequest{bodyHTML comments(last:100){nodes{bodyHTML}}"                              \
+    "reviews(last:50){nodes{bodyHTML comments(first:50){nodes{bodyHTML}}}}}}}}"
+
+typedef struct Signed {
+    JsonWriter *w;
+    Arena *arena;
+    Str seen[MAX_SIGNED];
+    u32 count;
+} Signed;
+
+static void signed_scan(Signed *sg, Str s) {
+    for (usize i = 0; i < s.len && sg->count < MAX_SIGNED; i++) {
+        Str rest = str_sub(s, i, s.len);
+        if (!str_starts_with(rest, S("https://")) && !str_starts_with(rest, S("http://"))) continue;
+        usize e = i;
+        while (e < s.len && e - i < 4096 && (u8)s.ptr[e] > ' ' && !strchr("\"'<>", s.ptr[e])) e++;
+        Str url = str_sub(s, i, e);
+        i = e;
+        if (str_find(url, S("jwt=")) == STR_NPOS || !image_asset_id(url).len) continue;
+        // In HTML an ampersand of the query is written "&amp;".
+        ByteBuf clean = {0};
+        for (usize k = 0; k < url.len; k++) {
+            array_push(&clean, (u8)url.ptr[k]);
+            if (url.ptr[k] == '&' && str_starts_with(str_sub(url, k, url.len), S("&amp;"))) k += 4;
+        }
+        url = str_dup(sg->arena, (Str){(const char *)clean.items, clean.len});
+        array_free(&clean);
+        bool dup = false;
+        for (u32 k = 0; k < sg->count && !dup; k++) dup = str_eq(sg->seen[k], url);
+        if (dup) continue;
+        sg->seen[sg->count++] = url;
+        json_write_str(sg->w, url);
+    }
+}
+
+static void signed_walk(Signed *sg, const JsonValue *v, u32 depth) {
+    if (!v || depth > 64) return;
+    if (v->type == JSON_STRING) signed_scan(sg, v->string);
+    for (u32 i = 0; v->type == JSON_ARRAY && i < v->item_count; i++)
+        signed_walk(sg, v->items[i], depth + 1);
+    for (u32 i = 0; v->type == JSON_OBJECT && i < v->member_count; i++)
+        signed_walk(sg, v->members[i].value, depth + 1);
+}
+
+Str gh_signed_images(Arena *arena, Str answer) {
+    ByteBuf out = {0};
+    JsonWriter w = json_writer(&out);
+    json_begin_array(&w);
+    Signed *sg = arena_alloc(arena, Signed);
+    sg->w = &w;
+    sg->arena = arena;
+    signed_walk(sg, json_parse(arena, answer, NULL), 0);
+    json_end_array(&w);
+    Str s = str_dup(arena, (Str){(const char *)out.items, out.len});
+    array_free(&out);
+    return s;
+}
+
+static Str signed_request(Arena *arena, const char *owner, const char *repo, u32 number) {
+    ByteBuf out = {0};
+    JsonWriter w = json_writer(&out);
+    json_begin_object(&w);
+    json_key(&w, "query");
+    json_write_str(&w, S(SIGNED_QUERY));
+    json_key(&w, "variables");
+    json_begin_object(&w);
+    json_key(&w, "o");
+    json_write_str(&w, str_from_cstr(owner));
+    json_key(&w, "r");
+    json_write_str(&w, str_from_cstr(repo));
+    json_key(&w, "n");
+    json_write_int(&w, number);
+    json_end_object(&w);
+    json_end_object(&w);
+    Str s = str_dup(arena, (Str){(const char *)out.items, out.len});
+    array_free(&out);
+    return s;
+}
+
 static void doc_key(ByteBuf *doc, const char *key, bool first) {
     if (!first) array_push(doc, ',');
     array_push(doc, '"');
@@ -94,6 +184,7 @@ bool gh_fetch_item(Arena *arena, const char *owner, const char *repo, u32 number
     doc_key(&doc, "repo", false);
     if (!gh_call(arena, "GET", base, S(""), &body, NULL, error)) goto done;
     array_append(&doc, (const u8 *)body.ptr, body.len);
+    bool private_repo = json_bool(json_get(json_parse(arena, body, NULL), "private"), false);
     doc_key(&doc, "timeline", false);
     if (!gh_pages(arena, str_fmt(arena, "%.*s/issues/%u/timeline", STR_ARG(base), number), 10, &doc,
                   error))
@@ -149,6 +240,17 @@ bool gh_fetch_item(Arena *arena, const char *owner, const char *repo, u32 number
             cursor = next;
         }
         array_push(&doc, ']');
+    }
+    // Only a private repository's pictures need signing; not worth failing for.
+    doc_key(&doc, "images", false);
+    Str answer, unused;
+    if (private_repo && g.token[0] &&
+        gh_call(arena, "POST", S("/graphql"), signed_request(arena, owner, repo, number), &answer,
+                NULL, &unused)) {
+        Str urls = gh_signed_images(arena, answer);
+        array_append(&doc, (const u8 *)urls.ptr, urls.len);
+    } else {
+        array_append(&doc, (const u8 *)"[]", 2);
     }
     array_push(&doc, '}');
     *doc_out = str_dup(arena, (Str){(char *)doc.items, doc.len});
@@ -614,6 +716,14 @@ ItemData *gh_parse_item(Str doc, ItemKind *kind, i64 done_at, const char *login)
     d->commits = arena_alloc_n(a, CommitInfo, d->commit_count + 1);
     if (cms.len) memcpy(d->commits, cms.items, cms.len * sizeof(CommitInfo));
     array_free(&cms);
+
+    // Signed addresses of pictures; a document cached by an older version has none.
+    const JsonValue *images = json_get(v, "images");
+    u32 n_images = images && images->type == JSON_ARRAY ? MIN(images->item_count, MAX_SIGNED) : 0;
+    d->signed_images = arena_alloc_n(a, Str, n_images + 1);
+    for (u32 i = 0; i < n_images; i++)
+        if (images->items[i]->type == JSON_STRING)
+            d->signed_images[d->signed_image_count++] = images->items[i]->string;
     return d;
 }
 

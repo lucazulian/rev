@@ -1254,6 +1254,38 @@ f32 text_wrap(int font, Str s, f32 x, f32 y, f32 w, Color c) {
     return wr.y - y;
 }
 
+// An image that has arrived, as GitHub shows it: as wide as the file or as its width says, in
+// points, never wider than the column. One no taller than a line sits in the text like a word
+// (a badge); a taller one starts a line of its own, and what follows starts below it.
+// False when it has not arrived: the caller shows the link instead.
+static bool md_image(Wrap *wr, const MdSpan *sp) {
+    const Image *im = image_find(sp->src);
+    if (!im || im->width <= 0 || im->height <= 0) return false;
+    f32 w = px(sp->width ? (f32)sp->width : (f32)im->width);
+    f32 h = w * (f32)im->height / (f32)im->width;
+    if (w > wr->w) h *= wr->w / w, w = wr->w;
+    f32 tallest = px(640);
+    if (h > tallest) w *= tallest / h, h = tallest;
+    w = MAX(w, 1), h = MAX(h, 1);
+    RectF r;
+    if (h <= wr->lh) {
+        if (wr->x + w > wr->x0 + wr->w && wr->x > wr->x0) wrap_newline(wr);
+        r = (RectF){wr->x, wr->y + (wr->lh - h) / 2, w, h};
+        wr->x += w + px(4);
+    } else {
+        if (wr->x > wr->x0) wrap_newline(wr);
+        r = (RectF){wr->x, wr->y + px(2), w, h};
+        // The image's line is as tall as it; whatever comes next wraps to the line below.
+        wr->y += h + px(4) - wr->lh;
+        wr->x = wr->x0 + wr->w + 1;
+    }
+    if (clip_visible(r.y, r.h)) {
+        image_draw(im, r);
+        if (ui_click(r)) open_url(str_cstr(g.frame, sp->href.len ? sp->href : sp->src));
+    }
+    return true;
+}
+
 static void md_spans(Wrap *wr, MdSpans spans, int font, u32 base_style, Color color) {
     for (u32 i = 0; i < spans.count; i++) {
         const MdSpan *sp = &spans.items[i];
@@ -1261,6 +1293,9 @@ static void md_spans(Wrap *wr, MdSpans spans, int font, u32 base_style, Color co
             wrap_newline(wr);
             continue;
         }
+        if (sp->image && md_image(wr, sp)) continue;
+        // The space between two images on lines of their own would make an empty line.
+        if (!sp->image && wr->x > wr->x0 + wr->w && !str_trim(sp->text).len) continue;
         u32 style = base_style;
         if (sp->flags & MD_BOLD) style |= FONT_BOLD;
         if (sp->flags & MD_ITALIC) style |= FONT_ITALIC;

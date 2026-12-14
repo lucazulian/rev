@@ -197,6 +197,8 @@ typedef struct ItemData {
     u32 new_count;                                       // new entries and comments
     bool new_commits;
     i64 fetched;
+    Str *signed_images; // where the pictures of a private repository can be read, for a while
+    u32 signed_image_count;
 } ItemData;
 
 typedef struct Item {
@@ -917,6 +919,9 @@ void draft_remove(const Item *it, u64 id);
 
 // --- gh.c
 // ------------------------------------------------------------------------------------------
+// The signed addresses of pictures in GitHub's answer with the rendered HTML of an item, as a
+// JSON array of strings, at most 200, each once.
+Str gh_signed_images(Arena *arena, Str answer);
 
 HostClient gh_client(Arena *arena, const char *owner, const char *repo);
 // One exchange; the answer's body in the arena. False with *error for no answer; a status
@@ -982,6 +987,7 @@ typedef struct TComment {
     Str author, body;
     i64 time;
     bool is_new, sending;
+    bool github; // the author is a login of GitHub: shown with their avatar
 } TComment;
 typedef struct ThreadView {
     u64 id;
@@ -1160,6 +1166,33 @@ int cli_main(int argc, char **argv, bool *run_app);
 void ipc_poll(void);
 void ipc_listen(void);
 bool cli_install(char *where, usize cap, char *error, usize ecap);
+
+// images.c: pictures from the network, for Markdown and avatars.
+typedef struct Image {
+    u32 texture;
+    int width, height;      // of the file, which is how large it is shown
+    int pixels_w, pixels_h; // of the texture, smaller when the file is large
+} Image;
+// The picture at url when it has arrived; NULL while it loads (it is asked for then) or when it
+// cannot be had. Only https, and http to this machine.
+const Image *image_find(Str url);
+void image_draw(const Image *im, RectF r);
+// A person's avatar, round, size points wide; a circle with their initial until it arrives.
+// Returns size.
+f32 avatar_draw(Str login, f32 x, f32 y, f32 size);
+void images_shutdown(void); // stops the downloads, before the pool is freed
+// Signed addresses of attached pictures (ItemData.signed_images): an address of an attachment
+// on GitHub's web host with the same id is read from there from now on.
+void images_learn(const Str *urls, u32 count);
+// The id of an attached picture in an address ("7387a75a-4193-4150-a2d1-1c29c493db1f"), in the
+// path before any query; "" when there is none.
+Str image_asset_id(Str url);
+// What needs no window, for the tests.
+bool image_url_allowed(Str url);
+Str image_redirect(Arena *arena, Str from, Str location);          // "" when it cannot be followed
+Str avatar_url(Arena *arena, Str api_base, Str login, u32 pixels); // "" for no login
+u8 *image_shrink(u8 *rgba, int *w, int *h, int max_side);
+void image_round(u8 *rgba, int w, int h);
 
 // statusbar.c: the bar at the bottom with the meters, the performance and telemetry panels.
 f32 status_bar_h(void); // 0 when the bar is hidden
