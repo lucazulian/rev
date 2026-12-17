@@ -65,6 +65,36 @@ An external agent:
 { "agents": { "Gemini CLI": { "command": ["gemini", "--experimental-acp"] } } }
 ```
 
+MCP servers, which give the agent more to read (an issue tracker, a database), are named in
+`"mcp"`:
+
+```json
+{
+  "mcp": {
+    "linear": {
+      "command": ["npx", "-y", "linear-mcp-server"],
+      "env": { "LINEAR_API_KEY": "$LINEAR_API_KEY" },
+      "tools": ["get_issue", "search_issues"]
+    }
+  }
+}
+```
+
+- **Rev Agent** starts each server when the first message of a conversation goes, in the
+  folder of the review, and waits for it to list its tools (at most 30 seconds) before the
+  message goes. It is offered only the tools named in `"tools"`, as `linear__get_issue`;
+  without `"tools"` it is offered none. A tool that is not listed is not called, even when
+  the model asks for it by name. Choose tools that only read: Rev cannot tell from a tool
+  whether it changes something. A server that does not start, or stops, is told in the
+  panel, and its tools are not offered.
+- **An external agent** is given the same servers (`"mcpServers"` of its session) when its
+  session opens. It starts them itself and calls what it wants: `"tools"` does not limit it.
+
+A secret is never written in `settings.json`: a value `"$NAME"` of `"env"` is taken from Rev's
+environment. With 1Password, put the references in a file `.env.tpl`, for example
+`LINEAR_API_KEY=op://Company/Linear/api-key`, and start Rev with
+`op run --env-file=.env.tpl -- rev`.
+
 Every key is in [settings.md](settings.md) and, with comments, in
 [settings.example.jsonc](settings.example.jsonc). When no model is set the panel says so and
 offers **Open Settings**.
@@ -95,6 +125,11 @@ A control shown as an icon says its name and whether it is on under the pointer:
 "Follow the agent: on".
 
 The controls go onto more rows when the panel is too narrow for one.
+
+The agent is asked to write its proposed comments as an experienced colleague would: technically
+precise, in plain sentences, without headings or stock phrases, saying what is wrong and why.
+The same instruction goes to Rev Agent and to an external agent, for a review and for any other
+comment it proposes. An agent may still not follow it every time.
 
 **New**, at the top, forgets the conversation and starts another.
 
@@ -245,6 +280,9 @@ The keys can be changed: `toggle-agent`, `explain-with-agent` and `ask-agent` in
   agent (see [testing.md](testing.md)). Rev Agent has never been run against Anthropic's
   service or a real Ollama. Of the real external agents only Claude Agent was started from
   Rev, once and by hand.
+- How proposed comments should read is an instruction to the agent, not a check: a test
+  confirms that it is sent, but not that a real model's comments sound natural. It cannot be
+  changed from the settings.
 - The agent is sent the title, description, discussion and diff of what you review, and the
   files it asks to read. With Anthropic or another hosted model that text leaves your
   computer. Do not use one on code you may not share.
@@ -253,7 +291,7 @@ The keys can be changed: `toggle-agent`, `explain-with-agent` and `ask-agent` in
   request, with the sign-in of Claude Code; no check covers it. The download needs `curl`
   and `unzip` (or `bsdtar`; `tar` on Linux). GitHub limits requests without a token to 60 an
   hour for an address: past that, the download fails until the hour ends.
-- There is no page of settings for the agent: `"ai"` and `"agents"` are edited in
+- There is no page of settings for the agent: `"ai"`, `"agents"` and `"mcp"` are edited in
   `settings.json`. The model of Rev Agent cannot be changed from the panel; that of an
   external agent can, when it offers the choice.
 - What you choose for an external agent (model, mode, options) lasts for that conversation
@@ -262,6 +300,18 @@ The keys can be changed: `toggle-agent`, `explain-with-agent` and `ask-agent` in
   a mode; a switch was never drawn in a test. That they show before the first message was
   looked at in a picture with the scripted agent, in a local review; no check covers it, and
   it was not tried with Claude Agent.
+- MCP servers: Rev Agent calls only the tools named in `"tools"`, but Rev cannot know whether
+  such a tool only reads; that is the person's choice. An external agent is given the servers
+  and is not limited by `"tools"`, nor are the MCP servers of its own configuration (those of
+  Claude Code, for Claude Agent). Servers are started for each conversation of Rev Agent and
+  stopped with it; a change of `"mcp"` applies to the next one. Only servers that run as a
+  program (stdin and stdout) can be named, not those reached over HTTP: such a server can be
+  reached through a program that bridges the two, such as `mcp-remote`
+  (`["npx", "-y", "mcp-remote", "https://host/mcp", "--header", "Name:${TOKEN}"]`). Rev does
+  not replace `${TOKEN}` in a command: the bridge does, from the environment it inherits from
+  Rev. That was not tried. A server's output on
+  stderr is not kept. The checks run a small stand-in server and the scripted model and
+  agent; no real MCP server (Linear, Jira, a database) was tried.
 - The lists of choices have no keyboard: they are chosen with the pointer.
 - The panel is never narrower than 280 points and leaves 300 to the page beside it.
 - The diff the agent is given is cut after 200 KB, the description after 16 KB, the discussion

@@ -169,7 +169,8 @@ a comment on each: copy from it. The same in short:
         "hang_ms": 2000,
         "status_bar": true
     },
-    "agents": {}
+    "agents": {},
+    "mcp": {}
 }
 ```
 
@@ -196,9 +197,13 @@ a comment on each: copy from it. The same in short:
 | `telemetry.hang_ms` | The main thread busy this long is a hang: 100 to 600000, `0` for no hang reports. Default `2000` |
 | `telemetry.status_bar` | The telemetry button in the status bar while either is on. Default `true` |
 | `agents` | External agents by name: `{"NAME": {"command": ["program", "argument"], "env": {"NAME": "value"}}}`. In `env`, a value `"$NAME"` is taken from Rev's environment. Claude Agent (`claude-agent-acp`) is always there unless an entry has its name |
+| `mcp` | MCP servers by name: `{"NAME": {"command": ["program", "argument"], "env": {"NAME": "$VAR"}, "tools": ["tool"]}}`. Rev Agent is offered only the tools of `tools`, none without it; an external agent is given the servers and is not limited by `tools`. At most 16. See [agent.md](agent.md) |
 
 An entry of `agents` whose `command` is not a list of words is left out, with the message
-`agents: "NAME" needs a "command" that is a list of words`.
+`agents: "NAME" needs a "command" that is a list of words`. The same holds for `mcp`, with
+`mcp: "NAME" needs a "command" that is a list of words`; a `tools` that is not a list of
+names gives `mcp: the "tools" of "NAME" must be a list of names`, and no tool of that server
+is offered.
 
 A theme with another name gives the message `theme "NAME" not found` and the default. The
 themes and their colors are in [themes.md](themes.md).
@@ -217,7 +222,7 @@ folder at the first start, and its numbers for `theme` (0 system, 1 dark, 2 ligh
 - A change made in the Settings page writes the whole of `settings.json` again: comments and
   the order of the keys you wrote are lost. Until such a change, the file is left as you wrote
   it.
-- `ai` and `agents` have no controls in the Settings page (only the download of Claude Agent
+- `ai`, `agents` and `mcp` have no controls in the Settings page (only the download of Claude Agent
   has one): they are edited in the file. A change of them applies to the next conversation,
   or to the next agent chosen in the panel. The model, mode and options an external agent
   offers are chosen in the panel and are not kept in any file.
@@ -227,7 +232,7 @@ folder at the first start, and its numbers for `theme` (0 system, 1 dark, 2 ligh
   wrapped, not scrolled sideways.
 - The check knows JSON and the names of the settings, not their values: a value of the wrong
   type or out of range is not reported, and is ignored or brought into range when read.
-  Unknown keys inside `groups` and `agents` are not reported, nor anything of `keymap.json`
+  Unknown keys inside `groups`, `agents` and `mcp` are not reported, nor anything of `keymap.json`
   beyond its being a list: a key or an action it cannot read is told in a message when the
   file is saved. What was typed and not saved is lost when the file changes
   on disk, and when the tab is closed.

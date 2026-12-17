@@ -275,11 +275,60 @@ static void agents_free(void) {
     g.agents_json = NULL;
 }
 
+static void free_words(char **w) {
+    for (char **p = w; p && *p; p++) free(*p);
+    free(w);
+}
+
+static void mcp_free(void) {
+    for (usize i = 0; i < g.mcp.len; i++) {
+        free_words(g.mcp.items[i].argv);
+        free_words(g.mcp.items[i].env);
+        free_words(g.mcp.items[i].tools);
+    }
+    g.mcp.len = 0;
+    free(g.mcp_json);
+    g.mcp_json = NULL;
+}
+
+// "mcp" of settings.json: { "name": { "command": [...], "env": {...}, "tools": [...] } }.
+// Without "tools", Rev Agent is offered none of the server's tools.
+static void read_mcp(const JsonValue *v) {
+    mcp_free();
+    const JsonValue *mcp = v ? json_get(v, "mcp") : NULL;
+    for (u32 i = 0; mcp && mcp->type == JSON_OBJECT && i < mcp->member_count && i < 16; i++) {
+        Str name = mcp->members[i].key;
+        const JsonValue *entry = mcp->members[i].value, *tools = json_get(entry, "tools");
+        McpDef d = {.argv = words_of(json_get(entry, "command"))};
+        if (!d.argv || !name.len || memchr(name.ptr, 0, name.len)) {
+            free_words(d.argv);
+            ui_toast("mcp: \"%.*s\" needs a \"command\" that is a list of words",
+                     (int)MIN(name.len, 60), name.ptr);
+            continue;
+        }
+        d.tools = words_of(tools);
+        if (tools && !(tools->type == JSON_ARRAY && (d.tools || !tools->item_count)))
+            ui_toast("mcp: the \"tools\" of \"%.*s\" must be a list of names",
+                     (int)MIN(name.len, 60), name.ptr);
+        d.env = env_of(json_get(entry, "env"));
+        copy_str(d.name, sizeof d.name, name);
+        array_push(&g.mcp, d);
+    }
+    if (mcp && mcp->type == JSON_OBJECT && mcp->member_count) {
+        ByteBuf text = {0};
+        JsonWriter w = json_writer(&text);
+        json_write_value(&w, mcp);
+        array_push(&text, 0);
+        g.mcp_json = (char *)text.items;
+    }
+}
+
 // "ai" and "agents" of settings.json (v may be NULL: the defaults). Claude Agent is always
 // among the agents, as the program claude-agent-acp that Rev finds or downloads, unless an
 // entry has its name.
 static void read_agents(const JsonValue *v) {
     ai_config_load(&g.ai, v ? json_get(v, "ai") : NULL);
+    read_mcp(v);
     agents_free();
     const JsonValue *agents = v ? json_get(v, "agents") : NULL;
     bool claude = false;
@@ -384,6 +433,15 @@ static void write_settings(ByteBuf *out, const Settings *s, const char *comment)
         !defaults && g.agents_json ? json_parse(g.frame, CS(g.agents_json), &error) : NULL;
     if (agents) {
         json_write_value(&w, agents);
+    } else {
+        json_begin_object(&w);
+        json_end_object(&w);
+    }
+    json_key(&w, "mcp");
+    const JsonValue *mcp =
+        !defaults && g.mcp_json ? json_parse(g.frame, CS(g.mcp_json), &error) : NULL;
+    if (mcp) {
+        json_write_value(&w, mcp);
     } else {
         json_begin_object(&w);
         json_end_object(&w);
@@ -655,6 +713,17 @@ static u8 item_pings(const Item *it, bool only_new) {
 
 bool item_is_new_ping(const Item *it) {
     return item_pings(it, true) != 0;
+}
+
+ReviewMark item_review_mark(const Item *it) {
+    if (it->kind != IT_PULL) return RM_NONE;
+    const ItemData *d = it->d;
+    // Before the data, only the notification can say; it does not tell a team from the person.
+    if (!d) return strcmp(it->reason, "review_requested") == 0 ? RM_ASKED : RM_NONE;
+    if (d->review_requested) return RM_ASKED;
+    if (d->my_review && d->my_review != RV_DISMISSED + 1) return RM_REVIEWED;
+    if (d->team_ping) return RM_TEAM;
+    return RM_NONE;
 }
 
 static bool rule_matches(const Rule *r, const Item *it) {

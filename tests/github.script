@@ -42,8 +42,14 @@ wait 1500
 wait idle
 shot $OUT/done.bmp
 menu Go > Back
-# the other item too: the inbox is empty, and shows what can be done
-key d shift
+# the other item too, by the buttons its row shows under the pointer: Later, then Done. The
+# inbox is empty, and shows what can be done
+move 537 87
+wait 200
+click 537 87
+wait 300
+shot $OUT/row-later.bmp
+click 563 87
 wait 1500
 wait idle
 shot $OUT/empty.bmp

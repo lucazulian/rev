@@ -642,6 +642,12 @@ ItemData *gh_parse_item(Str doc, ItemKind *kind, i64 done_at, const char *login)
                     : str_eq(state, S("DISMISSED"))         ? RV_DISMISSED
                                                             : RV_COMMENTED;
             if (str_eq(state, S("PENDING")) || !who.len) continue;
+            if (login_eq(who, login)) {
+                // A comment after an approval leaves the approval the last word.
+                if (st != RV_COMMENTED || !d->my_review || d->my_review == RV_COMMENTED + 1)
+                    d->my_review = st + 1;
+                d->my_review_at = MAX(d->my_review_at, jtime(rv, "submitted_at"));
+            }
             Reviewer *found = NULL;
             for (usize k = 0; k < reviewers.len; k++)
                 if (str_eq(reviewers.items[k].login, who)) found = &reviewers.items[k];
@@ -652,6 +658,17 @@ ItemData *gh_parse_item(Str doc, ItemKind *kind, i64 done_at, const char *login)
             }
         }
     }
+    // A document cached before the reviews were fetched: the timeline has them too.
+    for (u32 i = 0; i < d->entry_count && !reviews; i++) {
+        const Entry *e = &d->entries[i];
+        if (e->kind != EN_REVIEW || !login_eq(e->author, login)) continue;
+        if (e->review_state != RV_COMMENTED || !d->my_review || d->my_review == RV_COMMENTED + 1)
+            d->my_review = e->review_state + 1;
+        d->my_review_at = MAX(d->my_review_at, e->time);
+    }
+    for (u32 i = 0; i < d->entry_count && d->my_review_at; i++)
+        if (d->entries[i].kind == EN_COMMIT && d->entries[i].time > d->my_review_at)
+            d->commits_since_review++;
     const JsonValue *asked = json_get(pull, "requested_reviewers");
     for (u32 i = 0; asked && i < asked->item_count; i++) {
         Str who = js(asked->items[i], "login");

@@ -232,7 +232,30 @@ struct McpServer {
     u32 tool_count;
     Array(McpCall) calls;
     u64 next_call;
+    bool limited;   // only the tools of `allowed` are kept
+    char **allowed; // ends with NULL
 };
+
+void mcp_allow(McpServer *s, char *const tools[]) {
+    for (char **a = s->allowed; a && *a; a++) free(*a);
+    free(s->allowed);
+    s->limited = true;
+    usize n = 0;
+    while (tools && tools[n]) n++;
+    s->allowed = calloc(n + 1, sizeof *s->allowed);
+    ASSERT(s->allowed);
+    for (usize i = 0; i < n; i++) {
+        s->allowed[i] = strdup(tools[i]);
+        ASSERT(s->allowed[i]);
+    }
+}
+
+static bool is_allowed(const McpServer *s, Str name) {
+    if (!s->limited) return true;
+    for (char **a = s->allowed; *a; a++)
+        if (str_eq(name, str_from_cstr(*a))) return true;
+    return false;
+}
 
 static void server_failed(McpServer *s, const char *why) {
     if (s->state == MCP_FAILED) return;
@@ -280,9 +303,16 @@ static void on_response(McpServer *s, const JsonValue *msg, Arena *arena) {
         s->list_id = rpc_peer_request(&s->peer, "tools/list", S("{}"));
     } else if (id == s->list_id && id) {
         s->list_id = 0;
-        if (!error)
-            s->tool_count +=
-                mcp_parse_tools(result, s->tools + s->tool_count, MCP_MAX_TOOLS - s->tool_count);
+        if (!error) {
+            u32 from = s->tool_count;
+            u32 to = from + mcp_parse_tools(result, s->tools + from, MCP_MAX_TOOLS - from);
+            for (u32 i = from; i < to; i++) {
+                if (is_allowed(s, str_from_cstr(s->tools[i].name)))
+                    s->tools[s->tool_count++] = s->tools[i];
+                else
+                    mcp_tool_free(&s->tools[i]);
+            }
+        }
         // A long list comes in pages.
         Str cursor = json_str(json_get(result, "nextCursor"), S(""));
         if (!error && cursor.len && cursor.len < 512 && ++s->pages < 20 &&
@@ -366,6 +396,9 @@ u64 mcp_call(McpServer *s, Str tool, Str arguments) {
     if (s->state != MCP_READY) {
         c.done = c.is_error = true;
         c.text = dup_str(S("the server is not running"));
+    } else if (!is_allowed(s, tool)) {
+        c.done = c.is_error = true;
+        c.text = dup_str(S("the tool is not among those allowed"));
     } else {
         ByteBuf params = {0};
         JsonWriter w = json_writer(&params);
@@ -403,6 +436,8 @@ void mcp_stop(McpServer *s) {
     if (!s) return;
     rpc_peer_stop(&s->peer);
     for (u32 i = 0; i < s->tool_count; i++) mcp_tool_free(&s->tools[i]);
+    for (char **a = s->allowed; a && *a; a++) free(*a);
+    free(s->allowed);
     for (usize i = 0; i < s->calls.len; i++) free(s->calls.items[i].text);
     array_free(&s->calls);
     free(s);

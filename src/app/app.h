@@ -91,6 +91,7 @@ typedef enum Icon {
     IC_COPY,
     IC_SEND, // an arrow pointing up
     IC_STOP, // a square
+    IC_TEAM, // two people: a team asked to review
     IC_COUNT
 } Icon;
 
@@ -198,7 +199,12 @@ typedef struct ItemData {
     u32 reviewer_count;
     CommitInfo *commits;
     u32 commit_count;
-    bool mentions_me, review_requested, team_ping;       // across all activity
+    bool mentions_me, review_requested, team_ping; // across all activity
+    // The person's own last word on a pull request: RV_* + 1, 0 when they have not reviewed it;
+    // when, and how many commits came after it.
+    u8 my_review;
+    i64 my_review_at;
+    u32 commits_since_review;
     bool new_mention, new_review_request, new_team_ping; // since last Done
     u32 new_count;                                       // new entries and comments
     bool new_commits;
@@ -284,6 +290,13 @@ typedef struct AgentDef {
     // or downloaded (ai/install.h). Its argv is only the program's name.
     bool builtin;
 } AgentDef;
+
+// An MCP server of "mcp" in settings.json: a program the agent's panel starts beside Rev Agent,
+// and names to an external agent. Rev Agent is offered only the tools of `tools`.
+typedef struct McpDef {
+    char name[64];
+    char **argv, **env, **tools; // each ends with NULL
+} McpDef;
 
 // --- the outbox (sync.c) ---------------------------------------------------------------------
 
@@ -755,6 +768,8 @@ typedef struct App {
     AiConfig ai;
     Array(AgentDef) agents;
     char *agents_json; // "agents" as the person wrote it, to write it back
+    Array(McpDef) mcp;
+    char *mcp_json; // "mcp" as the person wrote it
     Array(OutEntry *) outbox;
     u64 out_next_id;
     bool out_busy;
@@ -923,6 +938,14 @@ Item *item_get(const char *owner, const char *repo, u32 number, ItemKind kind);
 // The group an item belongs to: the first whose rules match, else the last.
 u32 item_group(const Item *it);
 bool item_is_new_ping(const Item *it);
+// What the inbox's row says of the person's review of a pull request.
+typedef enum ReviewMark {
+    RM_NONE,
+    RM_ASKED,    // they are among the reviewers asked, by name (or the notification says so)
+    RM_TEAM,     // a team is asked, and they are not named and have not reviewed it
+    RM_REVIEWED, // they reviewed it, and are not asked again: see ItemData.my_review
+} ReviewMark;
+ReviewMark item_review_mark(const Item *it);
 // Draft comments of a review not yet submitted, kept per item.
 typedef struct Draft {
     u64 id;

@@ -74,7 +74,9 @@ if [ "$(uname)" = Darwin ]; then
     check "the default keymap was opened" grep -q '^menu Rev > Settings > Open Default Keymap: chosen' "$OUT/github.log"
     check "and drawn" picture default-keymap.bmp
 fi
-check "the second Done emptied the inbox" grep -q 'DELETE /notifications/threads/101' "$LOG"
+check "Later, from the row under the pointer, marked the item" grep -q '"later_at": [1-9]' "$FIX/data/inbox.json"
+check "and the row was drawn with its buttons" picture row-later.bmp
+check "the second Done, from the row under the pointer, emptied the inbox" grep -q 'DELETE /notifications/threads/101' "$LOG"
 check "the empty inbox was drawn" picture empty.bmp
 check "its Open Settings opened settings.json in a tab" picture settings-file.bmp
 check "in the dark theme" dark settings-file.bmp
@@ -160,6 +162,18 @@ check "a review of the line was asked from the same field" sh -c "cat '$AFIX'/da
 check "and it came back as proposals" sh -c "cat '$AFIX'/data/agent/local-*.json | grep -q 'rev-comment path='"
 check "asking left no comment behind" sh -c "! cat '$AFIX'/data/threads/*.json 2>/dev/null | grep -q 'Why five'"
 check "the worktree is as it was" sh -c "git -C '$AFIX/work' status --short | cmp -s - '$OUT/agent-before.txt'"
+# An MCP server of the settings: Rev Agent is offered only the tool allowed, and calls it.
+rm -rf "$AFIX/data/agent" "$AFIX/data/state.json"
+printf '{"ai": {"provider": "anthropic", "model": "test-model", "base_url": "http://127.0.0.1:%s", "api_key_env": "REV_TEST_AI_KEY"}, "mcp": {"fake": {"command": ["%s"], "env": {"FAKE_MCP_WORD": "$REV_TEST_MCP_WORD", "FAKE_MCP_MARK": "%s"}, "tools": ["echo"]}}}\n' \
+    "$(cat "$OUT/model.port")" "$(dirname "$REV")/fake_mcp" "$OUT/mcp-mark" > "$AFIX/data/config/settings.json"
+export REV_TEST_MCP_WORD=pong
+"$HERE/run.sh" "$AFIX" "$(script agent-mcp.script)" review "$AFIX/work" </dev/null >"$OUT/agent-mcp.log" 2>&1
+check "the run with an MCP server ended well" test $? -eq 0
+check "Rev Agent was offered the allowed tool of the server" sh -c "cat '$AFIX'/data/agent/local-*.json | grep -q 'tools: [^\"]*fake__echo'"
+check "and not the other" sh -c "! cat '$AFIX'/data/agent/local-*.json | grep -q 'delete_everything'"
+check "the tool was called, with the server's environment from Rev's" sh -c "cat '$AFIX'/data/agent/local-*.json | grep -q 'mcp said: ping pong'"
+check "the tool not allowed was never called" test ! -e "$OUT/mcp-mark"
+check "the panel with the server's answer was drawn" picture agent-mcp.bmp
 kill $MODEL 2>/dev/null
 wait $MODEL 2>/dev/null
 

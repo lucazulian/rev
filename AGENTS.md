@@ -73,7 +73,7 @@ not to hide.
 | `src/ai` | The agent without a window: models (`provider.c`), Rev Agent (`agent.c`) and its read-only tools (`tools.c`), external agents (`acp.c`, `mcp.c`), rules files (`rules.c`), finding or downloading Claude Agent (`install.c`) |
 | `src/telemetry` | What Rev measures about itself, without a window: series and events (`telemetry.c`), crash and hang reports (`diagnostics.c`), the shares of the processor (`cpu.c`) and of the memory (`memory.c`) |
 | `assets`, `icons` | The logo; SVG icons embedded by the build |
-| `tests` | Unit and property tests (`test_*.c`, `prop.c`), the stand-ins for GitHub, for a model (`fake_model.c`) and for an external agent (`fake_acp.c`), the fixture, the scripts and `smoke.sh` |
+| `tests` | Unit and property tests (`test_*.c`, `prop.c`), the stand-ins for GitHub, for a model (`fake_model.c`), for an external agent (`fake_acp.c`) and for an MCP server (`fake_mcp.c`), the fixture, the scripts and `smoke.sh` |
 | `tools` | `mutate.py`, the mutation testing tool |
 | `documentation` | One page per feature |
 | `cmake` | `version.cmake`: writes `version.h` (channel, commit) into the build folder at every build |

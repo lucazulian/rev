@@ -1802,6 +1802,67 @@ TEST(gh_parse_reads_an_issue_and_a_pull_request) {
     CHECK(gh_parse_item(S(""), &kind, 0, "tester") == NULL);
 }
 
+// The row of a pull request says whether the person is asked to review it by name, whether only
+// a team is, or what their own last review was and whether commits came after it.
+TEST(gh_parse_and_the_row_say_what_the_person_reviewed) {
+    app_begin();
+    ItemKind kind = IT_PULL;
+    Item it = {.kind = IT_PULL};
+    // Approved, then a comment: the approval stays the last word; one commit came after.
+    Str reviewed = S(
+        "{\"issue\":{\"number\":7,\"title\":\"x\",\"state\":\"open\"},\"pull\":{\"node_id\":\"P\"},"
+        "\"reviews\":[[{\"user\":{\"login\":\"Tester\"},\"state\":\"APPROVED\","
+        "\"submitted_at\":\"2026-01-02T00:00:00Z\"},{\"user\":{\"login\":\"tester\"},"
+        "\"state\":\"COMMENTED\",\"submitted_at\":\"2026-01-03T00:00:00Z\"},"
+        "{\"user\":{\"login\":\"linus\"},\"state\":\"CHANGES_REQUESTED\","
+        "\"submitted_at\":\"2026-01-05T00:00:00Z\"}]],"
+        "\"timeline\":[[{\"event\":\"committed\",\"sha\":\"a\",\"message\":\"old\","
+        "\"author\":{\"date\":\"2026-01-01T00:00:00Z\"},"
+        "\"committer\":{\"date\":\"2026-01-01T00:00:00Z\"}},"
+        "{\"event\":\"committed\",\"sha\":\"b\",\"message\":\"new\","
+        "\"author\":{\"date\":\"2026-01-01T00:00:00Z\"},"
+        "\"committer\":{\"date\":\"2026-01-04T00:00:00Z\"}}]]}");
+    it.d = gh_parse_item(reviewed, &kind, 0, "tester");
+    CHECK(it.d != NULL);
+    if (it.d) {
+        CHECK_EQ(it.d->my_review, RV_APPROVED + 1);
+        CHECK(it.d->my_review_at > 0);
+        CHECK_EQ(it.d->commits_since_review, 1);
+        CHECK_EQ(item_review_mark(&it), RM_REVIEWED);
+    }
+    item_data_free(it.d);
+    // Asked again by name after the review: asked wins.
+    Str again = S("{\"issue\":{\"number\":7,\"title\":\"x\",\"state\":\"open\"},"
+                  "\"pull\":{\"requested_reviewers\":[{\"login\":\"tester\"}],"
+                  "\"requested_teams\":[{\"slug\":\"core\"}]},"
+                  "\"reviews\":[[{\"user\":{\"login\":\"tester\"},\"state\":\"CHANGES_REQUESTED\","
+                  "\"submitted_at\":\"2026-01-02T00:00:00Z\"}]]}");
+    it.d = gh_parse_item(again, &kind, 0, "tester");
+    CHECK(it.d && it.d->my_review == RV_CHANGES + 1);
+    CHECK_EQ(item_review_mark(&it), RM_ASKED);
+    item_data_free(it.d);
+    // Only a team is asked, and the person never reviewed it.
+    Str team = S("{\"issue\":{\"number\":7,\"title\":\"x\",\"state\":\"open\"},"
+                 "\"pull\":{\"requested_reviewers\":[{\"login\":\"grace\"}],"
+                 "\"requested_teams\":[{\"slug\":\"core\"}]}}");
+    it.d = gh_parse_item(team, &kind, 0, "tester");
+    CHECK(it.d && it.d->my_review == 0 && it.d->commits_since_review == 0);
+    CHECK_EQ(item_review_mark(&it), RM_TEAM);
+    item_data_free(it.d);
+    // A dismissed review is not a word that stands; nobody is asked.
+    Str dismissed = S("{\"issue\":{\"number\":7,\"title\":\"x\",\"state\":\"open\"},\"pull\":{},"
+                      "\"reviews\":[[{\"user\":{\"login\":\"tester\"},\"state\":\"DISMISSED\"}]]}");
+    it.d = gh_parse_item(dismissed, &kind, 0, "tester");
+    CHECK_EQ(item_review_mark(&it), RM_NONE);
+    item_data_free(it.d);
+    // Before the data, the notification's reason; an issue has no review.
+    it.d = NULL;
+    snprintf(it.reason, sizeof it.reason, "review_requested");
+    CHECK_EQ(item_review_mark(&it), RM_ASKED);
+    it.kind = IT_ISSUE;
+    CHECK_EQ(item_review_mark(&it), RM_NONE);
+}
+
 // --- the agent's panel (agentpanel.c) ----------------------------------------------------------
 
 TEST(agent_scan_reads_the_proposals_out_of_an_answer) {
@@ -2029,6 +2090,21 @@ TEST(agent_context_says_what_is_reviewed) {
     context = agent_context(g.frame, &it, S("+x\n"));
     CHECK(str_starts_with(context, S("# Issue acme/widgets#7\n")));
     CHECK(str_find(context, S("## The diff")) == STR_NPOS);
+}
+
+// Both briefs ask for comments that read as a colleague's, and still say how to propose one.
+TEST(agent_brief_asks_for_natural_comments) {
+    bool locals[] = {true, false};
+    for (usize i = 0; i < ARRAY_LEN(locals); i++) {
+        Str brief = CS(agent_brief(locals[i]));
+        CHECK(str_find(brief, S("experienced colleague")) != STR_NPOS);
+        CHECK(str_find(brief, S("plain, natural sentences")) != STR_NPOS);
+        CHECK(str_find(brief, S("<rev-comment path=")) != STR_NPOS);
+        CHECK(str_find(brief, S("Be brief. Name code as path:line.\n\nWrite comments")) !=
+              STR_NPOS);
+    }
+    CHECK(str_find(CS(agent_brief(true)), S("local repository")) != STR_NPOS);
+    CHECK(str_find(CS(agent_brief(false)), S("<rev-summary>")) != STR_NPOS);
 }
 
 // A conversation kept on disk comes back with the page; a proposal accepted is a draft of the
@@ -2269,6 +2345,67 @@ TEST(settings_ai_and_agents_are_read_and_written_back) {
     CHECK_STR(CS(g.ai.model), S("claude-fable-5-2"));
     unsetenv("REV_TEST_AGENT_KEY");
     unsetenv("REV_TEST_MODEL_KEY");
+}
+
+// "mcp" names servers as "agents" names agents: a command, an environment whose secrets come
+// from Rev's own, and the tools Rev Agent may call. Written back as it was, without a secret.
+TEST(settings_mcp_servers_are_read_and_written_back) {
+    app_begin();
+    setenv("REV_TEST_MCP_KEY", "lin-secret", 1);
+    Str text = S("{\"mcp\": {\"linear\": {\"command\": [\"npx\", \"-y\", \"linear-mcp\"], "
+                 "\"env\": {\"LINEAR_API_KEY\": \"$REV_TEST_MCP_KEY\"}, "
+                 "\"tools\": [\"get_issue\", \"search_issues\"]},\n"
+                 " \"db\": {\"command\": [\"db-mcp\"]},\n"
+                 " \"odd\": {\"command\": [\"x\"], \"tools\": \"get_issue\"},\n"
+                 " \"broken\": {\"command\": []}}}");
+    CHECK(os_write_file(config_path("settings.json"), text));
+    g.toast[0] = 0;
+    settings_load();
+    CHECK(str_find(CS(g.toast), S("broken")) != STR_NPOS);
+    CHECK_EQ(g.mcp.len, 3);
+    if (g.mcp.len == 3) {
+        const McpDef *d = &g.mcp.items[0];
+        CHECK_STR(CS(d->name), S("linear"));
+        CHECK_STR(CS(d->argv[2]), S("linear-mcp"));
+        CHECK(d->argv[3] == NULL);
+        CHECK(d->env[0] && strcmp(d->env[0], "LINEAR_API_KEY=lin-secret") == 0);
+        CHECK(d->tools && d->tools[0] && d->tools[1] && !d->tools[2]);
+        if (d->tools) CHECK_STR(CS(d->tools[1]), S("search_issues"));
+        // Without a list of tools, none of them is offered.
+        CHECK(g.mcp.items[1].tools == NULL);
+        CHECK(g.mcp.items[2].tools == NULL);
+    }
+    settings_write_file();
+    Str written;
+    CHECK(os_read_file(g.frame, config_path("settings.json"), &written));
+    CHECK(str_find(written, S("\"linear-mcp\"")) != STR_NPOS);
+    CHECK(str_find(written, S("$REV_TEST_MCP_KEY")) != STR_NPOS);
+    CHECK(str_find(written, S("lin-secret")) == STR_NPOS);
+    os_remove_file(config_path("settings.json"));
+    settings_load();
+    CHECK_EQ(g.mcp.len, 0);
+    unsetenv("REV_TEST_MCP_KEY");
+}
+
+// Any "mcp" is read without harm: each server kept can be started (a command whose program has
+// a name), its environment is of NAME=value lines, and there are at most 16.
+PROP(settings_prop_any_mcp_is_read_without_harm, 300) {
+    app_begin();
+    static const char *const keys[] = {"mcp", "command", "env", "tools", "linear", "x"};
+    Str inner = gen_hostile(p, keys, (u32)ARRAY_LEN(keys));
+    Str text = prop_bool(p) ? inner : str_fmt(g.frame, "{\"mcp\": %.*s}", STR_ARG(inner));
+    prop_note(p, "settings.json: %.*s", STR_ARG(text));
+    PROP_CHECK(os_write_file(config_path("settings.json"), text));
+    settings_load();
+    PROP_CHECK(g.mcp.len <= 16);
+    for (usize i = 0; i < g.mcp.len; i++) {
+        const McpDef *d = &g.mcp.items[i];
+        PROP_CHECK(d->name[0] && d->argv && d->argv[0] && d->argv[0][0]);
+        for (char **e = d->env; e && *e; e++) PROP_CHECK(strchr(*e, '=') != NULL);
+        for (char **t = d->tools; t && *t; t++) PROP_CHECK(*t != NULL);
+    }
+    os_remove_file(config_path("settings.json"));
+    settings_load();
 }
 
 // --- images.c --------------------------------------------------------------------------------

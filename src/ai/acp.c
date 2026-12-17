@@ -77,6 +77,7 @@ struct AcpAgent {
     AcpPendingRun run; // asked of the person; request NULL when nothing is
     bool run_question; // the question shown is the run's, not the agent's
     usize plan_note;   // 1 + the note that shows the turn's plan; 0 for none
+    char *mcp_servers; // a JSON array; NULL for none
     void (*wake)(void *user);
     void *user;
 };
@@ -161,7 +162,17 @@ void acp_stop(AcpAgent *a) {
     free(a->queued);
     free(a->queued_shown);
     free(a->question_id);
+    free(a->mcp_servers);
     free(a);
+}
+
+void acp_set_mcp(AcpAgent *a, Str servers) {
+    ArenaMark scratch = scratch_begin(NULL);
+    Str error;
+    const JsonValue *v = json_parse(scratch.arena, servers, &error);
+    free(a->mcp_servers);
+    a->mcp_servers = v && v->type == JSON_ARRAY ? dup_str(servers) : NULL;
+    scratch_end(scratch);
 }
 
 void acp_restore(AcpAgent *a, const char *session, Transcript *history, MessageQueue *queue) {
@@ -1401,8 +1412,12 @@ static void open_session(AcpAgent *a, bool load) {
     json_key(&w, "cwd");
     json_write_str(&w, str_from_cstr(a->env->root));
     json_key(&w, "mcpServers");
-    json_begin_array(&w);
-    json_end_array(&w);
+    if (a->mcp_servers) {
+        json_write_raw(&w, str_from_cstr(a->mcp_servers));
+    } else {
+        json_begin_array(&w);
+        json_end_array(&w);
+    }
     json_end_object(&w);
     i64 id = rpc_peer_request(&a->peer, load ? "session/load" : "session/new",
                               (Str){(const char *)params.items, params.len});

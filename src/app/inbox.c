@@ -342,7 +342,37 @@ void inbox_view(RectF r) {
             f32 right = row.x + row.w - px(10);
             const char *when = time_ago(item_time(it));
             f32 ww = text_w(F_SMALL, CS(when));
-            draw_text(F_SMALL, CS(when), right - ww, row.y + px(8), dim);
+            if (hover) {
+                // Under the pointer, Later and Done take the place of the time, so that a row
+                // can be put away where it is.
+                f32 side = px(22), gap = px(4);
+                RectF done_r = {right - side + px(4), row.y + px(3), side, side};
+                RectF later_r = {done_r.x - gap - side, done_r.y, side, side};
+                ww = done_r.x + done_r.w - later_r.x - px(4);
+                bool on_later = ui_hover(later_r), on_done = ui_hover(done_r);
+                if (on_later) draw_box(later_r, T.border, px(4), 0, T.border);
+                if (on_done) draw_box(done_r, T.border, px(4), 0, T.border);
+                draw_icon(IC_CLOCK, later_r.x + px(4), later_r.y + px(4), px(14),
+                          on_later ? T.text : T.dim);
+                draw_icon(IC_CHECK, done_r.x + px(4), done_r.y + px(4), px(14),
+                          on_done ? T.text : T.dim);
+                ui_tip(later_r, it->later ? "Back in the inbox (Shift L)" : "Later (Shift L)");
+                ui_tip(done_r, "Done (Shift D)");
+                if (ui_click(done_r)) {
+                    item_done(it);
+                    ui_toast("Done");
+                    clip_pop();
+                    return;
+                }
+                if (ui_click(later_r)) {
+                    item_later(it);
+                    ui_toast(it->later ? "Saved for later" : "Back in the inbox");
+                    clip_pop();
+                    return;
+                }
+            } else {
+                draw_text(F_SMALL, CS(when), right - ww, row.y + px(8), dim);
+            }
             f32 tx = row.x + px(38);
             Str title = CS(it->d ? str_cstr(g.frame, it->d->title) : it->title);
             draw_text_style(F_UI, text_fit(F_UI, title, right - ww - px(10) - tx), tx,
@@ -380,15 +410,41 @@ void inbox_view(RectF r) {
             }
             u8 pings = 0;
             if (item_is_new_ping(it)) pings = 1;
-            if (it->d && (it->d->new_review_request || it->d->review_requested) &&
-                it->kind == IT_PULL) {
-                ix -= px(18);
-                draw_icon(IC_EYE, ix, row.y + px(27), px(14),
-                          it->d->new_review_request || pings ? T.yellow : dim);
-                ui_tip((RectF){ix, row.y + px(25), px(16), px(18)}, "Your review is requested");
-            } else if (strcmp(it->reason, "review_requested") == 0) {
-                ix -= px(18);
-                draw_icon(IC_EYE, ix, row.y + px(27), px(14), it->unread ? T.yellow : dim);
+            ReviewMark mark = item_review_mark(it);
+            RectF mark_r = {ix - px(18), row.y + px(25), px(16), px(18)};
+            if (mark != RM_NONE) ix -= px(18);
+            if (mark == RM_ASKED) {
+                bool fresh = it->d ? it->d->new_review_request || pings : it->unread;
+                draw_icon(IC_EYE, ix, row.y + px(27), px(14), fresh ? T.yellow : dim);
+                ui_tip(mark_r,
+                       it->d ? "You are asked to review, by name" : "Your review is requested");
+            } else if (mark == RM_TEAM) {
+                draw_icon(IC_TEAM, ix, row.y + px(27), px(14),
+                          it->d->new_team_ping ? T.yellow : dim);
+                ui_tip(mark_r, "A team is asked to review; you are not named");
+            } else if (mark == RM_REVIEWED) {
+                const ItemData *d = it->d;
+                Icon ri = d->my_review == RV_APPROVED + 1  ? IC_CHECK
+                          : d->my_review == RV_CHANGES + 1 ? IC_X
+                                                           : IC_PENCIL;
+                Color rc = d->my_review == RV_APPROVED + 1  ? T.green
+                           : d->my_review == RV_CHANGES + 1 ? T.red
+                                                            : dim;
+                draw_icon(ri, ix, row.y + px(27), px(14), rc);
+                const char *what = d->my_review == RV_APPROVED + 1  ? "You approved it"
+                                   : d->my_review == RV_CHANGES + 1 ? "You asked for changes"
+                                                                    : "You reviewed it";
+                const char *since = "";
+                if (d->commits_since_review) {
+                    // Commits came after: the review may need to be done again.
+                    draw_box((RectF){ix + px(11), row.y + px(25), px(5), px(5)}, T.blue, px(2.5f),
+                             0, T.blue);
+                    since = fmt(", %u commit%s since", d->commits_since_review,
+                                d->commits_since_review == 1 ? "" : "s");
+                }
+                const char *at = time_ago(d->my_review_at);
+                ui_tip(mark_r,
+                       fmt("%s%s%s%s%s", what, at[0] ? " (" : "", at, at[0] ? ")" : "", since));
             }
             if ((it->d && it->d->mentions_me) || strcmp(it->reason, "mention") == 0) {
                 ix -= px(18);

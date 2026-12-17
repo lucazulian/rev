@@ -9,6 +9,7 @@ a background outbox, and comments a coding agent can answer.
 ![The inbox, with a pull request's discussion in the preview pane](documentation/screenshots/inbox.png)
 
 The inbox: what needs you on the left, the selected pull request's discussion on the right.
+Under the pointer, a row offers Later (the clock) and Done (the check) in place of its time.
 
 | | |
 | --- | --- |

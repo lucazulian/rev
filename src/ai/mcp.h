@@ -58,6 +58,9 @@ typedef struct McpServer McpServer;
 // Never NULL: a server that cannot be started is one that has failed.
 McpServer *mcp_start(const char *name, char *const argv[], char *const env[], const char *cwd,
                      const char *log, void (*wake)(void *user), void *user);
+// Keeps only the tools named in `tools` (ends with NULL; NULL or empty: none), before the
+// first poll: the others are neither listed nor called. Without it every tool is kept.
+void mcp_allow(McpServer *s, char *const tools[]);
 // Main thread: reads what arrived.
 void mcp_poll(McpServer *s);
 McpState mcp_state(const McpServer *s);

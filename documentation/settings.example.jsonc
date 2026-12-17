@@ -130,6 +130,22 @@
         },
     },
 
+    // MCP servers (Model Context Protocol), by name, that give the agent more to read: an
+    // issue tracker, a database. "command" and "env" as for "agents": a secret is never
+    // written here, only "$NAME" of Rev's environment (for example with 1Password:
+    // op run --env-file=.env.tpl -- rev). Rev Agent starts them in the folder of the review
+    // and is offered only the tools named in "tools" (none without it), as
+    // "<server>__<tool>". An external agent is given the servers when its session opens,
+    // and decides itself which tools it calls: "tools" does not limit it. A change applies
+    // to the next conversation. Default: none
+    "mcp": {
+        "linear": {
+            "command": ["npx", "-y", "linear-mcp-server"],
+            "env": { "LINEAR_API_KEY": "$LINEAR_API_KEY" },
+            "tools": ["get_issue", "search_issues"],
+        },
+    },
+
     // --- Status bar and telemetry --------------------------------------------------
 
     // The bar at the bottom of the window: the cloud of the sync at its left; at its right

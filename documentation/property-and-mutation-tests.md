@@ -142,7 +142,7 @@ The application's own logic (`tests/test_app.c`):
 
 | Area | Properties |
 | --- | --- |
-| Settings | saved settings load back the same; a `settings.json` of any content gives usable settings (a fallback group, counts within their arrays) that survive another save and load |
+| Settings | saved settings load back the same; a `settings.json` of any content gives usable settings (a fallback group, counts within their arrays) that survive another save and load; any `"mcp"` keeps at most 16 servers, each with a command that names a program and an environment of `NAME=value` lines |
 | Keymap | the name of any key reads back as the same key; a `keymap.json` of any content is read without harm, and a key pressed after it is a key or nothing |
 | Inbox groups | an item is in the first group whose rule names its repository, exactly or by its owner, whatever the case of the letters; a rule for another owner never takes it |
 | Local threads | saved threads load back the same; a threads file of any content (it is written by an agent) is read without harm and can be written and read again unchanged |

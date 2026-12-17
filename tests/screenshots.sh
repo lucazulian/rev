@@ -17,6 +17,9 @@ cat >"$FIX/inbox.script" <<END
 wait idle
 wait 1200
 wait idle
+# The pointer on the second row: its Later and Done buttons show in place of its time.
+move 400 140
+wait 300
 shot $FIX/inbox.bmp
 quit
 END

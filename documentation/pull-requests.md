@@ -17,6 +17,9 @@ and the lines added and removed. On the right:
 | Done (Shift `D`) | Removes the item from the inbox. When it is not in the inbox the button is **Add to inbox** |
 | `⋯` (`M`) | The menu: Done, Mark for later, Add to inbox, Refresh, Review with agent (a pull request: opens the [agent's panel](agent.md) and asks it for a review; while the agent works it only says so), Copy GitHub link, Open on GitHub |
 
+**Open on GitHub**, at the top right beside the path, opens the pull request or issue in the
+browser.
+
 ### The discussion
 
 From top to bottom, in the order things happened:

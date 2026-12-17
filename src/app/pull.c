@@ -987,6 +987,12 @@ void item_view(Page *p, RectF r) {
         g.overlay = OV_GOTO;
         g.goto_new_tab = false;
     }
+    {
+        f32 gx = r.x + r.w - px(16) - ui_button_w("Open on GitHub", 0, 0);
+        if (ui_button(&gx, r.y + px(8), "Open on GitHub", 0, 0, BTN_GHOST))
+            open_url(fmt("https://github.com/%s/%s/%s/%u", p->owner, p->repo,
+                         pull ? "pull" : "issues", p->number));
+    }
     f32 x = r.x + px(20);
 
     // The buttons on the right.

@@ -54,6 +54,9 @@ typedef struct AcpAgent AcpAgent;
 AcpAgent *acp_start(const char *name, char *const argv[], char *const env_vars[],
                     const ToolEnv *env, const char *log, void (*wake)(void *user), void *user);
 void acp_stop(AcpAgent *a);
+// Before the first poll: the MCP servers the session is opened with, as the JSON array of
+// session/new ("mcpServers"). Rev cannot see or limit what the agent does with them.
+void acp_set_mcp(AcpAgent *a, Str servers);
 // Before the first poll, for a thread kept from an earlier run: when the agent says it can
 // load sessions and `session` is not empty, it is asked to load that one and tells the
 // conversation again itself. Otherwise, or when the loading fails, `history` is shown as it

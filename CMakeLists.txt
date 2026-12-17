@@ -181,6 +181,9 @@ add_executable(fake_model tests/fake_model.c)
 target_link_libraries(fake_model PRIVATE rev_base)
 add_executable(fake_acp tests/fake_acp.c)
 target_link_libraries(fake_acp PRIVATE rev_base)
+# A small MCP server, with a tool that may be called and one that must not.
+add_executable(fake_mcp tests/fake_mcp.c)
+target_link_libraries(fake_mcp PRIVATE rev_base)
 
 # Unit tests and property tests of the layers and of the application's own logic. No window is
 # opened: they run without a display.
@@ -196,8 +199,9 @@ target_compile_definitions(rev_tests PRIVATE
   REV_FAKE_GITHUB="$<TARGET_FILE:fake_github>"
   REV_FAKE_MODEL="$<TARGET_FILE:fake_model>"
   REV_FAKE_ACP="$<TARGET_FILE:fake_acp>"
+  REV_FAKE_MCP="$<TARGET_FILE:fake_mcp>"
   REV_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-add_dependencies(rev_tests fake_github fake_model fake_acp)
+add_dependencies(rev_tests fake_github fake_model fake_acp fake_mcp)
 if(REV_APP)
   target_link_libraries(rev_tests PRIVATE rev_app)
 else()

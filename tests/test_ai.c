@@ -264,6 +264,76 @@ TEST(ai_agent_reads_a_file_for_a_local_model) {
     process_stop(f.process, 500);
 }
 
+// A server's tools are offered under "<server>__<tool>", and only those allowed: the other is
+// neither offered to the model nor called, even when asked for by name.
+TEST(ai_agent_offers_only_the_allowed_tools_of_an_mcp_server) {
+    Fake f = fake_start();
+    ThreadPool *pool = pool_new(2);
+    ToolEnv env = {.root = world(), .pool = pool, .mode = TOOL_MODE_PLAN};
+    AiConfig config = {0};
+    ai_config_default(&config);
+    snprintf(config.base_url, sizeof config.base_url, "%s", f.base);
+    config.api_key = strdup("test-key");
+    char mark[128], mark_env[160];
+    snprintf(mark, sizeof mark, "%s/rev-mcp-mark-%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp",
+             (int)getpid());
+    os_remove_file(mark);
+    snprintf(mark_env, sizeof mark_env, "FAKE_MCP_MARK=%s", mark);
+    char *argv[] = {REV_FAKE_MCP, NULL};
+    char *vars[] = {"FAKE_MCP_WORD=pong", mark_env, NULL};
+    char *first[] = {"delete_everything", NULL}, *allow[] = {"nothing", "echo", NULL};
+    McpServer *server = mcp_start("fake", argv, vars, world(), NULL, NULL, NULL);
+    // A second list takes the place of the first.
+    mcp_allow(server, first);
+    mcp_allow(server, allow);
+    // An empty list keeps none; without a list, every tool is kept.
+    McpServer *none = mcp_start("none", argv, vars, world(), NULL, NULL, NULL);
+    mcp_allow(none, NULL);
+    McpServer *all = mcp_start("all", argv, vars, world(), NULL, NULL, NULL);
+    u64 start = os_now_ns();
+    while ((mcp_state(server) == MCP_STARTING || mcp_state(none) == MCP_STARTING ||
+            mcp_state(all) == MCP_STARTING) &&
+           os_now_ns() - start < 10000000000ull) {
+        mcp_poll(server);
+        mcp_poll(none);
+        mcp_poll(all);
+        os_sleep_ms(1);
+    }
+    CHECK_EQ(mcp_state(none), MCP_READY);
+    CHECK_EQ(mcp_tool_count(none), 0);
+    CHECK_EQ(mcp_tool_count(all), 2);
+    mcp_stop(none);
+    mcp_stop(all);
+    CHECK_EQ(mcp_state(server), MCP_READY);
+    CHECK_EQ(mcp_tool_count(server), 1);
+    if (mcp_tool_count(server)) CHECK_STR(str_from_cstr(mcp_tool(server, 0)->name), S("echo"));
+    ArenaMark scratch = scratch_begin(NULL);
+    Str text;
+    bool is_error = false;
+    u64 call = mcp_call(server, S("delete_everything"), S("{}"));
+    CHECK(mcp_result(server, call, scratch.arena, &text, &is_error));
+    CHECK(is_error);
+    CHECK_STR(text, S("the tool is not among those allowed"));
+    scratch_end(scratch);
+
+    AiAgent *a = ai_agent_new(&config, &env, NULL, NULL);
+    ai_agent_set_mcp(a, &server, 1);
+    run_agent(a, pool, "which tools", "");
+    Transcript *t = ai_agent_transcript(a);
+    Str tools = last_note(t, NOTE_ASSISTANT);
+    CHECK(str_find(tools, S("fake__echo")) != STR_NPOS);
+    CHECK(str_find(tools, S("delete_everything")) == STR_NPOS);
+    // The value of its environment reached the server.
+    run_agent(a, pool, "use mcp", "");
+    CHECK_STR(last_note(t, NOTE_ASSISTANT), S("mcp said: ping pong"));
+    CHECK(!os_file_info(mark).exists);
+    ai_agent_free(a);
+    mcp_stop(server);
+    ai_config_free(&config);
+    pool_free(pool);
+    process_stop(f.process, 500);
+}
+
 TEST(ai_config_never_writes_the_key) {
     setenv("REV_TEST_SECRET_KEY", "sk-not-for-a-file", 1);
     Arena *arena = arena_new(KB(16));
@@ -317,6 +387,31 @@ TEST(ai_external_agent_answers) {
     Transcript *t = acp_transcript(a);
     CHECK_STR(last_note(t, NOTE_USER), S("hello"));
     CHECK(last_note(t, NOTE_ASSISTANT).len > 0);
+    acp_stop(a);
+}
+
+// The MCP servers of the settings are given to the agent when the session opens; what is not
+// a list is not given.
+TEST(ai_external_agent_is_given_the_mcp_servers) {
+    ToolEnv env = {.root = world(), .mode = TOOL_MODE_PLAN};
+    char *argv[] = {REV_FAKE_ACP, NULL};
+    AcpAgent *a = acp_start("fake", argv, NULL, &env, NULL, NULL, NULL);
+    acp_set_mcp(a, S("[{\"name\":\"linear\",\"command\":\"linear-mcp\",\"args\":[],"
+                     "\"env\":[{\"name\":\"KEY\",\"value\":\"v\"}]}]"));
+    acp_run(a, ACP_READY);
+    CHECK(acp_prompt(a, S("mcp servers"), S("")));
+    acp_run(a, ACP_WORKING);
+    acp_run(a, ACP_READY);
+    CHECK_STR(last_note(acp_transcript(a), NOTE_ASSISTANT), S("servers: linear=linear-mcp KEY=v"));
+    acp_stop(a);
+    a = acp_start("fake", argv, NULL, &env, NULL, NULL, NULL);
+    acp_set_mcp(a, S("{\"not\": \"a list\"}"));
+    acp_run(a, ACP_READY);
+    CHECK_EQ(acp_state(a), ACP_READY);
+    CHECK(acp_prompt(a, S("mcp servers"), S("")));
+    acp_run(a, ACP_WORKING);
+    acp_run(a, ACP_READY);
+    CHECK_STR(last_note(acp_transcript(a), NOTE_ASSISTANT), S("servers: "));
     acp_stop(a);
 }
 

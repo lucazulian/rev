@@ -39,11 +39,13 @@ typedef struct AgentPanel {
     AcpAgent *acp;
     ToolEnv env;
     char root[1024], rev[64];
-    Transcript history;   // what was said before, until an agent takes it over
-    bool primed;          // the agent was told what is being reviewed
-    bool warmed;          // an external agent was started, or tried, before any message
-    bool warming;         // and it is getting ready with nothing to answer yet
-    u8 prep;              // 0: not started, 1: under way, 2: done, 3: finding the agent's program
+    Transcript history; // what was said before, until an agent takes it over
+    bool primed;        // the agent was told what is being reviewed
+    bool warmed;        // an external agent was started, or tried, before any message
+    bool warming;       // and it is getting ready with nothing to answer yet
+    // 0: not started, 1: under way, 2: done, 3: finding the agent's program, 4: done, and the
+    // message waits for the MCP servers to be ready
+    u8 prep;
     Installer *installer; // of Claude Agent
     char progress[256];
     char **program;               // its command once found, ending with NULL
@@ -64,6 +66,10 @@ typedef struct AgentPanel {
     f32 menu_x, menu_y; // where the list of agents hangs from
     // Following: Changes and Files go where the agent reads, until the person acts in the page.
     bool following;
+    // The servers of "mcp" in settings.json, for Rev Agent: started with it, in its folder.
+    McpServer *mcp[16];
+    u32 mcp_count;
+    u32 mcp_told; // a bit for each server whose failure was said
     u64 seen;
     char file[1100]; // where the conversation is kept
 } AgentPanel;
@@ -72,9 +78,16 @@ static u64 g_next_panel = 1;
 
 // --- what an agent is told ---------------------------------------------------------------------
 
+// How proposed comments should read, the same for both briefs.
+#define BRIEF_STYLE                                                                                \
+    "Write comments the way an experienced colleague would in a code review: technically "         \
+    "precise, but in plain, natural sentences. No headings, and no lists inside a comment unless " \
+    "they help. Avoid stock phrases such as \"Consider...\" or \"It might be worth...\". Say "     \
+    "what is wrong and why, as you would say it to the author.\n\n"
+
 const char *agent_brief(bool local) {
     return local ? "The person is reviewing the changes of a local repository in Rev and reads "
-                   "your answers beside the diff. Be brief. Name code as path:line.\n\n"
+                   "your answers beside the diff. Be brief. Name code as path:line.\n\n" BRIEF_STYLE
                    "To propose a comment the person could leave on the code, write it as a block "
                    "of its own:\n\n<rev-comment path=\"src/file.c\" line=\"12\">\nThe comment, in "
                    "Markdown, as the person would write it.\n</rev-comment>\n\n"
@@ -86,7 +99,7 @@ const char *agent_brief(bool local) {
                    "comment again in a block with id=\"N\". Do not change files and do not run "
                    "anything: you only read."
                  : "The person is reviewing a pull request in Rev and reads your answers beside "
-                   "the diff. Be brief. Name code as path:line.\n\n"
+                   "the diff. Be brief. Name code as path:line.\n\n" BRIEF_STYLE
                    "To propose a comment the person could leave on the pull request, write it as "
                    "a block of its own:\n\n<rev-comment path=\"src/file.c\" line=\"12\">\nThe "
                    "comment, in Markdown, as the person would post it.\n</rev-comment>\n\n"
@@ -283,6 +296,7 @@ static Transcript *transcript(AgentPanel *ap) {
 
 static bool busy(const AgentPanel *ap) {
     if (ap->prep == 1 || ap->prep == 3) return !ap->warming;
+    if (ap->prep == 4) return true;
     if (ap->ai) return ai_agent_busy(ap->ai);
     if (ap->acp)
         return acp_state(ap->acp) == ACP_WORKING ||
@@ -295,9 +309,65 @@ static const char *agent_name(const AgentPanel *ap) {
     return "Rev Agent";
 }
 
+// Rev Agent's MCP servers, once its folder is there; an external agent starts its own.
+static void mcp_begin(AgentPanel *ap) {
+    if (ap->chosen >= 0 || ap->mcp_count) return;
+    for (usize i = 0; i < g.mcp.len && ap->mcp_count < ARRAY_LEN(ap->mcp); i++) {
+        const McpDef *d = &g.mcp.items[i];
+        McpServer *s = mcp_start(d->name, d->argv, d->env, ap->root, NULL, app_wake, g.window);
+        mcp_allow(s, d->tools);
+        ap->mcp[ap->mcp_count++] = s;
+    }
+}
+
+static bool mcp_starting(const AgentPanel *ap) {
+    for (u32 i = 0; i < ap->mcp_count; i++)
+        if (mcp_state(ap->mcp[i]) == MCP_STARTING) return true;
+    return false;
+}
+
+// The servers of "mcp" as the "mcpServers" of an external agent's session.
+static Str mcp_servers_json(Arena *arena) {
+    ByteBuf out = {0};
+    JsonWriter w = json_writer(&out);
+    json_begin_array(&w);
+    for (usize i = 0; i < g.mcp.len; i++) {
+        const McpDef *d = &g.mcp.items[i];
+        json_begin_object(&w);
+        json_key(&w, "name");
+        json_write_str(&w, CS(d->name));
+        json_key(&w, "command");
+        json_write_str(&w, CS(d->argv[0]));
+        json_key(&w, "args");
+        json_begin_array(&w);
+        for (char **a = d->argv + 1; *a; a++) json_write_str(&w, CS(*a));
+        json_end_array(&w);
+        json_key(&w, "env");
+        json_begin_array(&w);
+        for (char **e = d->env; e && *e; e++) {
+            const char *eq = strchr(*e, '=');
+            if (!eq) continue;
+            json_begin_object(&w);
+            json_key(&w, "name");
+            json_write_str(&w, (Str){*e, (usize)(eq - *e)});
+            json_key(&w, "value");
+            json_write_str(&w, CS(eq + 1));
+            json_end_object(&w);
+        }
+        json_end_array(&w);
+        json_end_object(&w);
+    }
+    json_end_array(&w);
+    Str s = str_dup(arena, (Str){(const char *)out.items, out.len});
+    array_free(&out);
+    return s;
+}
+
 static void stop_agents(AgentPanel *ap) {
     if (ap->ai) ai_agent_free(ap->ai);
     if (ap->acp) acp_stop(ap->acp);
+    for (u32 i = 0; i < ap->mcp_count; i++) mcp_stop(ap->mcp[i]);
+    ap->mcp_count = ap->mcp_told = 0;
     install_free(ap->installer);
     ap->installer = NULL;
     for (char **w = ap->program; w && *w; w++) free(*w);
@@ -517,6 +587,15 @@ static void prep_done(void *arg) {
             if (ap->wait_shown) te_set(&ap->input, CS(ap->wait_shown));
         } else {
             ap->prep = 2;
+            if (ap->wait_text) mcp_begin(ap);
+            if (ap->wait_text && mcp_starting(ap)) {
+                // The message goes once the servers have said their tools (agent_poll_all).
+                ap->prep = 4;
+                arena_free(j->arena);
+                free(j);
+                g.dirty = true;
+                return;
+            }
             if (ap->wait_text)
                 deliver(p, ap, j->arena, CS(ap->wait_text),
                         ap->wait_shown ? CS(ap->wait_shown) : S(""));
@@ -797,12 +876,15 @@ static bool agent_start(Page *p, AgentPanel *ap) {
         ap->config.api_key = g.ai.api_key ? strdup(g.ai.api_key) : NULL;
         if (!ai_config_usable(&ap->config)) return false;
         ap->ai = ai_agent_new(&ap->config, &ap->env, app_wake, g.window);
+        mcp_begin(ap);
+        ai_agent_set_mcp(ap->ai, ap->mcp, ap->mcp_count);
         AiConversation empty = {0};
         if (ap->history.notes.len) ai_agent_restore(ap->ai, &empty, &ap->history, &none);
     } else {
         AgentDef *d = &g.agents.items[ap->chosen];
         ap->acp = acp_start(d->name, d->builtin && ap->program ? ap->program : d->argv, d->env,
                             &ap->env, NULL, app_wake, g.window);
+        if (g.mcp.len) acp_set_mcp(ap->acp, mcp_servers_json(g.frame));
         if (ap->history.notes.len) acp_restore(ap->acp, "", &ap->history, &none);
     }
     return true;
@@ -857,7 +939,7 @@ static bool agent_say(Page *p, AgentPanel *ap, Str text, Str shown) {
         deliver(p, ap, g.frame, text, shown);
         return true;
     }
-    if ((ap->prep == 1 || ap->prep == 3) && ap->wait_text) {
+    if ((ap->prep == 1 || ap->prep == 3 || ap->prep == 4) && ap->wait_text) {
         ui_toast("The agent is still getting ready");
         return false;
     }
@@ -963,8 +1045,30 @@ void agent_poll_all(void) {
             AgentPanel *ap = g.tabs.items[t].hist.items[k]->agent;
             if (!ap) continue;
             if (ap->prep == 3) install_step(g.tabs.items[t].hist.items[k], ap);
-            if (ap->ai) ai_agent_poll(ap->ai);
+            if (ap->ai)
+                ai_agent_poll(ap->ai); // and its MCP servers
+            else
+                for (u32 i = 0; i < ap->mcp_count; i++) mcp_poll(ap->mcp[i]);
             if (ap->acp) acp_poll(ap->acp);
+            for (u32 i = 0; i < ap->mcp_count; i++) {
+                if (mcp_state(ap->mcp[i]) != MCP_FAILED || (ap->mcp_told >> i & 1)) continue;
+                ap->mcp_told |= 1u << i;
+                transcript_add(transcript(ap), NOTE_ERROR,
+                               sfmt("The MCP server \"%s\" is not running: %s. Its tools are not "
+                                    "offered.",
+                                    mcp_name(ap->mcp[i]), mcp_error(ap->mcp[i])));
+                g.dirty = true;
+            }
+            if (ap->prep == 4 && !mcp_starting(ap)) {
+                Page *page = g.tabs.items[t].hist.items[k];
+                ap->prep = 2;
+                if (ap->wait_text)
+                    deliver(page, ap, g.frame, CS(ap->wait_text),
+                            ap->wait_shown ? CS(ap->wait_shown) : S(""));
+                free(ap->wait_text), free(ap->wait_shown);
+                ap->wait_text = ap->wait_shown = NULL;
+                g.dirty = true;
+            }
             u64 revision = transcript(ap)->revision;
             if (revision != ap->seen) {
                 ap->seen = revision;
@@ -2290,6 +2394,7 @@ void agent_view(Page *p, RectF r) {
     } else if (working) {
         const char *doing = ap->prep == 3   ? fmt("Claude Agent: %s", ap->progress)
                             : ap->prep == 1 ? "Reading the changes"
+                            : ap->prep == 4 ? "Starting the MCP servers"
                             : ap->acp && acp_state(ap->acp) == ACP_STARTING ? "Starting the agent"
                                                                             : "Working";
         draw_text(F_SMALL, CS(fmt("%s\xe2\x80\xa6", doing)), x, y, T.dim);

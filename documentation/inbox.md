@@ -21,7 +21,12 @@ it last changed, and:
 | --- | --- |
 | A blue dot at the left | Something is new since you last marked it Done, or you have not opened it |
 | `@` | You were mentioned |
-| An eye | Your review is requested |
+| An eye | You are among the reviewers asked, by name. Before Rev has read the pull request, it shows what the notification says, which may be a request to a team |
+| Two people | A team is asked to review, you are not named, and you have not reviewed it |
+| A green check | You approved it |
+| A red cross | You asked for changes |
+| A pencil | You reviewed it with comments only |
+| A blue dot on one of these three | Commits came after your review; the tooltip says how many, and when you reviewed |
 | A speech bubble and a number | Comments |
 | A clock | Saved for later |
 | A file with changes | New commits since you last marked it Done; click it for "New changes" |
@@ -40,6 +45,17 @@ item. Its header has Done, Later and Open.
 | Enter | Open the item in a new tab |
 | `C` | Open a pull request's Changes in a new tab |
 | `M` | The item's menu |
+
+### Done and Later from a row
+
+Under the pointer, a row shows two buttons where its time was: a clock for Later and a check
+for Done. They do what Shift `L` and Shift `D` do, on that row, without choosing it first or
+going to the buttons of the preview pane.
+
+| Button | What it does |
+| --- | --- |
+| Clock | Later, or back in the inbox for an item already marked later (Shift `L`) |
+| Check | Done (Shift `D`) |
 
 ### Done
 
@@ -109,6 +125,9 @@ repository's page, or the local review, in a new tab.
 - `make test` empties the inbox, checks that it was drawn and chooses Open Settings from it.
   The other rows and Recent were only looked at in a picture.
 
+- The buttons of a row show only under the pointer: on a touch screen, or with the keyboard,
+  there are Shift `D` and Shift `L`. `make test` marks an item Later and then Done with them;
+  Later of an item already marked later was not tried.
 - Notifications that are not about a pull request or an issue (releases, discussions, security
   alerts, CI runs) are not shown.
 - Only unread notifications are fetched: what you already read on github.com before starting
@@ -120,3 +139,9 @@ repository's page, or the local review, in a new tab.
   check of `make test` covers it.
 - Team mentions are recognised from GitHub's reason for the notification, not by reading team
   membership.
+- Two people means that a team is among the reviewers asked: Rev does not read which teams you
+  are in, so it may be a team you do not belong to. Your own review shows only when no one asks
+  you again; when you are asked again the eye takes its place. A dismissed review is not shown.
+  The commits after your review are counted from the time GitHub gives each commit, which can
+  be earlier than its push. Unit tests cover what the row shows; the drawing was only looked
+  at in a picture, against a stand-in changed by hand, and no check of `make test` covers it.

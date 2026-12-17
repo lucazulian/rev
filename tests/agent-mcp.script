@@ -1,0 +1,18 @@
+# Rev Agent with an MCP server of the settings (tests/fake_mcp.c): the tools it is offered,
+# then a call to the one allowed.
+wait idle
+wait 1500
+wait idle
+key a shift
+wait 300
+click 1100 796
+text which tools
+key enter
+wait 2500
+wait idle
+text use mcp
+key enter
+wait 2500
+wait idle
+shot $OUT/agent-mcp.bmp
+quit

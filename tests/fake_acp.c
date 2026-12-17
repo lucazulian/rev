@@ -7,6 +7,8 @@
 //   "terminal" runs a command through the client's terminal, says its exit code and output
 //            ("terminal env": the output comes from an environment variable it sets)
 //   "plan"   sends a plan, then the same plan with a step done
+//   "mcp servers" says the MCP servers of session/new: each name, command and first
+//            environment variable
 // It says it can load sessions (unless started with --no-load): loading "sess_1" tells a
 // conversation again ("hello" and its answer); any other session is refused.
 #include "base/arena.h"
@@ -19,6 +21,7 @@
 
 static Arena *g_arena;
 static char g_cwd[4096];
+static char g_mcp[1024]; // what session/new said of its MCP servers
 
 static void say(Str json) {
     fwrite(json.ptr, 1, json.len, stdout);
@@ -326,6 +329,16 @@ int main(int argc, char **argv) {
                 exit(4);
             memcpy(g_cwd, cwd.ptr, cwd.len);
             g_cwd[cwd.len] = 0;
+            Str said = S("");
+            for (u32 i = 0; i < servers->item_count; i++) {
+                const JsonValue *sv = servers->items[i], *env = json_at(json_get(sv, "env"), 0);
+                said = str_fmt(g_arena, "%.*s%s%.*s=%.*s %.*s=%.*s", STR_ARG(said), i ? ", " : "",
+                               STR_ARG(json_str(json_get(sv, "name"), S(""))),
+                               STR_ARG(json_str(json_get(sv, "command"), S(""))),
+                               STR_ARG(json_str(json_get(env, "name"), S(""))),
+                               STR_ARG(json_str(json_get(env, "value"), S(""))));
+            }
+            snprintf(g_mcp, sizeof g_mcp, "%.*s", STR_ARG(said));
             respond(id, str_cstr(g_arena,
                                  str_fmt(g_arena, "{\"sessionId\":\"sess_1\",\"configOptions\":%s}",
                                          config_options())));
@@ -364,7 +377,27 @@ int main(int argc, char **argv) {
                 respond(id, "{\"stopReason\":\"end_turn\"}");
                 continue;
             }
-            prompt(id, json_str(json_get(first, "text"), S("")));
+            Str text = json_str(json_get(first, "text"), S(""));
+            if (str_find(text, S("mcp servers")) != STR_NPOS) {
+                ByteBuf out = {0};
+                JsonWriter w = json_writer(&out);
+                json_begin_object(&w);
+                json_key(&w, "sessionUpdate");
+                json_write_str(&w, S("agent_message_chunk"));
+                json_key(&w, "content");
+                json_begin_object(&w);
+                json_key(&w, "type");
+                json_write_str(&w, S("text"));
+                json_key(&w, "text");
+                json_write_str(&w, str_fmt(g_arena, "servers: %s", g_mcp));
+                json_end_object(&w);
+                json_end_object(&w);
+                update(str_cstr(g_arena, (Str){(const char *)out.items, out.len}));
+                array_free(&out);
+                respond(id, "{\"stopReason\":\"end_turn\"}");
+                continue;
+            }
+            prompt(id, text);
         }
     }
 }
