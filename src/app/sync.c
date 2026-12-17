@@ -657,6 +657,30 @@ static Str json_body1(Arena *a, const char *key, const char *value) {
     return s;
 }
 
+// addReaction or removeReaction, with the values as variables: they come from the outbox file.
+static Str react_body(Arena *a, const OutEntry *e) {
+    ByteBuf out = {0};
+    JsonWriter w = json_writer(&out);
+    json_begin_object(&w);
+    json_key(&w, "query");
+    json_write_str(&w, e->kind == OUT_REACT
+                           ? S("mutation($s:ID!,$c:ReactionContent!){addReaction(input:{"
+                               "subjectId:$s,content:$c}){reaction{content}}}")
+                           : S("mutation($s:ID!,$c:ReactionContent!){removeReaction(input:{"
+                               "subjectId:$s,content:$c}){reaction{content}}}"));
+    json_key(&w, "variables");
+    json_begin_object(&w);
+    json_key(&w, "s");
+    json_write_str(&w, str_from_cstr(e->node_id));
+    json_key(&w, "c");
+    json_write_str(&w, str_from_cstr(e->body));
+    json_end_object(&w);
+    json_end_object(&w);
+    Str s = str_dup(a, (Str){(char *)out.items, out.len});
+    array_free(&out);
+    return s;
+}
+
 static void out_run(void *arg) {
     OutJob *j = arg;
     OutEntry *e = j->e;
@@ -746,6 +770,22 @@ static void out_run(void *arg) {
         }
         break;
     }
+    case OUT_REACT:
+    case OUT_UNREACT: {
+        i32 k = react_from_name(str_from_cstr(e->body));
+        if (k < 0 || strcmp(e->body, react_name((u32)k)) != 0 || !e->node_id[0]) {
+            status = 422;
+            error = S("not a reaction GitHub takes");
+            break;
+        }
+        ok = gh_call(a, "POST", S("/graphql"), react_body(a, e), &body, &status, &error);
+        if (ok && str_find(body, S("\"errors\"")) != STR_NPOS) {
+            ok = false;
+            status = 422;
+            error = S("GitHub refused the reaction");
+        }
+        break;
+    }
     }
     j->ok = ok;
     j->temporary = !ok && (status == 0 || status >= 500 || status == 429);
@@ -761,6 +801,18 @@ static void out_done(void *arg) {
     if (j->ok) {
         Item *it = item_find(e->owner, e->repo, e->number);
         bool refresh = e->kind != OUT_DONE;
+        if (it && (e->kind == OUT_REACT || e->kind == OUT_UNREACT)) {
+            // A fetch already on its way may have left before GitHub took it: the one after.
+            Reacted r = {.number = e->number,
+                         .kind = (u8)MAX(react_from_name(str_from_cstr(e->body)), 0),
+                         .on = e->kind == OUT_REACT,
+                         .until_generation = it->generation + (it->loading ? 2 : 1),
+                         .until_ns = os_now_ns() + 300ull * 1000000000ull};
+            snprintf(r.owner, sizeof r.owner, "%s", e->owner);
+            snprintf(r.repo, sizeof r.repo, "%s", e->repo);
+            snprintf(r.subject, sizeof r.subject, "%s", e->node_id);
+            array_push(&g.reacted, r);
+        }
         out_remove(e);
         if (it && refresh) sync_item(it);
     } else {

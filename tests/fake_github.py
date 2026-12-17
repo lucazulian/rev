@@ -7,7 +7,8 @@ notifications for both. Every change asked for is written to <fixture>/requests.
 Avatars (/<login>.png) and the images of the pull request (/images/<name>.png) are generated
 pictures; each one asked for is written to <fixture>/images.log. The repository is private: a
 picture attached to it (/user-attachments/assets/<id>) is not served at that address, only at the
-signed one GraphQL's bodyHTML gives, as GitHub does.
+signed one GraphQL's bodyHTML gives, as GitHub does. Reactions are read and given through
+GraphQL, by the node ids REST names.
 """
 import json, struct, subprocess, sys, time, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -61,15 +62,15 @@ state = {
     "notifications": {"101": True, "102": True},
     "pull_state": "open", "merged": False, "issue_state": "open",
     "issue_comments": {
-        7: [{"id": 501, "user": user("grace"), "created_at": iso(20 * H),
+        7: [{"id": 501, "node_id": "IC_501", "user": user("grace"), "created_at": iso(20 * H),
              "body": "Could @tester take a look? The `strdup` needs a matching `free`."}],
-        3: [{"id": 601, "user": user("linus"), "created_at": iso(2 * D),
+        3: [{"id": 601, "node_id": "IC_601", "user": user("linus"), "created_at": iso(2 * D),
              "body": "I can reproduce this on Linux.\n\n```\n$ ./widgets\ngear: -3\n```"},
-            {"id": 602, "user": user("grace"), "created_at": iso(5 * H),
+            {"id": 602, "node_id": "IC_602", "user": user("grace"), "created_at": iso(5 * H),
              "body": "@tester do you know where the sign is lost?"},
             # A bot's comment as such bots write them: a picture for each theme, sections in
             # <details> that GitHub shows closed, the layout of <dl> and <dd> inside them.
-            {"id": 603, "user": user("rabbit"), "created_at": iso(4 * H),
+            {"id": 603, "node_id": "IC_603", "user": user("rabbit"), "created_at": iso(4 * H),
              "body": "<picture><source media=\"(prefers-color-scheme: dark)\" "
                      "srcset=\"http://127.0.0.1:%d/images/dark.png\"><img "
                      "src=\"http://127.0.0.1:%d/images/light.png\" alt=\"Score\"></picture>\n\n"
@@ -78,26 +79,54 @@ state = {
                      "</dd>\n</dl>\n</details>\n\nAfter it." % (PORT, PORT, PORT)}],
     },
     "review_comments": [
-        {"id": 701, "pull_request_review_id": 801, "user": user("linus"), "path": "src/widget.c",
+        {"id": 701, "node_id": "PRRC_701", "pull_request_review_id": 801, "user": user("linus"), "path": "src/widget.c",
          "line": 11, "original_line": 11, "side": "RIGHT", "commit_id": HEAD,
          "original_commit_id": HEAD, "created_at": iso(18 * H),
          "diff_hunk": "@@ -7,7 +8,8 @@\n Widget *widget_new(const char *name, int size) {\n     Widget *w = malloc(sizeof *w);\n-    w->name = name;\n+    if (!w) return NULL;\n+    w->name = strdup(name);",
          "body": "`strdup` can fail too: check its result."},
-        {"id": 702, "pull_request_review_id": 801, "user": user("grace"), "path": "src/widget.c",
+        {"id": 702, "node_id": "PRRC_702", "pull_request_review_id": 801, "user": user("grace"), "path": "src/widget.c",
          "line": 11, "original_line": 11, "side": "RIGHT", "commit_id": HEAD,
          "original_commit_id": HEAD, "in_reply_to_id": 701, "created_at": iso(17 * H),
          "diff_hunk": "@@ -7,7 +8,8 @@", "body": "Good point, will do."},
-        {"id": 703, "pull_request_review_id": 801, "user": user("linus"), "path": "src/widget.c",
+        {"id": 703, "node_id": "PRRC_703", "pull_request_review_id": 801, "user": user("linus"), "path": "src/widget.c",
          "line": 24, "original_line": 24, "side": "RIGHT", "commit_id": HEAD,
          "original_commit_id": HEAD, "created_at": iso(18 * H),
          "diff_hunk": "@@ -18,6 +20,11 @@\n+void widget_scale(Widget *w, int factor) {\n+    w->size = w->size * factor;",
          "body": "This can overflow for large factors."},
     ],
-    "reviews": [{"id": 801, "user": user("linus"), "state": "CHANGES_REQUESTED",
+    "reviews": [{"id": 801, "node_id": "PRR_801", "user": user("linus"), "state": "CHANGES_REQUESTED",
                  "submitted_at": iso(18 * H), "commit_id": HEAD,
                  "body": "Two things to look at before this goes in."}],
     "resolved": {"703": True},
+    # Who gave which reaction to which node: the description of #7, grace's comment, linus's
+    # first line comment.
+    "reactions": {"PR_7": {"HOORAY": ["linus"]},
+                  "IC_501": {"THUMBS_UP": ["grace", "linus"], "EYES": [ME]},
+                  "PRRC_701": {"HEART": ["grace"]}},
 }
+
+REACTIONS = ["THUMBS_UP", "THUMBS_DOWN", "LAUGH", "HOORAY", "CONFUSED", "HEART", "ROCKET", "EYES"]
+
+
+def reactable(node_id):
+    """A node as the fragment on Reactable asks for it."""
+    given = state["reactions"].get(node_id, {})
+    return {"id": node_id, "viewerCanReact": True,
+            "reactionGroups": [{"content": c, "viewerHasReacted": ME in given.get(c, []),
+                                "reactors": {"totalCount": len(given.get(c, []))}} for c in REACTIONS]}
+
+
+def reactions_answer(n):
+    item = issue_json(n)
+    if not item:
+        return {"data": {"repository": {"issueOrPullRequest": None}}}
+    out = reactable(item["node_id"])
+    out["comments"] = {"nodes": [reactable(c["node_id"]) for c in state["issue_comments"].get(n, [])]}
+    if n == 7:
+        out["reviews"] = {"nodes": [dict(reactable(r["node_id"]), comments={"nodes": [
+            reactable(c["node_id"]) for c in state["review_comments"]
+            if c.get("pull_request_review_id") == r["id"]]}) for r in state["reviews"]]}
+    return {"data": {"repository": {"issueOrPullRequest": out}}}
 
 
 def issue_json(n):
@@ -275,6 +304,19 @@ class Handler(BaseHTTPRequestHandler):
         parts = p.split("/")[1:]
         if p == "/graphql":
             query = b.get("query", "")
+            vs = b.get("variables") or {}
+            if "reactionGroups" in query:
+                return self.send(200, reactions_answer(int(vs.get("n", 0))))
+            if "addReaction(" in query or "removeReaction(" in query:
+                subject, content = str(vs.get("s", "")), vs.get("c")
+                if content not in REACTIONS or not subject:
+                    return self.send(200, {"data": None, "errors": [{"message": "Bad reaction"}]})
+                who = state["reactions"].setdefault(subject, {}).setdefault(content, [])
+                if "addReaction(" in query and ME not in who:
+                    who.append(ME)
+                if "removeReaction(" in query and ME in who:
+                    who.remove(ME)
+                return self.send(200, {"data": {"r": {"reaction": {"content": content}}}})
             if "reviewThreads" in query:
                 firsts = [c for c in state["review_comments"] if not c.get("in_reply_to_id")]
                 nodes = [{"id": "T_%d" % c["id"], "isResolved": bool(state["resolved"].get(str(c["id"]))),
@@ -299,7 +341,8 @@ class Handler(BaseHTTPRequestHandler):
             state["next_id"] += 1
             nid = state["next_id"]
             if rest[0] == "issues" and rest[2:] == ["comments"]:
-                c = {"id": nid, "user": user(ME), "created_at": iso(0), "body": b.get("body", "")}
+                c = {"id": nid, "node_id": "IC_%d" % nid, "user": user(ME), "created_at": iso(0),
+                     "body": b.get("body", "")}
                 state["issue_comments"].setdefault(int(rest[1]), []).append(c)
                 return self.send(201, c)
             if rest[0] == "issues" and len(rest) == 2 and method == "PATCH":
@@ -310,18 +353,21 @@ class Handler(BaseHTTPRequestHandler):
                 parent = next((c for c in state["review_comments"] if c["id"] == int(rest[3])), None)
                 if not parent:
                     return self.send(404, {"message": "Not Found"})
-                c = dict(parent, id=nid, user=user(ME), body=b.get("body", ""), created_at=iso(0),
+                c = dict(parent, id=nid, node_id="PRRC_%d" % nid, user=user(ME), body=b.get("body", ""),
+                         created_at=iso(0),
                          in_reply_to_id=parent.get("in_reply_to_id") or parent["id"])
                 state["review_comments"].append(c)
                 return self.send(201, c)
             if rest == ["pulls", "7", "reviews"]:
                 ev = {"APPROVE": "APPROVED", "REQUEST_CHANGES": "CHANGES_REQUESTED"}.get(b.get("event"), "COMMENTED")
-                r = {"id": nid, "user": user(ME), "state": ev, "submitted_at": iso(0),
+                r = {"id": nid, "node_id": "PRR_%d" % nid, "user": user(ME), "state": ev,
+                     "submitted_at": iso(0),
                      "commit_id": HEAD, "body": b.get("body", "")}
                 state["reviews"].append(r)
                 for i, c in enumerate(b.get("comments") or []):
                     state["review_comments"].append({
-                        "id": nid * 10 + i, "pull_request_review_id": nid, "user": user(ME),
+                        "id": nid * 10 + i, "node_id": "PRRC_%d" % (nid * 10 + i),
+                        "pull_request_review_id": nid, "user": user(ME),
                         "path": c.get("path"), "line": c.get("line"), "original_line": c.get("line"),
                         "start_line": c.get("start_line"), "side": c.get("side", "RIGHT"),
                         "commit_id": HEAD, "original_commit_id": HEAD, "created_at": iso(0),

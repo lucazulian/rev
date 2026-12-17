@@ -440,6 +440,13 @@ static const char *out_describe(const OutEntry *e) {
         return fmt("Mark %s as Done", where);
     case OUT_READY:
         return fmt("Mark %s as ready for review", where);
+    case OUT_REACT:
+    case OUT_UNREACT: {
+        i32 k = react_from_name(CS(e->body));
+        const char *what = k >= 0 ? react_emoji((u32)k) : "a reaction";
+        return e->kind == OUT_REACT ? fmt("React with %s on %s", what, where)
+                                    : fmt("Take back %s on %s", what, where);
+    }
     }
     return where;
 }

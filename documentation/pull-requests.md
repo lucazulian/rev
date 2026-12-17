@@ -102,6 +102,25 @@ Resolved threads are folded to one line; click it to open the thread.
 Replies and resolutions are sent in the background: the reply shows at once, marked
 "Sending…", and the [outbox](sync.md) delivers it.
 
+### Reactions
+
+Under the description, every comment, every review with a summary and every comment of a
+thread is a row of reactions, as on GitHub: the face, then each reaction given, with how many
+gave it. Yours are blue. The same rows are in the Changes, under the comments of a thread, and
+in the preview pane of the inbox.
+
+| Action | How |
+| --- | --- |
+| Add a reaction | Click the face: a menu of the eight reactions GitHub takes (thumbs up, thumbs down, laugh, hooray, confused, heart, rocket, eyes); click one. Escape or a click outside closes it |
+| Give one already there | Click its count |
+| Take yours back | Click your count, which is blue, or choose it again in the menu, where it is marked |
+
+Under the pointer a count says who gave it, as far as Rev knows: "You and 2 others reacted with
+thumbs up". The face is not there where GitHub takes no reaction, as in a locked conversation.
+
+A reaction shows at once and goes through the [outbox](sync.md), like a reply. Clicking it
+again before it left cancels the two: nothing is sent.
+
 ### Commenting
 
 The box at the bottom takes Markdown. Cmd `P` shows it rendered, Cmd Enter sends it. Next to
@@ -152,7 +171,16 @@ now. When a fetch fails, what was fetched before stays on screen.
 - The commit message of a merge cannot be edited: GitHub's default is used.
 - The title, the description, labels, assignees, reviewers and milestones cannot be changed
   from Rev.
-- Comments cannot be edited or deleted after they are sent, and there are no reactions.
+- Comments cannot be edited or deleted after they are sent.
+- Reactions: Rev does not say who gave a reaction, only how many and whether you did; GitHub's
+  website names them. They are read with one more GraphQL request per fetch of an item, for the
+  description, the last 100 comments and the last 100 reviews with 100 comments each; a
+  comment beyond those shows the counts of the REST answers, without saying which are yours, and
+  so does every comment when that request fails or the item was cached by an older version.
+  A comment is found by the node id GitHub's REST answers give it. A pending review's comments
+  have none until the review is submitted. Reactions to commits are not shown. Reading,
+  giving and taking back reactions were checked against the stand-in for GitHub only, never
+  against github.com.
 - Pull requests and issues cannot be created from Rev.
 - Only the first frame of an animated image is shown. SVG, JPEG, GIF and WebP are read on macOS
   only; elsewhere only PNG is, and the others stay links.

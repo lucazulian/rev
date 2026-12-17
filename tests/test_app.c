@@ -1321,6 +1321,87 @@ static void outbox_empty(void) {
     }
 }
 
+static void react_wait(OutKind kind, const Item *it, const char *subject, const char *name) {
+    OutEntry *e = outbox_add(kind, it);
+    free(e->body), free(e->node_id);
+    e->body = strdup(name);
+    e->node_id = strdup(subject);
+    // Straight into the list: outbox_push would also start sending.
+    array_push(&g.outbox, e);
+}
+
+// What the person gave shows before GitHub has it: what waits in the outbox, then what GitHub
+// took until the item is fetched again. Each counts once, whatever the data already says.
+TEST(react_effective_applies_what_waits_and_what_was_taken) {
+    app_begin();
+    outbox_empty();
+    array_clear(&g.reacted);
+    Item it = item_of("acme", "widgets", IT_PULL), other = item_of("acme", "gadgets", IT_PULL);
+    Reactions base = {.mine = 1u << RE_THUMBS_UP};
+    base.count[RE_THUMBS_UP] = 2;
+    react_wait(OUT_UNREACT, &it, "IC_1", "THUMBS_UP");
+    react_wait(OUT_REACT, &it, "IC_1", "ROCKET");
+    react_wait(OUT_REACT, &it, "IC_1", "ROCKET");
+    react_wait(OUT_REACT, &it, "IC_2", "HEART");
+    react_wait(OUT_REACT, &other, "IC_1", "HEART");
+    react_wait(OUT_REACT, &it, "IC_1", "shrug");
+    react_wait(OUT_REACT, &it, "IC_1", "EYES");
+    g.outbox.items[g.outbox.len - 1]->failed = true;
+    Reactions r = react_effective(&it, S("IC_1"), &base);
+    CHECK_EQ(r.count[RE_THUMBS_UP], 1);
+    CHECK_EQ(r.count[RE_ROCKET], 1);
+    CHECK_EQ(r.count[RE_HEART], 0);
+    CHECK_EQ(r.count[RE_EYES], 0);
+    CHECK_EQ(r.mine, 1u << RE_ROCKET);
+    // Nothing to give a reaction to: the data as it is.
+    r = react_effective(&it, S(""), &base);
+    CHECK_EQ(r.count[RE_THUMBS_UP], 2);
+    outbox_empty();
+
+    Reacted taken = {.number = it.number,
+                     .kind = RE_HEART,
+                     .on = true,
+                     .until_generation = it.generation + 1,
+                     .until_ns = os_now_ns() + 60ull * 1000000000ull};
+    snprintf(taken.owner, sizeof taken.owner, "%s", it.owner);
+    snprintf(taken.repo, sizeof taken.repo, "%s", it.repo);
+    snprintf(taken.subject, sizeof taken.subject, "IC_1");
+    array_push(&g.reacted, taken);
+    r = react_effective(&it, S("IC_1"), &base);
+    CHECK_EQ(r.count[RE_HEART], 1);
+    CHECK(r.mine & (1u << RE_HEART));
+    // The data already has it: counted once.
+    Reactions has = base;
+    has.count[RE_HEART] = 1;
+    has.mine |= 1u << RE_HEART;
+    CHECK_EQ(react_effective(&it, S("IC_1"), &has).count[RE_HEART], 1);
+    CHECK_EQ(react_effective(&other, S("IC_1"), &base).count[RE_HEART], 0);
+    CHECK_EQ(g.reacted.len, 1);
+    // Fetched again since: the data says.
+    it.generation++;
+    CHECK_EQ(react_effective(&it, S("IC_1"), &base).count[RE_HEART], 0);
+    CHECK_EQ(g.reacted.len, 0);
+    // Or a while has passed.
+    taken.until_generation = 1000;
+    taken.until_ns = 0;
+    array_push(&g.reacted, taken);
+    CHECK_EQ(react_effective(&it, S("IC_1"), &base).count[RE_HEART], 0);
+    CHECK_EQ(g.reacted.len, 0);
+}
+
+// Clicked twice before the first left, a reaction is not sent at all.
+TEST(react_set_cancels_what_has_not_left) {
+    app_begin();
+    outbox_empty();
+    Item it = item_of("acme", "widgets", IT_PULL);
+    react_wait(OUT_REACT, &it, "IC_1", "HEART");
+    react_wait(OUT_REACT, &it, "IC_1", "ROCKET");
+    react_set(&it, S("IC_1"), RE_HEART, false);
+    CHECK_EQ(g.outbox.len, 1);
+    if (g.outbox.len) CHECK(strcmp(g.outbox.items[0]->body, "ROCKET") == 0);
+    outbox_empty();
+}
+
 // What waits to be sent to GitHub survives a restart: every entry, in order, with its drafts.
 PROP(outbox_prop_saved_entries_load_back, 150) {
     app_begin();
@@ -1337,7 +1418,7 @@ PROP(outbox_prop_saved_entries_load_back, 150) {
         gen_name(p, it.owner, sizeof it.owner);
         gen_name(p, it.repo, sizeof it.repo);
         it.number = 1 + prop_u32(p, 9000);
-        OutEntry *e = outbox_add((OutKind)prop_u32(p, OUT_READY), &it);
+        OutEntry *e = outbox_add((OutKind)prop_u32(p, OUT_UNREACT), &it);
         // Straight into the list: outbox_push would also start sending.
         array_push(&g.outbox, e);
         free(e->body), free(e->node_id), free(e->commit);
@@ -1741,7 +1822,22 @@ PROP(gh_prop_any_document_is_read_without_harm, 600) {
                                          "pull_request_review_id",
                                          "original_line",
                                          "start_line",
-                                         "commit_id"};
+                                         "commit_id",
+                                         "node_id",
+                                         "reactions",
+                                         "+1",
+                                         "heart",
+                                         "data",
+                                         "repository",
+                                         "issueOrPullRequest",
+                                         "nodes",
+                                         "viewerCanReact",
+                                         "reactionGroups",
+                                         "content",
+                                         "THUMBS_UP",
+                                         "viewerHasReacted",
+                                         "reactors",
+                                         "totalCount"};
     Str doc = gen_hostile(p, k_keys, ARRAY_LEN(k_keys));
     // Often with the one thing a document must have, so that the rest is read.
     if (prop_chance(p, 70))
@@ -1759,8 +1855,94 @@ PROP(gh_prop_any_document_is_read_without_harm, 600) {
         usize total = d->title.len + d->author.len + d->body.len;
         for (u32 i = 0; i < d->label_count; i++) total += d->labels[i].len;
         PROP_CHECK(total < doc.len + 1);
+        // A reaction of the person's is counted.
+        for (u32 i = 0; i < d->entry_count; i++)
+            for (u32 k = 0; k < RE_COUNT; k++)
+                PROP_CHECK(!(d->entries[i].react.mine & (1u << k)) ||
+                           d->entries[i].react.count[k] > 0);
     }
     item_data_free(d);
+}
+
+// Reactions come from GraphQL, which says which are the person's, found again by the node ids of
+// REST's answers; without its answer the counts of REST are shown, none the person's.
+TEST(gh_parse_reads_reactions) {
+    app_begin();
+    const char *rest =
+        "{\"issue\":{\"number\":7,\"title\":\"x\",\"state\":\"open\",\"reactions\":{\"+1\":2,"
+        "\"total_count\":2,\"url\":\"u\"}},\"pull\":{\"node_id\":\"PR_1\"},"
+        "\"timeline\":[[{\"event\":\"commented\",\"id\":1,\"node_id\":\"IC_1\",\"body\":\"a\","
+        "\"user\":{\"login\":\"grace\"},\"reactions\":{\"heart\":1,\"rocket\":-4}},"
+        "{\"event\":\"reviewed\",\"id\":5,\"node_id\":\"PRR_5\",\"state\":\"commented\","
+        "\"body\":\"b\",\"user\":{\"login\":\"linus\"}}]],"
+        "\"review_comments\":[[{\"id\":10,\"node_id\":\"PRRC_10\",\"path\":\"a.c\",\"line\":3,"
+        "\"pull_request_review_id\":5,\"body\":\"c\",\"reactions\":{\"rocket\":1}}]],"
+        "\"reactions\":%s}";
+    const char *graphql =
+        "{\"data\":{\"repository\":{\"issueOrPullRequest\":{\"id\":\"PR_1\","
+        "\"viewerCanReact\":true,\"reactionGroups\":[{\"content\":\"THUMBS_UP\","
+        "\"viewerHasReacted\":true,\"reactors\":{\"totalCount\":3}},{\"content\":\"SHRUG\","
+        "\"viewerHasReacted\":true,\"reactors\":{\"totalCount\":9}}],"
+        "\"comments\":{\"nodes\":[{\"id\":\"IC_1\",\"viewerCanReact\":false,"
+        "\"reactionGroups\":[{\"content\":\"HEART\",\"viewerHasReacted\":false,"
+        "\"reactors\":{\"totalCount\":4}}]},{\"id\":\"IC_unknown\",\"reactionGroups\":[]}]},"
+        "\"reviews\":{\"nodes\":[{\"id\":\"PRR_5\",\"reactionGroups\":[{\"content\":\"EYES\","
+        "\"viewerHasReacted\":false,\"reactors\":{\"totalCount\":1}}],"
+        "\"comments\":{\"nodes\":[{\"id\":\"PRRC_10\",\"reactionGroups\":[{\"content\":"
+        "\"LAUGH\",\"viewerHasReacted\":true,\"reactors\":{\"totalCount\":2}}]}]}}]}}}}}";
+    ItemKind kind = IT_PULL;
+    ItemData *d = gh_parse_item(str_fmt(g.frame, rest, graphql), &kind, 0, "tester");
+    CHECK(d != NULL);
+    if (d && d->entry_count == 3 && d->thread_count == 1 && d->threads[0].count == 1) {
+        const Entry *body = &d->entries[0], *comment = &d->entries[1], *review = &d->entries[2];
+        CHECK_STR(body->subject, S("PR_1"));
+        CHECK_EQ(body->react.count[RE_THUMBS_UP], 3);
+        CHECK_EQ(body->react.mine, 1u << RE_THUMBS_UP);
+        CHECK(!body->react.locked);
+        CHECK_STR(comment->subject, S("IC_1"));
+        CHECK_EQ(comment->react.count[RE_HEART], 4);
+        CHECK_EQ(comment->react.mine, 0);
+        CHECK(comment->react.locked);
+        CHECK_STR(review->subject, S("PRR_5"));
+        CHECK_EQ(review->react.count[RE_EYES], 1);
+        const ThreadComment *line = &d->threads[0].comments[0];
+        CHECK_STR(line->subject, S("PRRC_10"));
+        CHECK_EQ(line->react.count[RE_LAUGH], 2);
+        CHECK_EQ(line->react.count[RE_ROCKET], 0);
+        CHECK_EQ(line->react.mine, 1u << RE_LAUGH);
+    } else {
+        CHECK(false);
+    }
+    item_data_free(d);
+
+    // A document cached before reactions were asked for, or whose request failed.
+    d = gh_parse_item(str_fmt(g.frame, rest, "null"), &kind, 0, "tester");
+    CHECK(d != NULL);
+    if (d && d->entry_count == 3 && d->thread_count == 1 && d->threads[0].count == 1) {
+        CHECK_EQ(d->entries[0].react.count[RE_THUMBS_UP], 2);
+        CHECK_EQ(d->entries[0].react.mine, 0);
+        CHECK_EQ(d->entries[1].react.count[RE_HEART], 1);
+        CHECK_EQ(d->entries[1].react.count[RE_ROCKET], 0);
+        CHECK(!d->entries[1].react.locked);
+        CHECK_EQ(d->threads[0].comments[0].react.count[RE_ROCKET], 1);
+    } else {
+        CHECK(false);
+    }
+    item_data_free(d);
+}
+
+TEST(react_names_of_graphql_and_of_rest) {
+    for (u32 k = 0; k < RE_COUNT; k++) {
+        CHECK_EQ(react_from_name(CS(react_name(k))), (i32)k);
+        CHECK(react_emoji(k)[0] && react_words(k)[0]);
+    }
+    CHECK_EQ(react_from_name(S("+1")), RE_THUMBS_UP);
+    CHECK_EQ(react_from_name(S("-1")), RE_THUMBS_DOWN);
+    CHECK_EQ(react_from_name(S("hooray")), RE_HOORAY);
+    CHECK_EQ(react_from_name(S("total_count")), -1);
+    CHECK_EQ(react_from_name(S("thumbs_up")), -1);
+    CHECK_EQ(react_from_name(S("")), -1);
+    CHECK_STR(CS(react_name(RE_COUNT)), S(""));
 }
 
 TEST(gh_parse_reads_an_issue_and_a_pull_request) {

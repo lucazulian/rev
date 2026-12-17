@@ -494,6 +494,9 @@ static void overlays(void) {
     case OV_ABOUT:
         about_overlay();
         break;
+    case OV_REACT:
+        react_menu();
+        break;
     default:
         break;
     }

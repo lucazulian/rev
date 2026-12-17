@@ -407,17 +407,23 @@ static void collect_threads(Pass *ps) {
                     extra++;
             v.comments = arena_alloc_n(g.frame, TComment, t->count + extra + 1);
             for (u32 k = 0; k < t->count; k++)
-                v.comments[v.count++] = (TComment){t->comments[k].author,
-                                                   t->comments[k].body,
-                                                   t->comments[k].time,
-                                                   t->comments[k].is_new,
-                                                   false,
-                                                   true};
+                v.comments[v.count++] = (TComment){.author = t->comments[k].author,
+                                                   .body = t->comments[k].body,
+                                                   .time = t->comments[k].time,
+                                                   .is_new = t->comments[k].is_new,
+                                                   .sending = false,
+                                                   .github = true,
+                                                   .subject = t->comments[k].subject,
+                                                   .react = &t->comments[k].react};
             for (usize k = 0; k < g.outbox.len; k++) {
                 const OutEntry *e = g.outbox.items[k];
                 if (e->kind == OUT_REPLY && e->target == t->id)
-                    v.comments[v.count++] =
-                        (TComment){CS(g.login), CS(e->body), e->created, false, true, true};
+                    v.comments[v.count++] = (TComment){.author = CS(g.login),
+                                                       .body = CS(e->body),
+                                                       .time = e->created,
+                                                       .is_new = false,
+                                                       .sending = true,
+                                                       .github = true};
             }
             ps->threads[n++] = v;
         }
@@ -432,7 +438,12 @@ static void collect_threads(Pass *ps) {
                      .left = dr->left,
                      .draft = dr};
         v.comments = arena_alloc_n(g.frame, TComment, 1);
-        v.comments[v.count++] = (TComment){CS(g.login), CS(dr->body), 0, false, false, true};
+        v.comments[v.count++] = (TComment){.author = CS(g.login),
+                                           .body = CS(dr->body),
+                                           .time = 0,
+                                           .is_new = false,
+                                           .sending = false,
+                                           .github = true};
         ps->threads[n++] = v;
     }
     if (ps->local) {
@@ -452,12 +463,12 @@ static void collect_threads(Pass *ps) {
                          .local = t};
             v.comments = arena_alloc_n(g.frame, TComment, t->comments.len + 1);
             for (usize k = 0; k < t->comments.len; k++)
-                v.comments[v.count++] = (TComment){CS(t->comments.items[k].author),
-                                                   CS(t->comments.items[k].body),
-                                                   t->comments.items[k].time,
-                                                   false,
-                                                   false,
-                                                   false};
+                v.comments[v.count++] = (TComment){.author = CS(t->comments.items[k].author),
+                                                   .body = CS(t->comments.items[k].body),
+                                                   .time = t->comments.items[k].time,
+                                                   .is_new = false,
+                                                   .sending = false,
+                                                   .github = false};
             ps->threads[n++] = v;
         }
     }
@@ -476,11 +487,20 @@ static void collect_threads(Pass *ps) {
                      .left = pr->left};
         v.comments = arena_alloc_n(g.frame, TComment, said_count + 1);
         Str by = pr->edited ? S("Agent, edited by you") : S("Agent");
-        v.comments[v.count++] = (TComment){by, pr->body, 0, false, false, false};
+        v.comments[v.count++] = (TComment){.author = by,
+                                           .body = pr->body,
+                                           .time = 0,
+                                           .is_new = false,
+                                           .sending = false,
+                                           .github = false};
         for (u32 k = 0; k < said_count; k++)
             if (said[k].id == pr->id)
-                v.comments[v.count++] = (TComment){
-                    said[k].agent ? S("Agent") : S("you"), said[k].text, 0, false, false, false};
+                v.comments[v.count++] = (TComment){.author = said[k].agent ? S("Agent") : S("you"),
+                                                   .body = said[k].text,
+                                                   .time = 0,
+                                                   .is_new = false,
+                                                   .sending = false,
+                                                   .github = false};
         ps->threads[n++] = v;
     }
     ps->thread_count = n;
@@ -545,7 +565,8 @@ static ThreadView thread_view(Pass *ps, const VThread *v, bool target) {
                         .proposal = v->src == 3,
                         .hunk = v->hunk,
                         .comments = v->comments,
-                        .count = v->count};
+                        .count = v->count,
+                        .item = v->src == 0 ? ps->item : NULL};
 }
 
 // --- rows

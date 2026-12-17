@@ -277,6 +277,8 @@ static const char *const k_icons[IC_COUNT] = {
     [IC_COPY] = SVG(P("M8.5 8.5H19.5V19.5H8.5Z") P("M15.5 8.5V4.5H4.5V15.5H8.5")),
     [IC_SEND] = SVG(P("M12 19V5.5") P("M6 11.5L12 5.5L18 11.5")),
     [IC_STOP] = SVG("<path d=\"M7 7H17V17H7Z\" fill=\"currentColor\"/>"),
+    [IC_SMILE] =
+        SVG(DOT(12, 12, 8.5) FILLED(9, 10, 1.2) FILLED(15, 10, 1.2) P("M8.5 14A4 4 0 0 0 15.5 14")),
     [IC_TEAM] = SVG(DOT(9, 8, 3) DOT(17, 9, 2.5) P("M3 19.5C3 16 5.7 13.5 9 13.5S15 16 15 19.5")
                         P("M16 13.6C18.8 13.6 21 15.6 21 18.5")),
 };

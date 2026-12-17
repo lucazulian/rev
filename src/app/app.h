@@ -89,9 +89,10 @@ typedef enum Icon {
     IC_AGENTS, // one agent over several
     IC_BOLT,   // quicker answers
     IC_COPY,
-    IC_SEND, // an arrow pointing up
-    IC_STOP, // a square
-    IC_TEAM, // two people: a team asked to review
+    IC_SEND,  // an arrow pointing up
+    IC_STOP,  // a square
+    IC_TEAM,  // two people: a team asked to review
+    IC_SMILE, // a face: add a reaction
     IC_COUNT
 } Icon;
 
@@ -119,6 +120,25 @@ typedef enum EntryKind {
 
 enum { RV_COMMENTED, RV_APPROVED, RV_CHANGES, RV_DISMISSED, RV_PENDING };
 
+// The reactions GitHub takes, in the order of its menu.
+enum {
+    RE_THUMBS_UP,
+    RE_THUMBS_DOWN,
+    RE_LAUGH,
+    RE_HOORAY,
+    RE_CONFUSED,
+    RE_HEART,
+    RE_ROCKET,
+    RE_EYES,
+    RE_COUNT
+};
+
+typedef struct Reactions {
+    u32 count[RE_COUNT];
+    u8 mine;     // a bit for each the person gave; not known when only REST answered
+    bool locked; // GitHub takes no reaction here: a locked conversation
+} Reactions;
+
 typedef struct Entry {
     EntryKind kind;
     u64 id;
@@ -128,6 +148,8 @@ typedef struct Entry {
     u8 review_state;
     bool is_new;  // since the item was last marked Done, and not by the person
     bool sending; // still in the outbox
+    Str subject;  // the node a reaction is given to; empty: none can be
+    Reactions react;
 } Entry;
 
 typedef struct ThreadComment {
@@ -135,6 +157,8 @@ typedef struct ThreadComment {
     Str author, body;
     i64 time;
     bool is_new, sending;
+    Str subject; // the node a reaction is given to
+    Reactions react;
 } ThreadComment;
 
 typedef struct Thread {
@@ -311,6 +335,8 @@ typedef enum OutKind {
     OUT_UNRESOLVE,
     OUT_DONE,
     OUT_READY,
+    OUT_REACT,   // node_id: the comment's, body: the reaction, as GitHub names it
+    OUT_UNREACT, // the same, taken back
 } OutKind;
 
 typedef struct OutDraft {
@@ -338,6 +364,17 @@ typedef struct OutEntry {
     u64 retry_at_ns;
     i64 created;
 } OutEntry;
+
+// A reaction GitHub took, shown until the item's data has it.
+typedef struct Reacted {
+    char owner[64], repo[104];
+    u32 number;
+    char subject[128];
+    u8 kind;
+    bool on;
+    u64 until_generation; // the item's data from this generation on was fetched after it
+    u64 until_ns;
+} Reacted;
 
 // --- diffs (repo.c) ----------------------------------------------------------------------------
 
@@ -642,6 +679,7 @@ typedef enum Overlay {
     OV_BASE,
     OV_AGENT_MENU,
     OV_ABOUT,
+    OV_REACT,
 } Overlay;
 
 // --- the status bar: what Rev uses, and what it measures about itself (statusbar.c) ---------
@@ -771,6 +809,9 @@ typedef struct App {
     Array(McpDef) mcp;
     char *mcp_json; // "mcp" as the person wrote it
     Array(OutEntry *) outbox;
+    // Reactions GitHub took and the item's data may not show yet: until it is fetched again
+    // after them, or for a few minutes.
+    Array(Reacted) reacted;
     u64 out_next_id;
     bool out_busy;
     char data_dir[900];
@@ -795,6 +836,8 @@ typedef struct App {
     bool goto_new_tab;
     f32 menu_x, menu_y;
     Item *menu_item;
+    char react_subject[128]; // the reactions' menu: the node it is for, what the person gave
+    u8 react_mine;
     u8 review_event;
     TextEdit review_body;
     TextEdit search;
@@ -978,6 +1021,11 @@ bool gh_fetch_item(Arena *arena, const char *owner, const char *repo, u32 number
                    Str *doc, Str *error);
 // Reads such a document. NULL when it is not one.
 ItemData *gh_parse_item(Str doc, ItemKind *kind, i64 done_at, const char *login);
+// A reaction by GitHub's names: "THUMBS_UP" in GraphQL, "+1" in REST. -1 for another.
+i32 react_from_name(Str name);
+const char *react_name(u32 kind);  // "THUMBS_UP"
+const char *react_emoji(u32 kind); // as UTF-8
+const char *react_words(u32 kind); // "thumbs up"
 void item_data_free(ItemData *d);
 // "https://github.com/o/r/pull/12", "o/r#12", "o/r": what the launcher is given.
 bool gh_parse_ref(Str text, char *owner, usize ocap, char *repo, usize rcap, u32 *number,
@@ -1031,6 +1079,8 @@ typedef struct TComment {
     i64 time;
     bool is_new, sending;
     bool github; // the author is a login of GitHub: shown with their avatar
+    Str subject; // with item of the ThreadView: its reactions are shown and can be given
+    const Reactions *react;
 } TComment;
 typedef struct ThreadView {
     u64 id;
@@ -1045,6 +1095,7 @@ typedef struct ThreadView {
     Str hunk;
     TComment *comments;
     u32 count;
+    Item *item; // of GitHub: the comments' reactions
 } ThreadView;
 enum {
     TA_NONE,
@@ -1062,6 +1113,14 @@ enum {
 f32 thread_draw(const ThreadView *tv, f32 x, f32 y, f32 w, int *action);
 void item_send_resolve(Item *it, const Thread *t);
 void item_send_reply(Item *it, u64 thread, Str body);
+// Reactions as they are to be shown: those of the item's data, then those GitHub took since and
+// those still in the outbox.
+Reactions react_effective(const Item *it, Str subject, const Reactions *base);
+// Gives the person's reaction to a comment, or takes it back, through the outbox.
+void react_set(Item *it, Str subject, u32 kind, bool on);
+// The row under a comment: its reactions, each a button, and the one that adds another.
+f32 react_row(Item *it, Str subject, const Reactions *base, f32 x, f32 y, f32 w);
+void react_menu(void);
 f32 page_crumbs(RectF r, const char *root, const char *section, const char *leaf, int *clicked);
 void merge_menu(void);
 void review_dialog(void);

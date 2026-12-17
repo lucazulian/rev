@@ -72,6 +72,8 @@ with the scopes `repo` and `read:org`.
 - **Pull requests and issues**: Discussion / Changes / Commits (`D` / `C` / `O`), merge status
   card (checks, reviews, unresolved threads), merge with the method chosen then (`Shift M`),
   close/reopen, mark ready. A bot's `<details>` sections start closed, as on GitHub.
+  Reactions under the description, comments, reviews and comments on lines: the face adds one,
+  a click on a count gives it or takes yours back, sent through the outbox.
 - **Changes**: the repository is cloned in the background; every hunk can be marked reviewed
   (it stays so across rebases, since it is keyed by its content), filters Unreviewed /
   Reviewed / All, `E` shows the unchanged lines, `Shift C` comments on a line (hold it and move

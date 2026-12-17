@@ -1,0 +1,33 @@
+# Reactions on a pull request: shown under its description and comments, given and taken back by
+# their buttons, and one chosen from the menu of the face.
+wait idle
+wait 1200
+wait idle
+key enter
+wait 300
+wait idle
+wait 300
+wait idle
+scroll 500 500 -500
+wait 300
+shot $OUT/reactions.bmp
+# grace's comment: thumbs up given, eyes taken back
+click 83 411
+wait 100
+click 127 411
+wait 100
+# linus's comment on a line: a heart
+click 80 734
+wait 100
+shot $OUT/reactions-given.bmp
+# linus's review: the menu of the face, then a rocket
+click 46 524
+wait 200
+shot $OUT/reactions-menu.bmp
+click 274 564
+wait 1500
+wait idle
+wait 1500
+wait idle
+shot $OUT/reactions-sent.bmp
+quit

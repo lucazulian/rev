@@ -91,7 +91,7 @@ scroll 500 500 -3000
 wait 300
 wait idle
 shot $OUT/details-closed.bmp
-click 90 658
+click 90 626
 wait 1500
 wait idle
 shot $OUT/details-open.bmp

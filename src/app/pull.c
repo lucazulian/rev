@@ -108,6 +108,10 @@ f32 thread_draw(const ThreadView *tv, f32 x, f32 y, f32 w, int *action) {
             draw_text(F_SMALL, S("Sending\xe2\x80\xa6"), tx + px(8), cy + px(2), T.yellow);
         cy += fm(F_UI).line_height + px(3);
         cy += md_draw(c->body, ix, cy, iw);
+        if (tv->item && c->subject.len) {
+            f32 rh = react_row(tv->item, c->subject, c->react, ix, cy + px(2), iw);
+            if (rh > 0) cy += rh + px(4);
+        }
     }
     cy += px(8);
     // What can be done to it.
@@ -194,6 +198,124 @@ static bool out_pending(const Item *it, OutKind kind) {
     return false;
 }
 
+// --- reactions
+// --------------------------------------------------------------------------------------------
+
+static bool react_same_item(const Item *it, const char *owner, const char *repo, u32 number) {
+    return number == it->number && strcasecmp(owner, it->owner) == 0 &&
+           strcasecmp(repo, it->repo) == 0;
+}
+
+// Given twice it is given once: GitHub's data may already have what is applied over it.
+static void react_apply(Reactions *r, u32 kind, bool on) {
+    u8 bit = (u8)(1u << kind);
+    if (on && !(r->mine & bit)) {
+        r->mine |= bit;
+        r->count[kind]++;
+    } else if (!on && (r->mine & bit)) {
+        r->mine &= (u8)~bit;
+        if (r->count[kind]) r->count[kind]--;
+    }
+}
+
+Reactions react_effective(const Item *it, Str subject, const Reactions *base) {
+    Reactions r = base ? *base : (Reactions){0};
+    if (!subject.len) return r;
+    u64 now = os_now_ns();
+    for (usize i = 0; i < g.reacted.len;) {
+        const Reacted *x = &g.reacted.items[i];
+        bool mine = react_same_item(it, x->owner, x->repo, x->number);
+        if (now >= x->until_ns || (mine && it->generation >= x->until_generation)) {
+            array_remove(&g.reacted, i);
+            continue;
+        }
+        if (mine && str_eq(CS(x->subject), subject)) react_apply(&r, x->kind, x->on);
+        i++;
+    }
+    for (usize i = 0; i < g.outbox.len; i++) {
+        const OutEntry *e = g.outbox.items[i];
+        if ((e->kind != OUT_REACT && e->kind != OUT_UNREACT) || e->failed ||
+            !react_same_item(it, e->owner, e->repo, e->number) || !str_eq(CS(e->node_id), subject))
+            continue;
+        i32 k = react_from_name(CS(e->body));
+        if (k >= 0) react_apply(&r, (u32)k, e->kind == OUT_REACT);
+    }
+    return r;
+}
+
+void react_set(Item *it, Str subject, u32 kind, bool on) {
+    if (!subject.len || kind >= RE_COUNT) return;
+    // Clicked again before it left: the two cancel out.
+    for (usize i = g.outbox.len; i-- > 0;) {
+        OutEntry *e = g.outbox.items[i];
+        if (e->kind != (on ? OUT_UNREACT : OUT_REACT) || e->sending || e->failed ||
+            !react_same_item(it, e->owner, e->repo, e->number) ||
+            !str_eq(CS(e->node_id), subject) || strcmp(e->body, react_name(kind)) != 0)
+            continue;
+        outbox_discard(e);
+        g.dirty = true;
+        return;
+    }
+    send_simple(it, on ? OUT_REACT : OUT_UNREACT, react_name(kind), subject);
+}
+
+static const char *react_tip(u32 kind, u32 count, bool mine) {
+    const char *what = react_words(kind);
+    if (mine && count <= 1) return fmt("You reacted with %s", what);
+    if (mine)
+        return fmt("You and %u other%s reacted with %s", count - 1, count == 2 ? "" : "s", what);
+    return fmt("%u %s reacted with %s", count, count == 1 ? "person" : "people", what);
+}
+
+f32 react_row(Item *it, Str subject, const Reactions *base, f32 x, f32 y, f32 w) {
+    if (!it || !subject.len) return 0;
+    Reactions r = react_effective(it, subject, base);
+    u32 shown = 0;
+    for (u32 k = 0; k < RE_COUNT; k++) shown += r.count[k] > 0;
+    if (r.locked && !shown) return 0;
+    f32 h = px(24), gap = px(6), top = y, bx = x;
+    if (!r.locked) {
+        RectF sr = {bx, y, h, h};
+        bool hover = ui_hover(sr);
+        draw_box(sr, hover ? T.hover : (Color){0}, h / 2, px(1), T.border);
+        draw_icon(IC_SMILE, sr.x + px(4), sr.y + px(4), px(16), hover ? T.text : T.dim);
+        ui_tip(sr, "Add a reaction");
+        if (ui_click(sr)) {
+            g.overlay = OV_REACT;
+            g.menu_item = it;
+            copy_str(g.react_subject, sizeof g.react_subject, subject);
+            g.react_mine = r.mine;
+            g.menu_x = sr.x;
+            g.menu_y = sr.y + h + px(4);
+            g.dirty = true;
+        }
+        bx += h + gap;
+    }
+    f32 lh = fm(F_SMALL).line_height;
+    for (u32 k = 0; k < RE_COUNT; k++) {
+        if (!r.count[k]) continue;
+        bool mine = r.mine & (1u << k);
+        Str text = CS(fmt("%s %u", react_emoji(k), r.count[k]));
+        f32 pw = text_w(F_SMALL, text) + px(18);
+        if (bx > x && bx + pw > x + w) {
+            bx = x;
+            y += h + px(4);
+        }
+        RectF pr = {bx, y, pw, h};
+        bool hover = ui_hover(pr) && !r.locked;
+        draw_box(pr,
+                 mine    ? color_alpha(T.accent, hover ? 0.28f : 0.18f)
+                 : hover ? T.hover
+                         : (Color){0},
+                 h / 2, px(1), mine ? T.accent : T.border);
+        draw_text(F_SMALL, text, pr.x + px(9), pr.y + (h - lh) / 2, mine ? T.accent : T.dim);
+        ui_tip(pr, react_tip(k, r.count[k], mine));
+        if (!r.locked && ui_click(pr)) react_set(it, subject, k, !mine);
+        bx += pw + gap;
+    }
+    return y + h - top;
+}
+
 // --- the discussion
 // -----------------------------------------------------------------------------------------
 
@@ -275,18 +397,25 @@ static void disc_thread(Disc *dc, const Thread *t) {
     u32 n = 0;
     bool any_new = false;
     for (u32 i = 0; i < t->count; i++) {
-        comments[n++] = (TComment){t->comments[i].author,
-                                   t->comments[i].body,
-                                   t->comments[i].time,
-                                   t->comments[i].is_new,
-                                   false,
-                                   true};
+        comments[n++] = (TComment){.author = t->comments[i].author,
+                                   .body = t->comments[i].body,
+                                   .time = t->comments[i].time,
+                                   .is_new = t->comments[i].is_new,
+                                   .sending = false,
+                                   .github = true,
+                                   .subject = t->comments[i].subject,
+                                   .react = &t->comments[i].react};
         if (t->comments[i].is_new) any_new = true;
     }
     for (usize i = 0; i < g.outbox.len; i++) {
         const OutEntry *e = g.outbox.items[i];
         if (e->kind == OUT_REPLY && e->target == t->id && e->number == it->number)
-            comments[n++] = (TComment){CS(g.login), CS(e->body), e->created, false, true, true};
+            comments[n++] = (TComment){.author = CS(g.login),
+                                       .body = CS(e->body),
+                                       .time = e->created,
+                                       .is_new = false,
+                                       .sending = true,
+                                       .github = true};
     }
     if (any_new) disc_new(dc, dc->y);
     ThreadView tv = {.id = t->id,
@@ -299,7 +428,8 @@ static void disc_thread(Disc *dc, const Thread *t) {
                      .can_resolve = true,
                      .hunk = t->hunk,
                      .comments = comments,
-                     .count = n};
+                     .count = n,
+                     .item = it};
     int action;
     f32 h = thread_draw(&tv, dc->x, dc->y, dc->w, &action);
     if (t->resolved && ui_click((RectF){dc->x, dc->y, dc->w, px(24)})) toggle_expanded(t->id);
@@ -337,7 +467,7 @@ static void disc_thread(Disc *dc, const Thread *t) {
 }
 
 static void disc_card(Disc *dc, Str author, const char *verb, Color verb_color, i64 time, Str body,
-                      bool is_new, const char *tag) {
+                      bool is_new, const char *tag, const Entry *react) {
     f32 top = dc->y;
     f32 pad = px(14);
     if (is_new) disc_new(dc, top);
@@ -356,6 +486,10 @@ static void disc_card(Disc *dc, Str author, const char *verb, Color verb_color, 
         cy += md_draw(body, dc->x + pad, cy, dc->w - 2 * pad) + px(6);
     else
         cy -= px(2);
+    if (react) {
+        f32 rh = react_row(dc->it, react->subject, &react->react, dc->x + pad, cy, dc->w - 2 * pad);
+        if (rh > 0) cy += rh + px(8);
+    }
     cy += px(6);
     draw_box((RectF){dc->x, top, dc->w, cy - top}, (Color){0}, px(8), px(1),
              is_new ? color_alpha(T.blue, 0.6f) : T.border);
@@ -605,10 +739,10 @@ void discussion_view(Item *it, RectF r, f32 *scroll, f32 *content_h, TextEdit *c
         case EN_BODY:
             disc_card(&dc, e->author,
                       it->kind == IT_PULL ? "opened this pull request" : "opened this issue", T.dim,
-                      e->time, e->body.len ? e->body : S("_No description._"), false, NULL);
+                      e->time, e->body.len ? e->body : S("_No description._"), false, NULL, e);
             break;
         case EN_COMMENT:
-            disc_card(&dc, e->author, "commented", T.dim, e->time, e->body, e->is_new, NULL);
+            disc_card(&dc, e->author, "commented", T.dim, e->time, e->body, e->is_new, NULL, e);
             break;
         case EN_REVIEW: {
             const char *verb = e->review_state == RV_APPROVED    ? "approved"
@@ -624,7 +758,7 @@ void discussion_view(Item *it, RectF r, f32 *scroll, f32 *content_h, TextEdit *c
             // A review that is only a reply to a thread says nothing of its own.
             if (!e->body.len && !threads && e->review_state == RV_COMMENTED) break;
             if (e->body.len)
-                disc_card(&dc, e->author, verb, vc, e->time, e->body, e->is_new, NULL);
+                disc_card(&dc, e->author, verb, vc, e->time, e->body, e->is_new, NULL, e);
             else
                 disc_line(&dc,
                           e->review_state == RV_APPROVED  ? IC_CHECK
@@ -674,7 +808,8 @@ void discussion_view(Item *it, RectF r, f32 *scroll, f32 *content_h, TextEdit *c
             continue;
         const char *tag = e->failed ? "Failed: see the outbox" : "Sending\xe2\x80\xa6";
         if (e->kind == OUT_COMMENT)
-            disc_card(&dc, CS(g.login), "commented", T.dim, e->created, CS(e->body), false, tag);
+            disc_card(&dc, CS(g.login), "commented", T.dim, e->created, CS(e->body), false, tag,
+                      NULL);
         if (e->kind == OUT_REVIEW)
             disc_card(&dc, CS(g.login),
                       e->event == HOST_REVIEW_APPROVE           ? "approved"
@@ -683,7 +818,7 @@ void discussion_view(Item *it, RectF r, f32 *scroll, f32 *content_h, TextEdit *c
                       T.dim, e->created,
                       CS(fmt("%s%s%u inline comment%s", e->body, e->body[0] ? "\n\n" : "",
                              e->draft_count, e->draft_count == 1 ? "" : "s")),
-                      false, tag);
+                      false, tag, NULL);
     }
     dc.y += px(6);
     if (it->kind == IT_PULL) merge_card(&dc);
@@ -1219,6 +1354,38 @@ void merge_menu(void) {
         if (!method_allowed(it->d, m)) continue;
         if (menu_row(r, &y, method_label(m), 0, 0, false)) {
             g.merge_method = m;
+            overlay_close();
+            return;
+        }
+    }
+}
+
+// The reactions GitHub takes, under the face that opened it; the person's own are marked, and
+// choosing one gives it or takes it back.
+void react_menu(void) {
+    Item *it = g.menu_item;
+    if (!it || !g.react_subject[0]) {
+        overlay_close();
+        return;
+    }
+    f32 cell = px(36), pad = px(6);
+    RectF r = {g.menu_x, g.menu_y, cell * RE_COUNT + 2 * pad, cell + 2 * pad};
+    r.x = CLAMP(r.x, px(8), MAX(px(8), (f32)g.w - r.w - px(8)));
+    if (r.y + r.h > (f32)g.h - px(8)) r.y = g.menu_y - r.h - px(36);
+    if (!menu_begin(r)) return;
+    f32 lh = fm(F_BIG).line_height;
+    for (u32 k = 0; k < RE_COUNT; k++) {
+        RectF c = {r.x + pad + cell * (f32)k, r.y + pad, cell, cell};
+        bool mine = g.react_mine & (1u << k);
+        if (mine)
+            draw_box(c, color_alpha(T.accent, 0.18f), px(6), px(1), T.accent);
+        else if (ui_hover(c))
+            draw_box(c, T.hover, px(6), 0, T.hover);
+        Str e = CS(react_emoji(k));
+        draw_text(F_BIG, e, c.x + (cell - text_w(F_BIG, e)) / 2, c.y + (cell - lh) / 2, T.text);
+        ui_tip(c, react_words(k));
+        if (ui_click(c)) {
+            react_set(it, CS(g.react_subject), k, !mine);
             overlay_close();
             return;
         }

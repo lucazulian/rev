@@ -136,12 +136,59 @@ Str gh_signed_images(Arena *arena, Str answer) {
     return s;
 }
 
-static Str signed_request(Arena *arena, const char *owner, const char *repo, u32 number) {
+// --- reactions -----------------------------------------------------------------------------------
+//
+// Asked of GraphQL, which alone says which the person gave and names the node a reaction is given
+// to. The nodes are found again by the node_id of REST's answers.
+
+#define REACT_QUERY                                                                                \
+    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issueOrPullRequest("        \
+    "number:$n){...on Issue{...R comments(last:100){nodes{...R}}}"                                 \
+    "...on PullRequest{...R comments(last:100){nodes{...R}}"                                       \
+    "reviews(last:100){nodes{...R comments(first:100){nodes{...R}}}}}}}}"                          \
+    "fragment R on Reactable{id viewerCanReact "                                                   \
+    "reactionGroups{content viewerHasReacted reactors{totalCount}}}"
+
+static const struct {
+    const char *name, *rest, *emoji, *words;
+} k_reactions[RE_COUNT] = {
+    [RE_THUMBS_UP] = {"THUMBS_UP", "+1", "\xf0\x9f\x91\x8d", "thumbs up"},
+    [RE_THUMBS_DOWN] = {"THUMBS_DOWN", "-1", "\xf0\x9f\x91\x8e", "thumbs down"},
+    [RE_LAUGH] = {"LAUGH", "laugh", "\xf0\x9f\x98\x84", "laugh"},
+    [RE_HOORAY] = {"HOORAY", "hooray", "\xf0\x9f\x8e\x89", "hooray"},
+    [RE_CONFUSED] = {"CONFUSED", "confused", "\xf0\x9f\x98\x95", "confused"},
+    [RE_HEART] = {"HEART", "heart", "\xe2\x9d\xa4\xef\xb8\x8f", "heart"},
+    [RE_ROCKET] = {"ROCKET", "rocket", "\xf0\x9f\x9a\x80", "rocket"},
+    [RE_EYES] = {"EYES", "eyes", "\xf0\x9f\x91\x80", "eyes"},
+};
+
+i32 react_from_name(Str name) {
+    for (u32 i = 0; i < RE_COUNT; i++)
+        if (str_eq(name, str_from_cstr(k_reactions[i].name)) ||
+            str_eq(name, str_from_cstr(k_reactions[i].rest)))
+            return (i32)i;
+    return -1;
+}
+
+const char *react_name(u32 kind) {
+    return kind < RE_COUNT ? k_reactions[kind].name : "";
+}
+
+const char *react_emoji(u32 kind) {
+    return kind < RE_COUNT ? k_reactions[kind].emoji : "";
+}
+
+const char *react_words(u32 kind) {
+    return kind < RE_COUNT ? k_reactions[kind].words : "";
+}
+
+static Str item_request(Arena *arena, const char *query, const char *owner, const char *repo,
+                        u32 number) {
     ByteBuf out = {0};
     JsonWriter w = json_writer(&out);
     json_begin_object(&w);
     json_key(&w, "query");
-    json_write_str(&w, S(SIGNED_QUERY));
+    json_write_str(&w, str_from_cstr(query));
     json_key(&w, "variables");
     json_begin_object(&w);
     json_key(&w, "o");
@@ -245,12 +292,22 @@ bool gh_fetch_item(Arena *arena, const char *owner, const char *repo, u32 number
     doc_key(&doc, "images", false);
     Str answer, unused;
     if (private_repo && g.token[0] &&
-        gh_call(arena, "POST", S("/graphql"), signed_request(arena, owner, repo, number), &answer,
-                NULL, &unused)) {
+        gh_call(arena, "POST", S("/graphql"),
+                item_request(arena, SIGNED_QUERY, owner, repo, number), &answer, NULL, &unused)) {
         Str urls = gh_signed_images(arena, answer);
         array_append(&doc, (const u8 *)urls.ptr, urls.len);
     } else {
         array_append(&doc, (const u8 *)"[]", 2);
+    }
+    // Without them the counts of REST's answers are shown; not worth failing for either.
+    doc_key(&doc, "reactions", false);
+    if (g.token[0] &&
+        gh_call(arena, "POST", S("/graphql"), item_request(arena, REACT_QUERY, owner, repo, number),
+                &answer, NULL, &unused) &&
+        json_get(json_parse(arena, answer, NULL), "data")) {
+        array_append(&doc, (const u8 *)answer.ptr, answer.len);
+    } else {
+        array_append(&doc, (const u8 *)"null", 4);
     }
     array_push(&doc, '}');
     *doc_out = str_dup(arena, (Str){(char *)doc.items, doc.len});
@@ -303,6 +360,72 @@ typedef struct Build {
     Array(Entry) entries;
 } Build;
 
+// The counts of REST's answers: who gave them is not said, so none is the person's.
+static Reactions rest_reactions(const JsonValue *v) {
+    Reactions r = {0};
+    const JsonValue *rv = json_get(v, "reactions");
+    for (u32 i = 0; rv && rv->type == JSON_OBJECT && i < rv->member_count; i++) {
+        i32 k = react_from_name(rv->members[i].key);
+        i64 n = json_int(rv->members[i].value, 0);
+        if (k >= 0 && n > 0) r.count[k] = (u32)MIN(n, 1000000000);
+    }
+    return r;
+}
+
+static void graphql_reactions(const JsonValue *node, Reactions *r) {
+    *r = (Reactions){.locked = !json_bool(json_get(node, "viewerCanReact"), true)};
+    const JsonValue *groups = json_get(node, "reactionGroups");
+    for (u32 i = 0; groups && groups->type == JSON_ARRAY && i < groups->item_count; i++) {
+        const JsonValue *gv = groups->items[i];
+        i32 k = react_from_name(js(gv, "content"));
+        if (k < 0) continue;
+        i64 n = json_int(json_path(gv, "reactors.totalCount"), 0);
+        r->count[k] = (u32)CLAMP(n, 0, 1000000000);
+        if (json_bool(json_get(gv, "viewerHasReacted"), false)) {
+            r->mine |= (u8)(1u << k);
+            if (!r->count[k]) r->count[k] = 1;
+        }
+    }
+}
+
+// The reactions of a comment found by its node.
+static void reactions_of_node(ItemData *d, const JsonValue *node) {
+    Str id = js(node, "id");
+    if (!id.len) return;
+    for (u32 i = 0; i < d->entry_count; i++)
+        if (str_eq(d->entries[i].subject, id)) {
+            graphql_reactions(node, &d->entries[i].react);
+            return;
+        }
+    for (u32 t = 0; t < d->thread_count; t++)
+        for (u32 c = 0; c < d->threads[t].count; c++)
+            if (str_eq(d->threads[t].comments[c].subject, id)) {
+                graphql_reactions(node, &d->threads[t].comments[c].react);
+                return;
+            }
+}
+
+static void reactions_of_list(ItemData *d, const JsonValue *list, bool reviews) {
+    const JsonValue *nodes = json_get(list, "nodes");
+    for (u32 i = 0; nodes && nodes->type == JSON_ARRAY && i < nodes->item_count; i++) {
+        reactions_of_node(d, nodes->items[i]);
+        if (reviews) reactions_of_list(d, json_get(nodes->items[i], "comments"), false);
+    }
+}
+
+static void read_reactions(ItemData *d, const JsonValue *answer) {
+    const JsonValue *item = json_path(answer, "data.repository.issueOrPullRequest");
+    if (!item || item->type != JSON_OBJECT) return;
+    // The description is the item itself, whatever node REST named.
+    Str id = js(item, "id");
+    if (d->entry_count && d->entries[0].kind == EN_BODY && id.len) {
+        d->entries[0].subject = id;
+        graphql_reactions(item, &d->entries[0].react);
+    }
+    reactions_of_list(d, json_get(item, "comments"), false);
+    reactions_of_list(d, json_get(item, "reviews"), true);
+}
+
 static bool is_new(const Build *b, i64 time, Str author) {
     return time > b->done_at && !login_eq(author, b->login);
 }
@@ -326,7 +449,9 @@ static void timeline_event(Build *b, const JsonValue *ev) {
                    .id = (u64)json_int(json_get(ev, "id"), 0),
                    .author = js(ev, "user.login"),
                    .body = js(ev, "body"),
-                   .time = jtime(ev, "created_at")};
+                   .time = jtime(ev, "created_at"),
+                   .subject = js(ev, "node_id"),
+                   .react = rest_reactions(ev)};
         e.is_new = is_new(b, e.time, e.author);
         if (mentions(e.body, b->login)) {
             d->mentions_me = true;
@@ -340,7 +465,9 @@ static void timeline_event(Build *b, const JsonValue *ev) {
                    .id = (u64)json_int(json_get(ev, "id"), 0),
                    .author = js(ev, "user.login"),
                    .body = js(ev, "body"),
-                   .time = jtime(ev, "submitted_at")};
+                   .time = jtime(ev, "submitted_at"),
+                   .subject = js(ev, "node_id"),
+                   .react = rest_reactions(ev)};
         e.review_state = str_eq(state, S("approved"))            ? RV_APPROVED
                          : str_eq(state, S("changes_requested")) ? RV_CHANGES
                          : str_eq(state, S("dismissed"))         ? RV_DISMISSED
@@ -519,6 +646,8 @@ static void build_threads(Build *b, const JsonValue *pages, const JsonValue *sta
                     c->author = js(cv, "user.login");
                     c->body = js(cv, "body");
                     c->time = jtime(cv, "created_at");
+                    c->subject = js(cv, "node_id");
+                    c->react = rest_reactions(cv);
                     c->is_new = is_new(b, c->time, c->author);
                     if (c->is_new) d->new_count++;
                     if (mentions(c->body, b->login)) {
@@ -610,7 +739,12 @@ ItemData *gh_parse_item(Str doc, ItemKind *kind, i64 done_at, const char *login)
     d->default_branch = js(repo, "default_branch");
 
     // The description, then what happened, in order.
-    Entry body = {.kind = EN_BODY, .author = d->author, .body = d->body, .time = d->created};
+    Entry body = {.kind = EN_BODY,
+                  .author = d->author,
+                  .body = d->body,
+                  .time = d->created,
+                  .subject = d->node_id,
+                  .react = rest_reactions(issue)};
     body.is_new = is_new(&b, body.time, body.author) && done_at > 0;
     if (mentions(d->body, login)) d->mentions_me = true;
     array_push(&b.entries, body);
@@ -628,6 +762,8 @@ ItemData *gh_parse_item(Str doc, ItemKind *kind, i64 done_at, const char *login)
         if (d->entries[i].is_new && d->entries[i].kind != EN_COMMIT) d->new_count++;
 
     build_threads(&b, json_get(v, "review_comments"), json_get(v, "thread_states"));
+    // A document cached by an older version, or whose request failed, has none.
+    read_reactions(d, json_get(v, "reactions"));
 
     // Reviewers: the last word of each, then those still asked.
     Array(Reviewer) reviewers = {0};

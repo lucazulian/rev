@@ -86,6 +86,23 @@ check "the outbox is empty" sh -c "! grep -q '\"kind\"' '$FIX/data/outbox.json'"
 check "the repository was cloned" test -f "$FIX/data/repos/acme/widgets.git/HEAD"
 check "what was reviewed is kept" sh -c "cat '$FIX'/data/review/*.json | grep -q '[0-9a-f]\{16\}'"
 
+echo "== GitHub: reactions"
+RFIX=$WORK/reactions-fixture
+"$HERE/make_fixture.sh" "$RFIX" >/dev/null || { echo "the fixture could not be made"; exit 1; }
+"$HERE/run.sh" "$RFIX" "$(script reactions.script)" </dev/null >"$OUT/reactions.log" 2>&1
+check "the run ended well" test $? -eq 0
+RLOG=$RFIX/requests.log
+check "the reactions were asked of GraphQL" grep -q 'reactionGroups' "$RLOG"
+check "and drawn under the description and the comments" picture reactions.bmp
+check "a thumbs up was given to a comment by its button" grep -q 'addReaction.*"s": "IC_501", "c": "THUMBS_UP"' "$RLOG"
+check "the person's eyes were taken back from it" grep -q 'removeReaction.*"s": "IC_501", "c": "EYES"' "$RLOG"
+check "a heart was given to a comment on a line" grep -q 'addReaction.*"s": "PRRC_701", "c": "HEART"' "$RLOG"
+check "the menu of the face was drawn" picture reactions-menu.bmp
+check "and its rocket given to the review" grep -q 'addReaction.*"s": "PRR_801", "c": "ROCKET"' "$RLOG"
+check "each was sent once" sh -c "[ \$(grep -c 'Reaction(input' '$RLOG') -eq 4 ]"
+check "the outbox is empty" sh -c "! grep -q '\"kind\"' '$RFIX/data/outbox.json'"
+check "what GitHub then held was drawn" picture reactions-sent.bmp
+
 echo "== local review: revert, comment, reviewed"
 "$HERE/run.sh" "$FIX" "$(script review.script)" review "$FIX/work" </dev/null >"$OUT/local.log" 2>&1
 check "the run ended well" test $? -eq 0

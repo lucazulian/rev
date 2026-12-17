@@ -36,6 +36,7 @@ the background, in order:
 - general comments and replies to threads;
 - reviews, with their comments;
 - resolving and unresolving threads;
+- reactions given and taken back (see [pull-requests.md](pull-requests.md));
 - merging, closing, reopening, marking a draft as ready;
 - marking a notification as done.
 
