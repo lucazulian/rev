@@ -103,6 +103,42 @@ check "each was sent once" sh -c "[ \$(grep -c 'Reaction(input' '$RLOG') -eq 4 ]
 check "the outbox is empty" sh -c "! grep -q '\"kind\"' '$RFIX/data/outbox.json'"
 check "what GitHub then held was drawn" picture reactions-sent.bmp
 
+echo "== GitHub: comments, title, description, labels, assignees, auto-merge, the branch updated"
+# The stand-in gives the person a comment, a line comment, and a branch behind its base.
+EFIX=$WORK/edit-fixture
+"$HERE/make_fixture.sh" "$EFIX" >/dev/null || { echo "the fixture could not be made"; exit 1; }
+FAKE_EDIT=1 "$HERE/run.sh" "$EFIX" "$(script edit.script)" </dev/null >"$OUT/edit.log" 2>&1
+check "the run ended well" test $? -eq 0
+ELOG=$EFIX/requests.log
+check "the comment was edited" grep -q '^PATCH /repos/acme/widgets/issues/comments/950 {"body": "Looked at it: fine."}' "$ELOG"
+check "and the comment on a line" grep -q '^PATCH /repos/acme/widgets/pulls/comments/951 {"body": "And free it on every error path."}' "$ELOG"
+check "the branch was updated, from the head it was seen at" grep -q '^PUT /repos/acme/widgets/pulls/7/update-branch {"expected_head_sha": "[0-9a-f]\{40\}"}' "$ELOG"
+check "auto-merge was turned on, with the method chosen" grep -q 'enablePullRequestAutoMerge.*"p": "PR_7", "m": "SQUASH"' "$ELOG"
+check "the card said so" picture edit-merge.bmp
+check "the deletion was asked to be confirmed" picture edit-delete.bmp
+check "then the comment deleted" grep -q '^DELETE /repos/acme/widgets/issues/comments/950' "$ELOG"
+check "the labels' menu was drawn" picture edit-labels.bmp
+check "a label was given" grep -q '^POST /repos/acme/widgets/issues/7/labels {"labels": \["documentation"\]}' "$ELOG"
+check "and an assignee" grep -q '^POST /repos/acme/widgets/issues/7/assignees {"assignees": \["grace"\]}' "$ELOG"
+check "the title was edited" grep -q '^PATCH /repos/acme/widgets/issues/7 {"title": "Own the name and scale it"}' "$ELOG"
+check "and the description" grep -q '^PATCH /repos/acme/widgets/issues/7 {"body": "A new description."}' "$ELOG"
+check "each was sent once" sh -c "[ \$(grep -c '^PATCH\|^PUT\|^DELETE\|^POST /repos\|Merge(input' '$ELOG') -eq 9 ]"
+check "the outbox is empty" sh -c "! grep -q '\"kind\"' '$EFIX/data/outbox.json'"
+check "what GitHub then held was drawn" picture edit-after.bmp
+
+echo "== a pull request created from a local review"
+# The branch is on GitHub: origin names github.com, and its remote branch is written by hand.
+# Rev never fetches the worktree, so nothing reaches github.com.
+NFIX=$WORK/new-pull-fixture
+"$HERE/make_fixture.sh" "$NFIX" >/dev/null || { echo "the fixture could not be made"; exit 1; }
+git -C "$NFIX/work" remote add origin https://github.com/acme/widgets.git
+git -C "$NFIX/work" update-ref refs/remotes/origin/local-work HEAD
+"$HERE/run.sh" "$NFIX" "$(script new-pull.script)" review "$NFIX/work" </dev/null >"$OUT/new-pull.log" 2>&1
+check "the run ended well" test $? -eq 0
+check "the dialog was drawn" picture new-pull.bmp
+check "the pull request was created with the commit's subject, from the branch into main" grep -q '^POST /repos/acme/widgets/pulls {"title": "Add widget_perimeter", "head": "local-work", "base": "main", "body": "", "draft": false}' "$NFIX/requests.log"
+check "and it came into the inbox" grep -q '"number": 8' "$NFIX/data/inbox.json"
+
 echo "== local review: revert, comment, reviewed"
 "$HERE/run.sh" "$FIX" "$(script review.script)" review "$FIX/work" </dev/null >"$OUT/local.log" 2>&1
 check "the run ended well" test $? -eq 0

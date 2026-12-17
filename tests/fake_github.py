@@ -8,11 +8,15 @@ Avatars (/<login>.png) and the images of the pull request (/images/<name>.png) a
 pictures; each one asked for is written to <fixture>/images.log. The repository is private: a
 picture attached to it (/user-attachments/assets/<id>) is not served at that address, only at the
 signed one GraphQL's bodyHTML gives, as GitHub does. Reactions are read and given through
-GraphQL, by the node ids REST names.
+GraphQL, by the node ids REST names. Titles, descriptions, comments, labels and assignees can be
+changed, auto-merge turned on and off, the branch of #7 updated and pull requests created.
+
+With FAKE_EDIT=1 in its environment, the person has a comment on #7 and a reply in its first
+thread, and the branch of #7 is behind its base.
 """
-import json, struct, subprocess, sys, time, zlib
+import json, os, struct, subprocess, sys, time, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 
 FIX = sys.argv[1]
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 8765
@@ -54,8 +58,11 @@ H, D = 3600, 86400
 user = lambda login: {"login": login, "id": abs(hash(login)) % 100000}
 REPO = {"id": 1, "name": "widgets", "full_name": "acme/widgets", "private": True, "size": 120,
         "default_branch": "main", "allow_squash_merge": True, "allow_merge_commit": True,
-        "allow_rebase_merge": False, "permissions": {"push": True, "pull": True},
-        "html_url": "https://github.com/acme/widgets"}
+        "allow_rebase_merge": False, "allow_auto_merge": True,
+        "permissions": {"push": True, "pull": True}, "html_url": "https://github.com/acme/widgets"}
+REPO_LABELS = ["bug", "documentation", "enhancement", "good first issue"]
+ASSIGNABLE = [ME, "grace", "linus"]
+EDIT = bool(os.environ.get("FAKE_EDIT"))
 
 state = {
     "next_id": 9000,
@@ -98,12 +105,30 @@ state = {
                  "submitted_at": iso(18 * H), "commit_id": HEAD,
                  "body": "Two things to look at before this goes in."}],
     "resolved": {"703": True},
+    "titles": {}, "bodies": {},
+    "labels": {7: ["enhancement"], 3: ["bug"]},
+    "assignees": {7: [], 3: []},
+    "auto_merge": None,
+    "behind": EDIT,
+    # Pull requests made by Rev, by number: their title, description and branches.
+    "created": {},
     # Who gave which reaction to which node: the description of #7, grace's comment, linus's
     # first line comment.
     "reactions": {"PR_7": {"HOORAY": ["linus"]},
                   "IC_501": {"THUMBS_UP": ["grace", "linus"], "EYES": [ME]},
                   "PRRC_701": {"HEART": ["grace"]}},
 }
+
+if EDIT:
+    state["issue_comments"][7].append({"id": 950, "node_id": "IC_950", "user": user(ME),
+                                       "created_at": iso(10 * H), "body": "I will look at it today."})
+    state["reviews"].append({"id": 802, "node_id": "PRR_802", "user": user(ME), "state": "COMMENTED",
+                             "submitted_at": iso(9 * H), "commit_id": HEAD, "body": ""})
+    state["review_comments"].append(
+        {"id": 951, "node_id": "PRRC_951", "pull_request_review_id": 802, "user": user(ME),
+         "path": "src/widget.c", "line": 11, "original_line": 11, "side": "RIGHT", "commit_id": HEAD,
+         "original_commit_id": HEAD, "in_reply_to_id": 701, "created_at": iso(9 * H),
+         "diff_hunk": "@@ -7,7 +8,8 @@", "body": "And free it on every path."})
 
 REACTIONS = ["THUMBS_UP", "THUMBS_DOWN", "LAUGH", "HOORAY", "CONFUSED", "HEART", "ROCKET", "EYES"]
 
@@ -130,6 +155,22 @@ def reactions_answer(n):
 
 
 def issue_json(n):
+    out = base_issue(n)
+    if out:
+        out["title"] = state["titles"].get(n, out["title"])
+        out["body"] = state["bodies"].get(n, out["body"])
+        out["labels"] = [{"name": l} for l in state["labels"].get(n, [])]
+        out["assignees"] = [user(a) for a in state["assignees"].get(n, [])]
+    return out
+
+
+def base_issue(n):
+    if n in state["created"]:
+        c = state["created"][n]
+        return {"number": n, "title": c["title"], "user": user(ME), "state": "open",
+                "node_id": "PR_%d" % n, "created_at": iso(0), "updated_at": iso(0), "comments": 0,
+                "html_url": "https://github.com/acme/widgets/pull/%d" % n,
+                "pull_request": {"url": "x"}, "draft": c["draft"], "body": c["body"]}
     if n == 7:
         return {"number": 7, "title": "Own the widget's name and add scaling", "user": user("grace"),
                 "state": state["pull_state"], "node_id": "PR_7", "created_at": iso(D),
@@ -149,13 +190,26 @@ def issue_json(n):
     return None
 
 
-def pull_json():
+def pull_json(n=7):
+    if n in state["created"]:
+        c = state["created"][n]
+        return {"number": n, "node_id": "PR_%d" % n, "state": "open", "merged": False,
+                "draft": c["draft"], "title": c["title"], "user": user(ME),
+                "head": {"ref": c["head"], "sha": HEAD, "repo": {"full_name": "acme/widgets"}},
+                "base": {"ref": c["base"], "sha": BASE, "repo": {"full_name": "acme/widgets"}},
+                "mergeable": True, "mergeable_state": "clean", "additions": 0, "deletions": 0,
+                "changed_files": 0, "requested_reviewers": [], "requested_teams": [],
+                "auto_merge": None, "created_at": iso(0), "updated_at": iso(0),
+                "html_url": "https://github.com/acme/widgets/pull/%d" % n}
+    am = state["auto_merge"]
     return {"number": 7, "node_id": "PR_7", "state": state["pull_state"], "merged": state["merged"],
             "draft": False, "title": issue_json(7)["title"], "user": user("grace"),
             "head": {"ref": "feature/scale", "sha": HEAD, "repo": {"full_name": "acme/widgets"}},
             "base": {"ref": "main", "sha": BASE, "repo": {"full_name": "acme/widgets"}},
-            "mergeable": True, "mergeable_state": "blocked", "additions": 14, "deletions": 2,
+            "mergeable": True, "mergeable_state": "behind" if state["behind"] else "blocked",
+            "additions": 14, "deletions": 2,
             "changed_files": 4, "requested_reviewers": [user(ME)], "requested_teams": [],
+            "auto_merge": {"merge_method": am, "enabled_by": user(ME)} if am else None,
             "created_at": iso(D), "updated_at": iso(H), "html_url": "https://github.com/acme/widgets/pull/7"}
 
 
@@ -269,6 +323,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, REPO)
             if page > 1:
                 return self.send(200, [])
+            if rest == ["labels"]:
+                return self.send(200, [{"name": l, "color": "ededed"} for l in REPO_LABELS])
+            if rest == ["assignees"]:
+                return self.send(200, [user(a) for a in ASSIGNABLE])
             if rest == ["pulls"]:
                 return self.send(200, [dict(pull_json(), comments=1)] if state["pull_state"] == "open" else [])
             if rest == ["issues"]:
@@ -278,6 +336,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, i) if i else self.send(404, {"message": "Not Found"})
             if rest[0] == "issues" and rest[2:] == ["timeline"]:
                 return self.send(200, timeline(int(rest[1])))
+            if rest[0] == "pulls" and len(rest) >= 2 and int(rest[1]) in state["created"]:
+                if len(rest) == 2:
+                    return self.send(200, pull_json(int(rest[1])))
+                return self.send(200, [])
             if rest[:2] == ["pulls", "7"]:
                 if len(rest) == 2:
                     return self.send(200, pull_json())
@@ -317,6 +379,14 @@ class Handler(BaseHTTPRequestHandler):
                 if "removeReaction(" in query and ME in who:
                     who.remove(ME)
                 return self.send(200, {"data": {"r": {"reaction": {"content": content}}}})
+            if "enablePullRequestAutoMerge(" in query:
+                if vs.get("p") != "PR_7" or vs.get("m") not in ("SQUASH", "MERGE", "REBASE"):
+                    return self.send(200, {"data": None, "errors": [{"message": "Bad pull request"}]})
+                state["auto_merge"] = vs["m"].lower()
+                return self.send(200, {"data": {"enablePullRequestAutoMerge": {"clientMutationId": None}}})
+            if "disablePullRequestAutoMerge(" in query:
+                state["auto_merge"] = None
+                return self.send(200, {"data": {"disablePullRequestAutoMerge": {"clientMutationId": None}}})
             if "reviewThreads" in query:
                 firsts = [c for c in state["review_comments"] if not c.get("in_reply_to_id")]
                 nodes = [{"id": "T_%d" % c["id"], "isResolved": bool(state["resolved"].get(str(c["id"]))),
@@ -340,15 +410,77 @@ class Handler(BaseHTTPRequestHandler):
             rest = parts[3:]
             state["next_id"] += 1
             nid = state["next_id"]
+            if rest[:2] in (["issues", "comments"], ["pulls", "comments"]) and len(rest) == 3:
+                cid = int(rest[2])
+                lists = (list(state["issue_comments"].values()) if rest[0] == "issues"
+                         else [state["review_comments"]])
+                for comments in lists:
+                    for c in comments:
+                        if c["id"] == cid:
+                            if method == "DELETE":
+                                comments.remove(c)
+                                return self.send(204, {})
+                            c["body"] = b.get("body", c["body"])
+                            return self.send(200, c)
+                return self.send(404, {"message": "Not Found"})
+            if rest[:3] == ["pulls", "7", "reviews"] and len(rest) == 4 and method == "PUT":
+                r = next((r for r in state["reviews"] if r["id"] == int(rest[3])), None)
+                if not r:
+                    return self.send(404, {"message": "Not Found"})
+                r["body"] = b.get("body", r["body"])
+                return self.send(200, r)
+            if rest[0] == "issues" and rest[2:3] == ["labels"]:
+                n = int(rest[1])
+                have = state["labels"].setdefault(n, [])
+                if method == "POST":
+                    for l in b.get("labels") or []:
+                        if l not in REPO_LABELS:
+                            return self.send(422, {"message": "Validation Failed"})
+                        if l not in have:
+                            have.append(l)
+                elif method == "DELETE" and len(rest) == 4:
+                    name = unquote(rest[3])
+                    if name not in have:
+                        return self.send(404, {"message": "Label does not exist"})
+                    have.remove(name)
+                return self.send(200, [{"name": l} for l in have])
+            if rest[0] == "issues" and rest[2:] == ["assignees"]:
+                n = int(rest[1])
+                have = state["assignees"].setdefault(n, [])
+                for a in b.get("assignees") or []:
+                    if method == "POST" and a in ASSIGNABLE and a not in have:
+                        have.append(a)
+                    if method == "DELETE" and a in have:
+                        have.remove(a)
+                return self.send(201 if method == "POST" else 200, issue_json(n))
+            if rest == ["pulls", "7", "update-branch"] and method == "PUT":
+                if b.get("expected_head_sha") not in (None, HEAD):
+                    return self.send(422, {"message": "expected head sha didn't match current head ref."})
+                state["behind"] = False
+                return self.send(202, {"message": "Updating pull request branch."})
+            if rest == ["pulls"] and method == "POST":
+                if not b.get("title") or not b.get("head") or not b.get("base"):
+                    return self.send(422, {"message": "Validation Failed"})
+                n = 8 + len(state["created"])
+                state["created"][n] = {"title": b["title"], "body": b.get("body") or "",
+                                       "head": b["head"], "base": b["base"],
+                                       "draft": bool(b.get("draft"))}
+                state["issue_comments"][n] = []
+                return self.send(201, pull_json(n))
             if rest[0] == "issues" and rest[2:] == ["comments"]:
                 c = {"id": nid, "node_id": "IC_%d" % nid, "user": user(ME), "created_at": iso(0),
                      "body": b.get("body", "")}
                 state["issue_comments"].setdefault(int(rest[1]), []).append(c)
                 return self.send(201, c)
             if rest[0] == "issues" and len(rest) == 2 and method == "PATCH":
+                n = int(rest[1])
                 key = "pull_state" if rest[1] == "7" else "issue_state"
                 state[key] = b.get("state", state[key])
-                return self.send(200, issue_json(int(rest[1])))
+                if "title" in b:
+                    state["titles"][n] = b["title"]
+                if "body" in b:
+                    state["bodies"][n] = b["body"]
+                return self.send(200, issue_json(n))
             if rest[:2] == ["pulls", "7"] and rest[2:3] == ["comments"] and rest[-1] == "replies":
                 parent = next((c for c in state["review_comments"] if c["id"] == int(rest[3])), None)
                 if not parent:

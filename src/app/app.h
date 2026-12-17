@@ -213,6 +213,17 @@ typedef struct ItemData {
     Str default_branch;
     Str *labels;
     u32 label_count;
+    Str *assignees;
+    u32 assignee_count;
+    // What can be chosen, read only when the person may change them: the repository's labels and
+    // who can be assigned.
+    Str *repo_labels;
+    u32 repo_label_count;
+    Str *assignable;
+    u32 assignable_count;
+    bool can_triage;       // may label and assign
+    bool allow_auto_merge; // the repository lets pull requests merge by themselves
+    Str auto_merge;        // the method auto-merge will use ("squash"); empty: it is off
     Entry *entries;
     u32 entry_count;
     Thread *threads;
@@ -257,6 +268,7 @@ typedef struct Item {
     bool own;          // added because it is the person's
     bool notified;     // a system notification was shown for notif_time
     bool cache_tried;  // the copy on disk was looked for
+    bool refetch;      // fetch again once the fetch on its way ends: GitHub took a change since
 } Item;
 
 // --- settings (store.c) --------------------------------------------------------------------
@@ -337,7 +349,23 @@ typedef enum OutKind {
     OUT_READY,
     OUT_REACT,   // node_id: the comment's, body: the reaction, as GitHub names it
     OUT_UNREACT, // the same, taken back
+    // New kinds go last: the outbox file stores them by number.
+    OUT_EDIT_COMMENT,   // target: the comment; event: a CM_*; body: its new text
+    OUT_DELETE_COMMENT, // target, event: CM_ISSUE or CM_LINE
+    OUT_EDIT_TITLE,     // body: the new title
+    OUT_EDIT_BODY,      // body: the new description
+    OUT_LABEL,          // body: the label's name
+    OUT_UNLABEL,        // the same, taken off
+    OUT_ASSIGN,         // body: the login
+    OUT_UNASSIGN,       // the same, taken off
+    OUT_AUTO_MERGE,     // node_id: the pull request's; body: the method, "squash"
+    OUT_NO_AUTO_MERGE,  // node_id
+    OUT_UPDATE_BRANCH,  // commit: the head it was asked for on
+    OUT_CREATE_PULL,    // title, body, head, base; event: 1 for a draft. No number until made
 } OutKind;
+
+// Which of GitHub's comments: they are changed at different addresses.
+enum { CM_ISSUE, CM_LINE, CM_REVIEW };
 
 typedef struct OutDraft {
     char *path, *body;
@@ -357,12 +385,17 @@ typedef struct OutEntry {
     u8 event;      // review: HostReviewEvent
     OutDraft *drafts;
     u32 draft_count;
-    char thread_id[32]; // done: the notification's
+    char thread_id[32];        // done: the notification's
+    char *title;               // create pull: the title
+    char head[256], base[256]; // create pull: the branches
     bool sending, failed;
     char error[240];
     u32 tries;
     u64 retry_at_ns;
     i64 created;
+    // Taken by GitHub, and still shown over the item's data until it is fetched again from this
+    // generation on, or until then (g.applied). Not saved.
+    u64 until_generation, until_ns;
 } OutEntry;
 
 // A reaction GitHub took, shown until the item's data has it.
@@ -680,7 +713,12 @@ typedef enum Overlay {
     OV_AGENT_MENU,
     OV_ABOUT,
     OV_REACT,
+    OV_LABELS,
+    OV_ASSIGNEES,
+    OV_NEW_PULL,
 } Overlay;
+
+enum { ED_NONE, ED_TITLE, ED_BODY, ED_COMMENT, ED_DELETE }; // App.edit.what
 
 // --- the status bar: what Rev uses, and what it measures about itself (statusbar.c) ---------
 
@@ -754,6 +792,15 @@ typedef struct StatusView {
     u64 last_frame_ns; // when the last frame began
 } StatusView;
 
+// What the dialog that opens a pull request for a local review's branch holds.
+typedef struct NewPull {
+    char owner[64], repo[104], head[200];
+    char problem[300]; // why it cannot be made now; empty: it can
+    u32 unpushed;      // commits not on GitHub yet
+    TextEdit title, body, base;
+    bool draft;
+} NewPull;
+
 typedef struct App {
     FrameMeter meter;
     UsageMeter usage;
@@ -812,6 +859,8 @@ typedef struct App {
     // Reactions GitHub took and the item's data may not show yet: until it is fetched again
     // after them, or for a few minutes.
     Array(Reacted) reacted;
+    // Changes GitHub took that the item's data may not show yet: shown over it, like the outbox.
+    Array(OutEntry *) applied;
     u64 out_next_id;
     bool out_busy;
     char data_dir[900];
@@ -851,7 +900,20 @@ typedef struct App {
     TextEdit preview_thread_reply;
     TextEdit preview_reply;
     u8 merge_method;
-    u8 about_button; // the About panel: 0 OK, 1 Copy
+    // What is being edited in place: a title, a description or a comment, or a comment whose
+    // deletion waits to be confirmed. One at a time.
+    struct {
+        u8 what;         // ED_*
+        u8 comment_kind; // CM_*
+        u64 id;          // the comment's
+        char owner[64], repo[104];
+        u32 number;
+        TextEdit text;
+    } edit;
+    TextEdit pick_filter; // of the labels' and the assignees' lists
+    f32 pick_scroll;
+    NewPull new_pull; // the dialog that opens a pull request for a local review's branch
+    u8 about_button;  // the About panel: 0 OK, 1 Copy
     u32 settings_section;
     TextEdit fields[8]; // of the settings page
     u64 fields_for;
@@ -1030,6 +1092,9 @@ void item_data_free(ItemData *d);
 // "https://github.com/o/r/pull/12", "o/r#12", "o/r": what the launcher is given.
 bool gh_parse_ref(Str text, char *owner, usize ocap, char *repo, usize rcap, u32 *number,
                   bool *is_issue, bool *typed);
+// The repository of GitHub a git remote's address names: "git@github.com:o/r.git",
+// "https://github.com/o/r", "ssh://git@github.com/o/r.git". False for another host.
+bool gh_remote_repo(Str url, char *owner, usize ocap, char *repo, usize rcap);
 
 // --- sync.c
 // ----------------------------------------------------------------------------------------
@@ -1081,6 +1146,7 @@ typedef struct TComment {
     bool github; // the author is a login of GitHub: shown with their avatar
     Str subject; // with item of the ThreadView: its reactions are shown and can be given
     const Reactions *react;
+    u64 id; // of GitHub, with item: the person's own can be edited and deleted
 } TComment;
 typedef struct ThreadView {
     u64 id;
@@ -1121,6 +1187,24 @@ void react_set(Item *it, Str subject, u32 kind, bool on);
 // The row under a comment: its reactions, each a button, and the one that adds another.
 f32 react_row(Item *it, Str subject, const Reactions *base, f32 x, f32 y, f32 w);
 void react_menu(void);
+// What the person changed and GitHub may not show yet, laid over the item's data: what waits in
+// the outbox, then what GitHub took since the data was fetched (g.applied).
+Str item_title_shown(const Item *it);
+Str item_body_shown(const Item *it);
+// A comment as it is to be shown: false when it was deleted. *tag says it is being saved or
+// failed to be; NULL otherwise.
+bool comment_shown(const Item *it, u8 kind, u64 id, Str *body, const char **tag);
+Str *item_labels_shown(const Item *it, u32 *count); // in the frame's arena
+Str *item_assignees_shown(const Item *it, u32 *count);
+Str item_auto_merge_shown(const Item *it); // the method; empty when it is off
+// Gives a label or an assignee, or takes it off, through the outbox. A change the other way that
+// has not left yet is cancelled instead.
+void item_toggle(Item *it, OutKind on_kind, OutKind off_kind, Str value, bool on);
+// Entries of the outbox and of g.applied that are about an item, in the order they were made;
+// *i starts at 0. Those GitHub took are dropped once the item was fetched again after them.
+const OutEntry *out_next_shown(const Item *it, usize *i);
+void labels_menu(void);
+void assignees_menu(void);
 f32 page_crumbs(RectF r, const char *root, const char *section, const char *leaf, int *clicked);
 void merge_menu(void);
 void review_dialog(void);
@@ -1146,6 +1230,8 @@ void files_view(Page *p, RectF r, const char *dir, const char *rev, bool worktre
 void commits_view(Page *p, RectF r, const char *dir, const char *range, bool pull);
 void search_overlay(void);
 void search_open(const char *dir, const char *rev, bool worktree);
+// The dialog that opens a pull request for a local review's branch.
+void new_pull_dialog(void);
 
 // tabs and navigation (main.c)
 Page *page_cur(void);

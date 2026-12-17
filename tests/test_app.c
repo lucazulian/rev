@@ -1418,11 +1418,14 @@ PROP(outbox_prop_saved_entries_load_back, 150) {
         gen_name(p, it.owner, sizeof it.owner);
         gen_name(p, it.repo, sizeof it.repo);
         it.number = 1 + prop_u32(p, 9000);
-        OutEntry *e = outbox_add((OutKind)prop_u32(p, OUT_UNREACT), &it);
+        OutEntry *e = outbox_add((OutKind)prop_u32(p, OUT_CREATE_PULL), &it);
         // Straight into the list: outbox_push would also start sending.
         array_push(&g.outbox, e);
-        free(e->body), free(e->node_id), free(e->commit);
+        free(e->body), free(e->node_id), free(e->commit), free(e->title);
         e->body = strdup(gen_cstr(p, 60));
+        e->title = strdup(gen_cstr(p, 30));
+        gen_field(p, e->head, sizeof e->head, 20);
+        gen_field(p, e->base, sizeof e->base, 20);
         e->target = prop_u64(p, 1ull << 40);
         e->node_id = strdup(gen_cstr(p, 12));
         e->commit = strdup(gen_cstr(p, 12));
@@ -1446,6 +1449,7 @@ PROP(outbox_prop_saved_entries_load_back, 150) {
         w->e.body = str_cstr(prop_arena(p), CS(e->body));
         w->e.node_id = str_cstr(prop_arena(p), CS(e->node_id));
         w->e.commit = str_cstr(prop_arena(p), CS(e->commit));
+        w->e.title = str_cstr(prop_arena(p), CS(e->title));
     }
     u64 next_id = g.out_next_id;
     outbox_save();
@@ -1470,6 +1474,9 @@ PROP(outbox_prop_saved_entries_load_back, 150) {
         PROP_CHECK_STR(CS(x->commit), CS(y->commit));
         PROP_CHECK_EQ(x->event, y->event);
         PROP_CHECK_STR(CS(x->thread_id), CS(y->thread_id));
+        PROP_CHECK_STR(CS(x->title), CS(y->title));
+        PROP_CHECK_STR(CS(x->head), CS(y->head));
+        PROP_CHECK_STR(CS(x->base), CS(y->base));
         PROP_CHECK_EQ(x->failed, y->failed);
         PROP_CHECK_STR(CS(x->error), CS(y->error));
         PROP_CHECK_EQ(x->created, y->created);
@@ -1491,9 +1498,9 @@ PROP(outbox_prop_any_file_is_read_without_harm, 400) {
     app_begin();
     outbox_empty();
     static const char *const k_keys[] = {
-        "entries", "drafts",  "id",      "kind",   "owner",      "repo",   "number",
-        "body",    "target",  "node_id", "commit", "event",      "failed", "thread_id",
-        "error",   "created", "path",    "line",   "start_line", "left",   "next_id"};
+        "entries", "drafts",  "id",         "kind",  "owner",   "repo",      "number", "body",
+        "target",  "node_id", "commit",     "event", "failed",  "thread_id", "error",  "created",
+        "path",    "line",    "start_line", "left",  "next_id", "title",     "head",   "base"};
     Str text = gen_hostile(p, k_keys, ARRAY_LEN(k_keys));
     prop_note(p, "outbox.json: %.*s", STR_ARG(text));
     PROP_CHECK(os_write_file(store_path("outbox.json"), text));
@@ -1501,12 +1508,89 @@ PROP(outbox_prop_any_file_is_read_without_harm, 400) {
     PROP_CHECK(g.out_next_id >= 1);
     for (usize i = 0; i < g.outbox.len; i++) {
         const OutEntry *e = g.outbox.items[i];
-        PROP_CHECK(e->body && e->node_id && e->commit);
+        PROP_CHECK(e->body && e->node_id && e->commit && e->title);
         PROP_CHECK(memchr(e->owner, 0, sizeof e->owner) && memchr(e->repo, 0, sizeof e->repo));
+        PROP_CHECK(memchr(e->head, 0, sizeof e->head) && memchr(e->base, 0, sizeof e->base));
         PROP_CHECK(!e->draft_count || e->drafts);
         for (u32 k = 0; k < e->draft_count; k++) PROP_CHECK(e->drafts[k].path && e->drafts[k].body);
     }
     outbox_empty();
+}
+
+static void out_wait(OutKind kind, const Item *it, const char *body, u64 target, u8 event) {
+    OutEntry *e = outbox_add(kind, it);
+    free(e->body);
+    e->body = strdup(body);
+    e->target = target;
+    e->event = event;
+    // Straight into the list: outbox_push would also start sending.
+    array_push(&g.outbox, e);
+}
+
+// What waits in the outbox is shown over the item's data, in order; what failed is not.
+TEST(outbox_changes_are_shown_over_the_data) {
+    app_begin();
+    outbox_empty();
+    ItemKind kind = IT_PULL;
+    Str doc = S("{\"issue\":{\"number\":1,\"title\":\"Old\",\"body\":\"Was\","
+                "\"labels\":[{\"name\":\"bug\"}],\"assignees\":[{\"login\":\"grace\"}]},"
+                "\"pull\":{\"auto_merge\":{\"merge_method\":\"merge\"}}}");
+    Item it = item_of("acme", "widgets", IT_PULL);
+    it.d = gh_parse_item(doc, &kind, 0, "tester");
+    CHECK(it.d != NULL);
+    if (!it.d) return;
+    Item other = item_of("acme", "other", IT_PULL);
+
+    CHECK_STR(item_title_shown(&it), S("Old"));
+    out_wait(OUT_EDIT_TITLE, &it, "First", 0, 0);
+    out_wait(OUT_EDIT_TITLE, &it, "Second", 0, 0);
+    out_wait(OUT_EDIT_TITLE, &other, "Not this one", 0, 0);
+    CHECK_STR(item_title_shown(&it), S("Second"));
+    g.outbox.items[1]->failed = true;
+    CHECK_STR(item_title_shown(&it), S("First"));
+    out_wait(OUT_EDIT_BODY, &it, "Is", 0, 0);
+    CHECK_STR(item_body_shown(&it), S("Is"));
+
+    // Labels given and taken off, by name whatever its case.
+    out_wait(OUT_LABEL, &it, "docs", 0, 0);
+    out_wait(OUT_UNLABEL, &it, "BUG", 0, 0);
+    out_wait(OUT_LABEL, &it, "docs", 0, 0);
+    u32 n;
+    Str *labels = item_labels_shown(&it, &n);
+    CHECK_EQ(n, 1);
+    if (n == 1) CHECK_STR(labels[0], S("docs"));
+    out_wait(OUT_ASSIGN, &it, "linus", 0, 0);
+    out_wait(OUT_UNASSIGN, &it, "grace", 0, 0);
+    Str *people = item_assignees_shown(&it, &n);
+    CHECK_EQ(n, 1);
+    if (n == 1) CHECK_STR(people[0], S("linus"));
+
+    CHECK_STR(item_auto_merge_shown(&it), S("merge"));
+    out_wait(OUT_NO_AUTO_MERGE, &it, "", 0, 0);
+    CHECK_EQ(item_auto_merge_shown(&it).len, 0);
+    out_wait(OUT_AUTO_MERGE, &it, "squash", 0, 0);
+    CHECK_STR(item_auto_merge_shown(&it), S("squash"));
+
+    // A comment edited, then another deleted; the same id of the other kind is left alone.
+    Str body = S("before");
+    const char *tag;
+    out_wait(OUT_EDIT_COMMENT, &it, "after", 41, CM_ISSUE);
+    CHECK(comment_shown(&it, CM_ISSUE, 41, &body, &tag));
+    CHECK_STR(body, S("after"));
+    CHECK(tag != NULL);
+    body = S("before");
+    CHECK(comment_shown(&it, CM_LINE, 41, &body, &tag));
+    CHECK_STR(body, S("before"));
+    CHECK(tag == NULL);
+    out_wait(OUT_DELETE_COMMENT, &it, "", 42, CM_ISSUE);
+    CHECK(!comment_shown(&it, CM_ISSUE, 42, &body, &tag));
+    // A deletion that failed leaves the comment, and says so.
+    g.outbox.items[g.outbox.len - 1]->failed = true;
+    CHECK(comment_shown(&it, CM_ISSUE, 42, &body, &tag));
+    CHECK(tag != NULL);
+
+    outbox_empty();
+    item_data_free(it.d);
 }
 
 // --- diffs -------------------------------------------------------------------------------------
@@ -1837,7 +1921,16 @@ PROP(gh_prop_any_document_is_read_without_harm, 600) {
                                          "THUMBS_UP",
                                          "viewerHasReacted",
                                          "reactors",
-                                         "totalCount"};
+                                         "totalCount",
+                                         "assignees",
+                                         "auto_merge",
+                                         "merge_method",
+                                         "repo_labels",
+                                         "assignable",
+                                         "permissions",
+                                         "allow_auto_merge",
+                                         "triage",
+                                         "push"};
     Str doc = gen_hostile(p, k_keys, ARRAY_LEN(k_keys));
     // Often with the one thing a document must have, so that the rest is read.
     if (prop_chance(p, 70))
@@ -1852,8 +1945,16 @@ PROP(gh_prop_any_document_is_read_without_harm, 600) {
     if (d) {
         PROP_CHECK(kind == IT_PULL || kind == IT_ISSUE);
         PROP_CHECK(!d->label_count || d->labels);
+        PROP_CHECK(!d->assignee_count || d->assignees);
+        PROP_CHECK(!d->repo_label_count || d->repo_labels);
+        PROP_CHECK(!d->assignable_count || d->assignable);
         usize total = d->title.len + d->author.len + d->body.len;
         for (u32 i = 0; i < d->label_count; i++) total += d->labels[i].len;
+        // Each name once, none empty.
+        for (u32 i = 0; i < d->assignee_count; i++) {
+            PROP_CHECK(d->assignees[i].len > 0);
+            for (u32 k = 0; k < i; k++) PROP_CHECK(!str_eq(d->assignees[k], d->assignees[i]));
+        }
         PROP_CHECK(total < doc.len + 1);
         // A reaction of the person's is counted.
         for (u32 i = 0; i < d->entry_count; i++)
@@ -1982,6 +2083,58 @@ TEST(gh_parse_reads_an_issue_and_a_pull_request) {
     CHECK(gh_parse_item(S("{\"issue\":[1,2]}"), &kind, 0, "tester") == NULL);
     CHECK(gh_parse_item(S("not json"), &kind, 0, "tester") == NULL);
     CHECK(gh_parse_item(S(""), &kind, 0, "tester") == NULL);
+}
+
+// Who is assigned, whether auto-merge is on and with which method, what can be chosen, and
+// whether the person may choose: a document cached before these were read has none of them.
+TEST(gh_parse_reads_assignees_auto_merge_and_what_can_be_chosen) {
+    app_begin();
+    ItemKind kind = IT_PULL;
+    Str doc =
+        S("{\"issue\":{\"number\":7,\"title\":\"t\",\"state\":\"open\","
+          "\"labels\":[{\"name\":\"bug\"},{\"name\":\"bug\"},{\"name\":\"\"}],"
+          "\"assignees\":[{\"login\":\"grace\"},{\"login\":\"linus\"},{\"login\":\"grace\"}]},"
+          "\"pull\":{\"node_id\":\"PR_7\",\"auto_merge\":{\"merge_method\":\"squash\"}},"
+          "\"repo\":{\"allow_auto_merge\":true,\"permissions\":{\"triage\":true}},"
+          "\"repo_labels\":[[{\"name\":\"bug\"},{\"name\":\"docs\"}],[{\"name\":\"docs\"}]],"
+          "\"assignable\":[[{\"login\":\"grace\"}],[{\"login\":\"tester\"}]]}");
+    ItemData *d = gh_parse_item(doc, &kind, 0, "tester");
+    CHECK(d != NULL);
+    if (d) {
+        CHECK_EQ(d->label_count, 1);
+        CHECK_EQ(d->assignee_count, 2);
+        if (d->assignee_count == 2) CHECK_STR(d->assignees[1], S("linus"));
+        CHECK_STR(d->auto_merge, S("squash"));
+        CHECK(d->allow_auto_merge);
+        CHECK(d->can_triage);
+        // Across pages, each once.
+        CHECK_EQ(d->repo_label_count, 2);
+        CHECK_EQ(d->assignable_count, 2);
+        if (d->assignable_count == 2) CHECK_STR(d->assignable[1], S("tester"));
+    }
+    item_data_free(d);
+
+    // Auto-merge on without a method says merge; only reading gives no right to triage.
+    doc = S("{\"issue\":{\"number\":7,\"title\":\"t\",\"state\":\"open\"},"
+            "\"pull\":{\"auto_merge\":{}},\"repo\":{\"permissions\":{\"pull\":true}}}");
+    d = gh_parse_item(doc, &kind, 0, "tester");
+    CHECK(d != NULL);
+    if (d) {
+        CHECK_STR(d->auto_merge, S("merge"));
+        CHECK(!d->can_triage);
+        CHECK(!d->allow_auto_merge);
+        CHECK_EQ(d->repo_label_count, 0);
+        CHECK_EQ(d->assignable_count, 0);
+        CHECK_EQ(d->assignee_count, 0);
+    }
+    item_data_free(d);
+
+    // Off.
+    doc = S("{\"issue\":{\"number\":7,\"title\":\"t\"},\"pull\":{\"auto_merge\":null}}");
+    d = gh_parse_item(doc, &kind, 0, "tester");
+    CHECK(d != NULL);
+    if (d) CHECK_EQ(d->auto_merge.len, 0);
+    item_data_free(d);
 }
 
 // The row of a pull request says whether the person is asked to review it by name, whether only
@@ -2944,6 +3097,54 @@ TEST(gh_parse_ref_reads_links_of_any_github) {
                         &is_issue, &typed));
     CHECK(!gh_parse_ref(S("https://example.com/a/b/pull/x"), owner, sizeof owner, repo, sizeof repo,
                         &number, &is_issue, &typed));
+}
+
+// The repository of github.com a remote names, in the forms git accepts; another host is not.
+TEST(gh_remote_repo_reads_the_addresses_git_takes) {
+    static const struct {
+        const char *url, *owner, *repo;
+    } k_cases[] = {
+        {"git@github.com:acme/widgets.git", "acme", "widgets"},
+        {"https://github.com/acme/widgets", "acme", "widgets"},
+        {"https://github.com/acme/widgets.git/", "acme", "widgets"},
+        {"  https://user@github.com/acme/w.x\n", "acme", "w.x"},
+        {"ssh://git@github.com/acme/widgets.git", "acme", "widgets"},
+        {"ssh://git@github.com:22/acme/widgets.git", "acme", "widgets"},
+        {"https://www.GitHub.com/Acme/Widgets", "Acme", "Widgets"},
+        {"git://github.com/acme/widgets", "acme", "widgets"},
+        {"https://gitlab.com/acme/widgets", NULL, NULL},
+        {"https://github.com.evil.com/acme/widgets", NULL, NULL},
+        {"github.com/acme/widgets", NULL, NULL},
+        {"https://github.com/acme", NULL, NULL},
+        {"https://github.com/acme/widgets/pull/7", NULL, NULL},
+        {"ssh://git@github.com:x/acme/widgets", NULL, NULL},
+        {"/srv/git/widgets.git", NULL, NULL},
+        {"", NULL, NULL},
+    };
+    for (u32 i = 0; i < ARRAY_LEN(k_cases); i++) {
+        char owner[64] = "", repo[104] = "";
+        bool ok = gh_remote_repo(CS(k_cases[i].url), owner, sizeof owner, repo, sizeof repo);
+        CHECK_EQ(ok, k_cases[i].owner != NULL);
+        if (ok && k_cases[i].owner) {
+            CHECK_STR(CS(owner), CS(k_cases[i].owner));
+            CHECK_STR(CS(repo), CS(k_cases[i].repo));
+        }
+    }
+}
+
+// Any text is read without harm; what is read is an owner and a repository, without a slash.
+PROP(gh_prop_any_remote_is_read_without_harm, 400) {
+    Str url = prop_chance(p, 50)
+                  ? prop_bytes(p, 80)
+                  : str_fmt(prop_arena(p), "%.*s%.*s",
+                            STR_ARG(prop_from(p, S("https://ssh://git@github.com:/"), 30)),
+                            STR_ARG(prop_from(p, S("ab./-_:@git"), 30)));
+    prop_note(p, "url: %.*s", STR_ARG(url));
+    char owner[64], repo[104];
+    if (gh_remote_repo(url, owner, sizeof owner, repo, sizeof repo)) {
+        PROP_CHECK(owner[0] && repo[0]);
+        PROP_CHECK(!strchr(owner, '/') && !strchr(repo, '/'));
+    }
 }
 
 // The HTML of a comment as the Markdown reader knows it: emphasis, the picture of the theme,

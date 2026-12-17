@@ -2,6 +2,7 @@
 // merge status, and the dialogs that submit a review or merge.
 #include "app/app.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +16,15 @@ static void overlay_close(void) {
 static bool is_me(Str login) {
     return login.len == strlen(g.login) && strncasecmp(login.ptr, g.login, login.len) == 0;
 }
+
+// Editing in place, below: used by the threads first.
+static bool edit_is(const Item *it, u8 what, u8 kind, u64 id);
+static void edit_begin(const Item *it, u8 what, u8 kind, u64 id, Str text);
+static void edit_end(void);
+static f32 edit_area(f32 x, f32 y, f32 w, int min_lines, bool *save, bool *cancel);
+static f32 delete_confirm(Item *it, u8 kind, u64 id, f32 x, f32 y);
+static bool edit_send_comment(Item *it, Str was);
+static int head_links(f32 right, f32 y, bool can_delete);
 
 // --- a thread of comments
 // ---------------------------------------------------------------------------
@@ -93,9 +103,15 @@ f32 thread_draw(const ThreadView *tv, f32 x, f32 y, f32 w, int *action) {
         cy += fm(F_MONO).line_height + px(6);
     }
     if (tv->show_snippet && tv->hunk.len) cy += snippet_draw(tv->hunk, ix, cy, iw, 4);
+    bool first = true;
     for (u32 i = 0; i < tv->count; i++) {
         const TComment *c = &tv->comments[i];
-        if (i) cy += px(8);
+        Str body = c->body;
+        const char *tag = NULL;
+        bool github = tv->item && c->id && !c->sending;
+        if (github && !comment_shown(tv->item, CM_LINE, c->id, &body, &tag)) continue;
+        if (!first) cy += px(8);
+        first = false;
         f32 tx = ix;
         if (c->is_new) {
             draw_box((RectF){tx, cy + px(6), px(6), px(6)}, T.blue, px(3), 0, T.blue);
@@ -104,10 +120,25 @@ f32 thread_draw(const ThreadView *tv, f32 x, f32 y, f32 w, int *action) {
         if (c->github) tx += avatar_draw(c->author, tx, cy, fm(F_UI).line_height) + px(6);
         tx = draw_text_bold(F_UI, c->author, tx, cy, T.text);
         tx = draw_text(F_SMALL, CS(time_ago(c->time)), tx + px(8), cy + px(2), T.faint);
-        if (c->sending)
-            draw_text(F_SMALL, S("Sending\xe2\x80\xa6"), tx + px(8), cy + px(2), T.yellow);
+        if (c->sending) tag = "Sending\xe2\x80\xa6";
+        if (tag) draw_text(F_SMALL, CS(tag), tx + px(8), cy + px(2), T.yellow);
+        bool own = github && is_me(c->author) && !tv->draft && !tv->proposal;
+        bool editing = own && edit_is(tv->item, ED_COMMENT, CM_LINE, c->id);
+        bool deleting = own && edit_is(tv->item, ED_DELETE, CM_LINE, c->id);
+        if (own && !editing && !deleting) {
+            int hit = head_links(ix + iw, cy + px(2), true);
+            if (hit == 1) edit_begin(tv->item, ED_COMMENT, CM_LINE, c->id, body);
+            if (hit == 2) edit_begin(tv->item, ED_DELETE, CM_LINE, c->id, S(""));
+        }
         cy += fm(F_UI).line_height + px(3);
-        cy += md_draw(c->body, ix, cy, iw);
+        if (editing) {
+            bool save, cancel;
+            cy += edit_area(ix, cy, iw, 2, &save, &cancel);
+            if (cancel || (save && edit_send_comment(tv->item, body))) edit_end();
+            continue;
+        }
+        cy += md_draw(body, ix, cy, iw);
+        if (deleting) cy += delete_confirm(tv->item, CM_LINE, c->id, ix, cy + px(4)) + px(4);
         if (tv->item && c->subject.len) {
             f32 rh = react_row(tv->item, c->subject, c->react, ix, cy + px(2), iw);
             if (rh > 0) cy += rh + px(4);
@@ -196,6 +227,231 @@ static bool out_pending(const Item *it, OutKind kind) {
             return true;
     }
     return false;
+}
+
+// --- what the person changed, shown before GitHub has it
+// -----------------------------------------------------------------
+
+// The last change of a kind that is to be shown: one that failed is not, the data says.
+static const OutEntry *last_shown(const Item *it, OutKind kind) {
+    const OutEntry *found = NULL, *e;
+    usize i = 0;
+    while ((e = out_next_shown(it, &i)))
+        if (e->kind == kind && !e->failed) found = e;
+    return found;
+}
+
+// "Saving…" while a change is in the outbox; nothing once GitHub took it.
+static const char *saving_tag(const OutEntry *e) {
+    return e && !e->until_ns ? "Saving\xe2\x80\xa6" : NULL;
+}
+
+Str item_title_shown(const Item *it) {
+    const OutEntry *e = last_shown(it, OUT_EDIT_TITLE);
+    if (e) return CS(e->body);
+    return it->d ? it->d->title : CS(it->title);
+}
+
+Str item_body_shown(const Item *it) {
+    const OutEntry *e = last_shown(it, OUT_EDIT_BODY);
+    if (e) return CS(e->body);
+    return it->d ? it->d->body : S("");
+}
+
+bool comment_shown(const Item *it, u8 kind, u64 id, Str *body, const char **tag) {
+    *tag = NULL;
+    const OutEntry *e;
+    usize i = 0;
+    while ((e = out_next_shown(it, &i))) {
+        if (e->target != id || e->event != kind) continue;
+        if (e->kind == OUT_EDIT_COMMENT) {
+            if (e->failed) {
+                *tag = "Not saved: see the outbox";
+                continue;
+            }
+            *body = CS(e->body);
+            *tag = saving_tag(e);
+        } else if (e->kind == OUT_DELETE_COMMENT) {
+            if (!e->failed) return false;
+            *tag = "Not deleted: see the outbox";
+        }
+    }
+    return true;
+}
+
+static bool name_eq(Str a, Str b) {
+    return a.len == b.len && strncasecmp(a.ptr, b.ptr, a.len) == 0;
+}
+
+// Names of the data with those given and taken off since applied, in order.
+static Str *names_shown(const Item *it, const Str *base, u32 n, OutKind on, OutKind off,
+                        u32 *count) {
+    u32 cap = n + 8, have = 0;
+    const OutEntry *e;
+    usize i = 0;
+    while ((e = out_next_shown(it, &i)))
+        if (e->kind == on) cap++;
+    Str *out = arena_alloc_n(g.frame, Str, cap);
+    for (u32 k = 0; k < n; k++) out[have++] = base[k];
+    i = 0;
+    while ((e = out_next_shown(it, &i))) {
+        if ((e->kind != on && e->kind != off) || e->failed) continue;
+        Str name = CS(e->body);
+        u32 at = have;
+        for (u32 k = 0; k < have; k++)
+            if (name_eq(out[k], name)) at = k;
+        if (e->kind == on && at == have && have < cap)
+            out[have++] = name;
+        else if (e->kind == off && at < have)
+            memmove(out + at, out + at + 1, (have - at - 1) * sizeof(Str)), have--;
+    }
+    *count = have;
+    return out;
+}
+
+Str *item_labels_shown(const Item *it, u32 *count) {
+    return names_shown(it, it->d ? it->d->labels : NULL, it->d ? it->d->label_count : 0, OUT_LABEL,
+                       OUT_UNLABEL, count);
+}
+
+Str *item_assignees_shown(const Item *it, u32 *count) {
+    return names_shown(it, it->d ? it->d->assignees : NULL, it->d ? it->d->assignee_count : 0,
+                       OUT_ASSIGN, OUT_UNASSIGN, count);
+}
+
+Str item_auto_merge_shown(const Item *it) {
+    Str on = it->d ? it->d->auto_merge : S("");
+    const OutEntry *e;
+    usize i = 0;
+    while ((e = out_next_shown(it, &i)))
+        if (!e->failed && e->kind == OUT_AUTO_MERGE)
+            on = CS(e->body);
+        else if (!e->failed && e->kind == OUT_NO_AUTO_MERGE)
+            on = S("");
+    return on;
+}
+
+// A change the other way that waits and has not left: undone by dropping it, nothing is sent.
+// value: NULL for any.
+static bool out_cancel(const Item *it, OutKind kind, const Str *value) {
+    for (usize i = g.outbox.len; i-- > 0;) {
+        OutEntry *e = g.outbox.items[i];
+        if (e->kind != kind || e->sending || e->failed || e->number != it->number ||
+            strcasecmp(e->owner, it->owner) != 0 || strcasecmp(e->repo, it->repo) != 0 ||
+            (value && !name_eq(CS(e->body), *value)))
+            continue;
+        outbox_discard(e);
+        g.dirty = true;
+        return true;
+    }
+    return false;
+}
+
+void item_toggle(Item *it, OutKind on_kind, OutKind off_kind, Str value, bool on) {
+    if (!value.len) return;
+    if (out_cancel(it, on ? off_kind : on_kind, &value)) return;
+    send_simple(it, on ? on_kind : off_kind, str_cstr(g.frame, value), S(""));
+}
+
+// --- editing in place
+// -----------------------------------------------------------------------------------------
+
+static bool edit_is(const Item *it, u8 what, u8 kind, u64 id) {
+    if (g.edit.what != what || g.edit.number != it->number || strcmp(g.edit.owner, it->owner) ||
+        strcmp(g.edit.repo, it->repo))
+        return false;
+    return (what != ED_COMMENT && what != ED_DELETE) ||
+           (g.edit.comment_kind == kind && g.edit.id == id);
+}
+
+static u64 edit_field_id(void) {
+    return ui_id("edit", g.edit.id * 8 + g.edit.what * 4 + g.edit.comment_kind);
+}
+
+static void edit_begin(const Item *it, u8 what, u8 kind, u64 id, Str text) {
+    g.edit.what = what;
+    g.edit.comment_kind = kind;
+    g.edit.id = id;
+    snprintf(g.edit.owner, sizeof g.edit.owner, "%s", it->owner);
+    snprintf(g.edit.repo, sizeof g.edit.repo, "%s", it->repo);
+    g.edit.number = it->number;
+    te_set(&g.edit.text, text);
+    g.edit.text.preview = false;
+    if (what != ED_DELETE) ui_focus(edit_field_id());
+    g.dirty = true;
+}
+
+static void edit_end(void) {
+    if (g.focus == edit_field_id()) ui_focus(0);
+    g.edit.what = ED_NONE;
+    g.dirty = true;
+}
+
+// The text being edited, with Save and Cancel under it. Returns its height.
+static f32 edit_area(f32 x, f32 y, f32 w, int min_lines, bool *save, bool *cancel) {
+    u64 id = edit_field_id();
+    f32 ah;
+    // Before the field, which would take Escape only to let go of the keys.
+    *cancel = g.focus == id && ui_key_any_focus(KEY_ESCAPE, 0);
+    *save = te_area(&g.edit.text, id, x, y, w, min_lines,
+                    "Markdown; Cmd P previews, Cmd Enter saves.", &ah, false);
+    f32 cy = y + ah + px(6), bx = x;
+    if (ui_button(&bx, cy, "Save", g.focus == id ? KEY_ENTER : 0, MOD_CMD, BTN_PRIMARY))
+        *save = true;
+    if (ui_button(&bx, cy, "Cancel", 0, 0, BTN_GHOST)) *cancel = true;
+    return cy + ui_button_h() + px(4) - y;
+}
+
+// Asks before a comment is deleted: it cannot be had back. Returns its height.
+static f32 delete_confirm(Item *it, u8 kind, u64 id, f32 x, f32 y) {
+    draw_text(F_UI, S("Delete this comment? It cannot be undone."), x, y + px(5), T.text);
+    f32 bx = x + text_w(F_UI, S("Delete this comment? It cannot be undone.")) + px(12);
+    if (ui_button(&bx, y, "Delete", 0, 0, BTN_DANGER)) {
+        OutEntry *e = outbox_add(OUT_DELETE_COMMENT, it);
+        e->target = id;
+        e->event = kind;
+        outbox_push(e);
+        edit_end();
+    } else if (ui_button(&bx, y, "Cancel", 0, 0, BTN_GHOST) || ui_key_any_focus(KEY_ESCAPE, 0)) {
+        edit_end();
+    }
+    return ui_button_h() + px(6);
+}
+
+// Sends what was edited of a comment, when it changed. False when it cannot be sent: empty.
+static bool edit_send_comment(Item *it, Str was) {
+    Str text = str_trim(te_str(&g.edit.text));
+    if (!text.len) {
+        ui_toast("A comment cannot be empty: delete it instead");
+        return false;
+    }
+    if (!str_eq(text, str_trim(was))) {
+        OutEntry *e = outbox_add(OUT_EDIT_COMMENT, it);
+        free(e->body);
+        e->body = strdup(str_cstr(g.frame, text));
+        e->target = g.edit.id;
+        e->event = g.edit.comment_kind;
+        outbox_push(e);
+    }
+    return true;
+}
+
+// Links in the header of a comment, right-aligned at `right`: Edit, and Delete when it can be.
+// Returns which was clicked: 1 Edit, 2 Delete.
+static int head_links(f32 right, f32 y, bool can_delete) {
+    int hit = 0;
+    f32 lx = right;
+    static const char *const names[] = {"Delete", "Edit"};
+    for (int k = can_delete ? 0 : 1; k < 2; k++) {
+        Str s = CS(names[k]);
+        lx -= text_w(F_SMALL, s);
+        RectF r = {lx, y, text_w(F_SMALL, s), fm(F_SMALL).line_height + px(2)};
+        bool hover = ui_hover(r);
+        draw_text(F_SMALL, s, lx, y, hover ? (k == 0 ? T.red : T.accent) : T.faint);
+        if (ui_click(r)) hit = k == 0 ? 2 : 1;
+        lx -= px(12);
+    }
+    return hit;
 }
 
 // --- reactions
@@ -337,6 +593,26 @@ static void toggle_expanded(u64 id) {
     if (g_expanded_count < ARRAY_LEN(g_expanded)) g_expanded[g_expanded_count++] = id;
 }
 
+// A link beside the labels or the assignees; true when clicked.
+static bool meta_link(f32 *x, f32 y, const char *text) {
+    Str s = CS(text);
+    RectF r = {*x, y, text_w(F_SMALL, s), fm(F_SMALL).line_height + px(2)};
+    draw_text(F_SMALL, s, r.x, y + px(1), ui_hover(r) ? T.accent : T.faint);
+    *x += r.w + px(12);
+    return ui_click(r);
+}
+
+static void pick_open(Item *it, Overlay which, f32 x, f32 y) {
+    g.overlay = which;
+    g.menu_item = it;
+    g.menu_x = x;
+    g.menu_y = y;
+    g.pick_scroll = 0;
+    te_set(&g.pick_filter, S(""));
+    ui_focus(ui_id("pick-filter", 0));
+    g.dirty = true;
+}
+
 typedef struct Disc {
     Item *it;
     ItemData *d;
@@ -404,7 +680,8 @@ static void disc_thread(Disc *dc, const Thread *t) {
                                    .sending = false,
                                    .github = true,
                                    .subject = t->comments[i].subject,
-                                   .react = &t->comments[i].react};
+                                   .react = &t->comments[i].react,
+                                   .id = t->comments[i].id};
         if (t->comments[i].is_new) any_new = true;
     }
     for (usize i = 0; i < g.outbox.len; i++) {
@@ -466,8 +743,31 @@ static void disc_thread(Disc *dc, const Thread *t) {
     }
 }
 
+// e: the description, a comment or a review the card is of, which can be reacted to and, when
+// it is the person's, edited; NULL for what still waits in the outbox.
 static void disc_card(Disc *dc, Str author, const char *verb, Color verb_color, i64 time, Str body,
-                      bool is_new, const char *tag, const Entry *react) {
+                      bool is_new, const char *tag, const Entry *e) {
+    Item *it = dc->it;
+    u8 what = ED_NONE, kind = CM_ISSUE;
+    u64 id = 0;
+    bool can_delete = false;
+    if (e && e->kind == EN_BODY) {
+        body = item_body_shown(it);
+        if (!tag) tag = saving_tag(last_shown(it, OUT_EDIT_BODY));
+        if (is_me(author) || dc->d->can_push) what = ED_BODY;
+    } else if (e && (e->kind == EN_COMMENT || e->kind == EN_REVIEW) && e->id) {
+        kind = e->kind == EN_COMMENT ? CM_ISSUE : CM_REVIEW;
+        id = e->id;
+        const char *shown_tag;
+        if (!comment_shown(it, kind, id, &body, &shown_tag)) return;
+        if (shown_tag) tag = shown_tag;
+        if (is_me(author)) {
+            what = ED_COMMENT;
+            can_delete = kind == CM_ISSUE; // a review cannot be deleted
+        }
+    }
+    bool editing = what != ED_NONE && edit_is(it, what, kind, id);
+    bool deleting = can_delete && edit_is(it, ED_DELETE, kind, id);
     f32 top = dc->y;
     f32 pad = px(14);
     if (is_new) disc_new(dc, top);
@@ -481,13 +781,33 @@ static void disc_card(Disc *dc, Str author, const char *verb, Color verb_color, 
     tx = draw_text(F_UI, CS(verb), tx + px(6), ty, verb_color);
     tx = draw_text(F_SMALL, CS(time_ago(time)), tx + px(8), ty + px(2), T.faint);
     if (tag) draw_text(F_SMALL, CS(tag), tx + px(10), ty + px(2), T.yellow);
+    if (what != ED_NONE && !editing && !deleting) {
+        int hit = head_links(dc->x + dc->w - pad, ty + px(2), can_delete);
+        if (hit == 1) edit_begin(it, what, kind, id, body);
+        if (hit == 2) edit_begin(it, ED_DELETE, kind, id, S(""));
+    }
     f32 cy = ty + fm(F_UI).line_height + px(8);
-    if (body.len)
-        cy += md_draw(body, dc->x + pad, cy, dc->w - 2 * pad) + px(6);
-    else
-        cy -= px(2);
-    if (react) {
-        f32 rh = react_row(dc->it, react->subject, &react->react, dc->x + pad, cy, dc->w - 2 * pad);
+    if (editing) {
+        bool save, cancel;
+        cy += edit_area(dc->x + pad, cy, dc->w - 2 * pad, 4, &save, &cancel) + px(6);
+        if (save && what == ED_BODY) {
+            Str text = str_trim(te_str(&g.edit.text));
+            if (!str_eq(text, str_trim(body)))
+                send_simple(it, OUT_EDIT_BODY, str_cstr(g.frame, text), S(""));
+            edit_end();
+        } else if (cancel || (save && edit_send_comment(it, body))) {
+            edit_end();
+        }
+    } else {
+        if (!body.len && e && e->kind == EN_BODY) body = S("_No description._");
+        if (body.len)
+            cy += md_draw(body, dc->x + pad, cy, dc->w - 2 * pad) + px(6);
+        else
+            cy -= px(2);
+        if (deleting) cy += delete_confirm(it, kind, id, dc->x + pad, cy) + px(4);
+    }
+    if (e) {
+        f32 rh = react_row(it, e->subject, &e->react, dc->x + pad, cy, dc->w - 2 * pad);
         if (rh > 0) cy += rh + px(8);
     }
     cy += px(6);
@@ -545,6 +865,11 @@ static const char *method_label(u8 m) {
 
 static const char *method_name(u8 m) {
     return m == 0 ? "squash" : m == 1 ? "merge" : "rebase";
+}
+
+// A method by the name GitHub gives it ("squash"); squash for another.
+static u8 method_of(Str name) {
+    return str_eq(name, S("merge")) ? 1 : str_eq(name, S("rebase")) ? 2 : 0;
 }
 
 static bool method_allowed(const ItemData *d, u8 m) {
@@ -663,6 +988,12 @@ static void merge_card(Disc *dc) {
                    : ready ? T.green
                            : T.yellow,
                    title, detail);
+        Str auto_merge = item_auto_merge_shown(it);
+        if (auto_merge.len && !draft) {
+            const char *how = method_label(method_of(auto_merge));
+            status_row(x, &y, w, IC_CLOCK, T.green, "Auto-merge is on",
+                       fmt("%c%s once the requirements are met", tolower((u8)how[0]), how + 1));
+        }
         y += px(6);
         f32 bx = x;
         if (draft) {
@@ -672,6 +1003,18 @@ static void merge_card(Disc *dc) {
         } else if (out_pending(it, OUT_MERGE)) {
             draw_text(F_UI, S("Merging\xe2\x80\xa6 (in the outbox)"), bx, y + px(5), T.yellow);
         } else if (d->can_push) {
+            if (str_eq(ms, S("behind")) && out_pending(it, OUT_UPDATE_BRANCH)) {
+                bx =
+                    draw_text(F_UI, S("Updating the branch\xe2\x80\xa6"), bx, y + px(5), T.yellow) +
+                    px(12);
+            } else if (str_eq(ms, S("behind")) &&
+                       ui_button(&bx, y, "Update branch", 'u', MOD_SHIFT, BTN_PLAIN)) {
+                OutEntry *e = outbox_add(OUT_UPDATE_BRANCH, it);
+                free(e->commit);
+                e->commit = strdup(str_cstr(g.frame, d->head_sha));
+                outbox_push(e);
+                ui_toast("Updating the branch in the background");
+            }
             while (!method_allowed(d, g.merge_method)) g.merge_method = (g.merge_method + 1) % 3;
             if (ui_button(&bx, y, method_label(g.merge_method), 'm', MOD_SHIFT,
                           ready ? BTN_GREEN : BTN_PLAIN)) {
@@ -685,6 +1028,17 @@ static void merge_card(Disc *dc) {
                 g.menu_item = it;
                 g.menu_x = mx;
                 g.menu_y = y + ui_button_h() + px(4);
+            }
+            // GitHub merges a pull request that can already be merged at once, not by itself.
+            if (d->allow_auto_merge && !str_eq(ms, S("clean"))) {
+                bool on = auto_merge.len > 0;
+                if (ui_button(&bx, y, on ? "Disable auto-merge" : "Enable auto-merge", 0, 0,
+                              BTN_PLAIN)) {
+                    if (!out_cancel(it, on ? OUT_AUTO_MERGE : OUT_NO_AUTO_MERGE, NULL))
+                        send_simple(it, on ? OUT_NO_AUTO_MERGE : OUT_AUTO_MERGE,
+                                    on ? "" : method_name(g.merge_method), d->node_id);
+                    ui_toast(on ? "Turning auto-merge off" : "Turning auto-merge on");
+                }
             }
             if (!ready)
                 draw_text(F_SMALL, S("GitHub may refuse the merge"), bx + px(4), y + px(6),
@@ -725,12 +1079,42 @@ void discussion_view(Item *it, RectF r, f32 *scroll, f32 *content_h, TextEdit *c
     dc.reply = p ? &p->reply : &g.preview_thread_reply;
     f32 top = dc.y;
 
-    // Labels.
-    if (d->label_count) {
-        f32 lx = dc.x;
-        for (u32 i = 0; i < d->label_count; i++)
-            lx = label(lx, dc.y, str_cstr(g.frame, d->labels[i]), T.accent);
-        dc.y += px(28);
+    // Labels and assignees, with what changes them for those who may.
+    {
+        u32 nl, na;
+        Str *labels = item_labels_shown(it, &nl);
+        Str *people = item_assignees_shown(it, &na);
+        f32 lh = fm(F_SMALL).line_height + px(2);
+        if (nl || d->can_triage) {
+            f32 lx = dc.x;
+            for (u32 i = 0; i < nl; i++) {
+                f32 need = text_w(F_SMALL, labels[i]) + px(18);
+                if (lx > dc.x && lx + need > dc.x + dc.w) {
+                    lx = dc.x;
+                    dc.y += lh + px(6);
+                }
+                lx = label(lx, dc.y, str_cstr(g.frame, labels[i]), T.accent);
+            }
+            if (d->can_triage && meta_link(&lx, dc.y, nl ? "Edit labels" : "Add labels"))
+                pick_open(it, OV_LABELS, dc.x, dc.y + lh + px(4));
+            dc.y += lh + px(10);
+        }
+        if (na || d->can_triage) {
+            f32 ax = draw_text(F_SMALL, S("Assignees"), dc.x, dc.y + px(1), T.faint) + px(10);
+            if (!na) ax = draw_text(F_SMALL, S("No one"), ax, dc.y + px(1), T.dim) + px(12);
+            for (u32 i = 0; i < na; i++) {
+                f32 need = text_w(F_SMALL, people[i]) + lh + px(18);
+                if (ax > dc.x + px(80) && ax + need > dc.x + dc.w) {
+                    ax = dc.x + px(80);
+                    dc.y += lh + px(6);
+                }
+                ax += avatar_draw(people[i], ax, dc.y, lh) + px(4);
+                ax = draw_text_bold(F_SMALL, people[i], ax, dc.y + px(1), T.dim) + px(12);
+            }
+            if (d->can_triage && meta_link(&ax, dc.y, "Edit"))
+                pick_open(it, OV_ASSIGNEES, dc.x, dc.y + lh + px(4));
+            dc.y += lh + px(12);
+        }
     }
     bool *shown = arena_alloc_n(g.frame, bool, d->thread_count + 1);
     for (u32 i = 0; i < d->entry_count; i++) {
@@ -739,7 +1123,7 @@ void discussion_view(Item *it, RectF r, f32 *scroll, f32 *content_h, TextEdit *c
         case EN_BODY:
             disc_card(&dc, e->author,
                       it->kind == IT_PULL ? "opened this pull request" : "opened this issue", T.dim,
-                      e->time, e->body.len ? e->body : S("_No description._"), false, NULL, e);
+                      e->time, e->body, false, NULL, e);
             break;
         case EN_COMMENT:
             disc_card(&dc, e->author, "commented", T.dim, e->time, e->body, e->is_new, NULL, e);
@@ -1193,8 +1577,37 @@ void item_view(Page *p, RectF r) {
     Color ic;
     item_icon(it, &icon, &ic);
     draw_icon(icon, x, y + px(3), px(20), ic);
-    Str title = CS(d ? str_cstr(g.frame, d->title) : it->title);
-    draw_text_bold(F_BIG, text_fit(F_BIG, title, bx - x - px(40)), x + px(28), y, T.text);
+    Str title = item_title_shown(it);
+    if (d && edit_is(it, ED_TITLE, 0, 0)) {
+        f32 fx = x + px(28), sx;
+        f32 fw = MAX(px(160),
+                     bx - fx - px(24) - ui_button_w("Save", 0, 0) - ui_button_w("Cancel", 0, 0));
+        u64 fid = edit_field_id();
+        bool cancel = g.focus == fid && ui_key_any_focus(KEY_ESCAPE, 0);
+        bool save =
+            te_field(&g.edit.text, fid, (RectF){fx, y - px(2), fw, ui_button_h()}, "Title", false);
+        sx = fx + fw + px(8);
+        if (ui_button(&sx, y - px(2), "Save", 0, 0, BTN_PRIMARY)) save = true;
+        if (ui_button(&sx, y - px(2), "Cancel", 0, 0, BTN_GHOST)) cancel = true;
+        if (save) {
+            Str text = str_trim(te_str(&g.edit.text));
+            if (!text.len) {
+                ui_toast("A title cannot be empty");
+            } else {
+                if (!str_eq(text, str_trim(title)))
+                    send_simple(it, OUT_EDIT_TITLE, str_cstr(g.frame, text), S(""));
+                edit_end();
+            }
+        } else if (cancel) {
+            edit_end();
+        }
+    } else {
+        f32 room = bx - x - px(40);
+        const char *tag = d ? saving_tag(last_shown(it, OUT_EDIT_TITLE)) : NULL;
+        if (tag) room -= text_w(F_SMALL, CS(tag)) + px(10);
+        f32 tx = draw_text_bold(F_BIG, text_fit(F_BIG, title, room), x + px(28), y, T.text);
+        if (tag) draw_text(F_SMALL, CS(tag), tx + px(10), y + px(8), T.yellow);
+    }
     y += fm(F_BIG).line_height + px(6);
     if (d) {
         const char *state = d->state == ST_MERGED   ? "Merged"
@@ -1288,10 +1701,12 @@ void item_menu(void) {
     }
     // On the pull request's own page: its review asked of the agent, in the panel.
     Page *here = page_cur();
-    bool reviewable = it->kind == IT_PULL && here && here->kind == PG_ITEM &&
-                      here->number == it->number && !strcmp(here->owner, it->owner) &&
-                      !strcmp(here->repo, it->repo);
-    u32 rows = 4 + reviewable;
+    bool on_page = here && here->kind == PG_ITEM && here->number == it->number &&
+                   !strcmp(here->owner, it->owner) && !strcmp(here->repo, it->repo);
+    bool reviewable = it->kind == IT_PULL && on_page;
+    // The title is edited where it is shown: on the item's own page.
+    bool retitle = on_page && it->d && (is_me(it->d->author) || it->d->can_push);
+    u32 rows = 4 + reviewable + retitle;
     RectF r = {g.menu_x, g.menu_y, px(230), px(30) * (f32)rows + px(10)};
     if (!menu_begin(r)) return;
     f32 y = r.y + px(5);
@@ -1320,6 +1735,11 @@ void item_menu(void) {
             overlay_close();
             return;
         }
+    }
+    if (retitle && menu_row(r, &y, "Edit title", 'e', 0, false)) {
+        overlay_close();
+        edit_begin(it, ED_TITLE, 0, 0, item_title_shown(it));
+        return;
     }
     if (reviewable && menu_row(r, &y, "Review with agent", 'v', 0, false)) {
         overlay_close();
@@ -1358,6 +1778,94 @@ void merge_menu(void) {
             return;
         }
     }
+}
+
+// A list to choose labels or assignees from, narrowed by what is typed: those chosen are checked,
+// and a click gives one or takes it off at once. Enter does it to the first that matches.
+static void pick_menu(const char *placeholder, const Str *choices, u32 choice_count,
+                      const Str *chosen, u32 chosen_count, OutKind on_kind, OutKind off_kind,
+                      bool people, const char *none) {
+    Item *it = g.menu_item;
+    // What is chosen and not among the choices (an assignee GitHub no longer lists) can still be
+    // taken off.
+    Str *all = arena_alloc_n(g.frame, Str, choice_count + chosen_count + 1);
+    u32 n = 0;
+    for (u32 i = 0; i < chosen_count; i++) {
+        bool listed = false;
+        for (u32 k = 0; k < choice_count && !listed; k++) listed = name_eq(choices[k], chosen[i]);
+        if (!listed) all[n++] = chosen[i];
+    }
+    for (u32 i = 0; i < choice_count; i++) all[n++] = choices[i];
+    Str filter = str_trim(te_str(&g.pick_filter));
+    Str *shown = arena_alloc_n(g.frame, Str, n + 1);
+    u32 m = 0;
+    for (u32 i = 0; i < n; i++) {
+        bool match = !filter.len;
+        for (usize k = 0; !match && k + filter.len <= all[i].len; k++)
+            match = strncasecmp(all[i].ptr + k, filter.ptr, filter.len) == 0;
+        if (match) shown[m++] = all[i];
+    }
+    f32 row = px(30), pad = px(6);
+    u32 rows = MAX(1, MIN(m, 9));
+    RectF r = {g.menu_x, g.menu_y, px(300), px(44) + row * (f32)rows + 2 * pad};
+    r.x = CLAMP(r.x, px(8), MAX(px(8), (f32)g.w - r.w - px(8)));
+    if (r.y + r.h > (f32)g.h - px(8)) r.y = MAX(px(8), (f32)g.h - r.h - px(8));
+    if (!menu_begin(r)) return;
+    u64 fid = ui_id("pick-filter", 0);
+    bool enter = te_field(&g.pick_filter, fid, (RectF){r.x + pad, r.y + pad, r.w - 2 * pad, px(30)},
+                          placeholder, false);
+    RectF list = {r.x, r.y + pad + px(38), r.w, row * (f32)rows};
+    if (!m) {
+        draw_text(F_UI, CS(n ? "Nothing matches" : none), list.x + px(14), list.y + px(6), T.dim);
+        return;
+    }
+    clip_push(list);
+    for (u32 i = 0; i < m; i++) {
+        RectF rr = {list.x + px(5), list.y + row * (f32)i - g.pick_scroll, list.w - px(10), row};
+        bool on = false;
+        for (u32 k = 0; k < chosen_count && !on; k++) on = name_eq(chosen[k], shown[i]);
+        bool hit = false;
+        if (clip_visible(rr.y, rr.h)) {
+            if (ui_hover(rr)) draw_box(rr, T.hover, px(6), 0, T.hover);
+            hit = ui_checkbox(rr.x + px(8), rr.y + px(7), on ? 1 : 0);
+            f32 tx = rr.x + px(34);
+            if (people) tx += avatar_draw(shown[i], tx, rr.y + px(5), px(20)) + px(6);
+            draw_text(F_UI, text_fit(F_UI, shown[i], rr.x + rr.w - tx - px(8)), tx, rr.y + px(6),
+                      T.text);
+        }
+        if (hit || ui_click(rr) || (enter && i == 0)) {
+            item_toggle(it, on_kind, off_kind, shown[i], !on);
+            ui_use();
+            clip_pop();
+            return;
+        }
+    }
+    clip_pop();
+    ui_scroll(list, row * (f32)m, &g.pick_scroll);
+}
+
+void labels_menu(void) {
+    Item *it = g.menu_item;
+    if (!it || !it->d) {
+        overlay_close();
+        return;
+    }
+    u32 n;
+    Str *chosen = item_labels_shown(it, &n);
+    pick_menu("Filter labels", it->d->repo_labels, it->d->repo_label_count, chosen, n, OUT_LABEL,
+              OUT_UNLABEL, false, "This repository has no labels");
+}
+
+void assignees_menu(void) {
+    Item *it = g.menu_item;
+    if (!it || !it->d) {
+        overlay_close();
+        return;
+    }
+    u32 n;
+    Str *chosen = item_assignees_shown(it, &n);
+    pick_menu("Filter people", it->d->assignable, it->d->assignable_count, chosen, n, OUT_ASSIGN,
+              OUT_UNASSIGN, true, "No one can be assigned");
 }
 
 // The reactions GitHub takes, under the face that opened it; the person's own are marked, and

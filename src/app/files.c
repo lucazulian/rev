@@ -7,6 +7,7 @@
 #include "platform/os.h"
 #include "workspace/git.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -1028,6 +1029,151 @@ static Str git_line(const char *dir, const char *const *args) {
     return str_trim(out);
 }
 
+// --- a pull request for the branch
+// ------------------------------------------------------------------------------
+
+// Fills the dialog from the worktree: where its remote is, whether the branch is on GitHub, and
+// a title and a description as GitHub would propose them.
+static void new_pull_open(Page *p) {
+    NewPull *np = &g.new_pull;
+    np->owner[0] = np->repo[0] = np->problem[0] = 0;
+    np->unpushed = 0;
+    np->draft = false;
+    snprintf(np->head, sizeof np->head, "%s", p->branch);
+    const char *u[] = {"remote", "get-url", "origin", NULL};
+    Str url = git_line(p->path, u);
+    if (!gh_remote_repo(url, np->owner, sizeof np->owner, np->repo, sizeof np->repo)) {
+        snprintf(np->problem, sizeof np->problem, "%s",
+                 url.len ? "The remote origin is not a repository of github.com."
+                         : "This repository has no remote named origin.");
+    } else {
+        const char *ref = fmt("refs/remotes/origin/%s", p->branch);
+        const char *v[] = {"rev-parse", "--verify", "-q", ref, NULL};
+        if (!git_line(p->path, v).len) {
+            snprintf(np->problem, sizeof np->problem,
+                     "The branch %s is not on GitHub yet. Push it first: git push -u origin %s",
+                     p->branch, p->branch);
+        } else {
+            const char *c[] = {"rev-list", "--count", fmt("%s..HEAD", ref), NULL};
+            np->unpushed = (u32)strtoul(str_cstr(g.frame, git_line(p->path, c)), NULL, 10);
+        }
+    }
+    // The base: what the review compares with, as a branch of GitHub.
+    Str base = CS(p->base);
+    if (str_starts_with(base, S("origin/"))) base = str_sub(base, 7, base.len);
+    if (str_eq(base, S("HEAD")) || !base.len) base = S("main");
+    te_set(&np->base, base);
+    // One commit gives its message; several, the branch's name.
+    const char *n[] = {"rev-list", "--count", fmt("%s..HEAD", p->base), NULL};
+    u32 commits = (u32)strtoul(str_cstr(g.frame, git_line(p->path, n)), NULL, 10);
+    Str title = S(""), body = S("");
+    if (commits == 1) {
+        const char *t[] = {"log", "-1", "--format=%s", NULL};
+        const char *b[] = {"log", "-1", "--format=%b", NULL};
+        title = git_line(p->path, t);
+        body = git_line(p->path, b);
+    } else {
+        char *name = (char *)str_cstr(g.frame, CS(p->branch));
+        for (char *c2 = name; *c2; c2++)
+            if (*c2 == '-' || *c2 == '_') *c2 = ' ';
+        if (*name) *name = (char)toupper((u8)*name);
+        title = CS(name);
+    }
+    te_set(&np->title, title);
+    te_set(&np->body, body);
+    g.overlay = OV_NEW_PULL;
+    ui_focus(ui_id("new-pull", 0));
+}
+
+void new_pull_dialog(void) {
+    NewPull *np = &g.new_pull;
+    static f32 last_h; // of the last pass: the box is drawn before what it holds
+    f32 w = MIN(px(640), (f32)g.w - px(40));
+    f32 h = MAX(last_h, px(200));
+    RectF r = {((f32)g.w - w) / 2, MAX(px(60), ((f32)g.h - h) / 2 - px(40)), w, h};
+    draw_rect((RectF){0, 0, (f32)g.w, (f32)g.h}, T.shadow);
+    draw_box(r, T.raised, px(10), px(1), T.border);
+    u64 ids[3] = {ui_id("new-pull", 0), ui_id("new-pull", 1), ui_id("new-pull", 2)};
+    bool typing = g.focus == ids[0] || g.focus == ids[1] || g.focus == ids[2];
+    if ((!typing && ui_key_any_focus(KEY_ESCAPE, 0)) ||
+        (g.ev.kind == EV_MOUSE_DOWN && !rect_contains(r, g.ev.x, g.ev.y))) {
+        ui_use();
+        g.overlay = OV_NONE;
+        g.focus = 0;
+        g.dirty = true;
+        return;
+    }
+    f32 x = r.x + px(20), y = r.y + px(16), iw = w - px(40);
+    draw_text_bold(F_BIG, S("Create pull request"), x, y, T.text);
+    y += px(36);
+    f32 lx = draw_text(F_UI, CS(fmt("%s/%s", np->owner[0] ? np->owner : "?", np->repo)), x,
+                       y + px(6), T.dim);
+    lx = draw_text(F_MONO, CS(np->head), lx + px(10), y + px(5), T.accent);
+    lx = draw_text(F_UI, S("into"), lx + px(8), y + px(6), T.dim) + px(8);
+    // Enter in a field of one line creates, as Cmd Enter does in the description.
+    bool create = te_field(&np->base, ids[1],
+                           (RectF){lx, y, MAX(px(120), x + iw - lx), ui_button_h()}, "main", false);
+    y += ui_button_h() + px(14);
+    if (np->problem[0]) {
+        y += text_wrap(F_UI, CS(np->problem), x, y, iw, T.red) + px(14);
+    } else {
+        if (te_field(&np->title, ids[0], (RectF){x, y, iw, ui_button_h()}, "Title", false))
+            create = true;
+        y += ui_button_h() + px(10);
+        f32 ah;
+        if (te_area(&np->body, ids[2], x, y, iw, 6,
+                    "Description. Markdown; Cmd P previews, Cmd Enter creates.", &ah, false))
+            create = true;
+        y += ah + px(10);
+        if (ui_checkbox(x, y + px(2), np->draft ? 1 : 0)) np->draft = !np->draft;
+        RectF dr = {x + px(22), y, text_w(F_UI, S("Create as a draft")), px(20)};
+        draw_text(F_UI, S("Create as a draft"), dr.x, y, T.text);
+        if (ui_click(dr)) np->draft = !np->draft;
+        y += px(28);
+        if (np->unpushed)
+            y += text_wrap(
+                     F_SMALL,
+                     CS(fmt("%u commit%s of this branch %s not on GitHub yet: the pull "
+                            "request will not have %s until you push.",
+                            np->unpushed, np->unpushed == 1 ? "" : "s",
+                            np->unpushed == 1 ? "is" : "are", np->unpushed == 1 ? "it" : "them")),
+                     x, y, iw, T.yellow) +
+                 px(8);
+    }
+    f32 bx = x;
+    Str title = str_trim(te_str(&np->title)), base = str_trim(te_str(&np->base));
+    bool ready = !np->problem[0] && title.len && base.len;
+    if (!np->problem[0] && ui_button(&bx, y, "Create pull request", KEY_ENTER, MOD_CMD,
+                                     ready ? BTN_PRIMARY : BTN_PLAIN))
+        create = true;
+    if (ui_button(&bx, y, np->problem[0] ? "Close" : "Cancel", 0, 0, BTN_GHOST)) {
+        g.overlay = OV_NONE;
+        g.focus = 0;
+        return;
+    }
+    if (!np->problem[0] && !ready)
+        draw_text(F_SMALL, S("A title and a base are needed."), bx + px(4), y + px(6), T.faint);
+    y += ui_button_h() + px(16);
+    last_h = y - r.y;
+    if (create && ready) {
+        Item where = {0};
+        snprintf(where.owner, sizeof where.owner, "%s", np->owner);
+        snprintf(where.repo, sizeof where.repo, "%s", np->repo);
+        OutEntry *e = outbox_add(OUT_CREATE_PULL, &where);
+        free(e->title);
+        e->title = strdup(str_cstr(g.frame, title));
+        free(e->body);
+        e->body = strdup(str_cstr(g.frame, str_trim(te_str(&np->body))));
+        snprintf(e->head, sizeof e->head, "%s", np->head);
+        copy_str(e->base, sizeof e->base, base);
+        e->event = np->draft;
+        outbox_push(e);
+        g.overlay = OV_NONE;
+        g.focus = 0;
+        ui_toast("Creating the pull request in the background");
+    }
+}
+
 static void local_refresh(Page *p) {
     const char *b[] = {"rev-parse", "--abbrev-ref", "HEAD", NULL};
     copy_str(p->branch, sizeof p->branch, git_line(p->path, b));
@@ -1293,6 +1439,19 @@ void local_view(Page *p, RectF r) {
             g.overlay = OV_BASE;
             te_set(&g.launcher, S(""));
             g.launcher_cursor = 0;
+        }
+        // A branch reviewed against another can become a pull request.
+        if (p->branch[0] && strcmp(p->branch, "HEAD") != 0 && strcmp(p->base, "HEAD") != 0) {
+            cx += px(8);
+            bool waiting = false;
+            for (usize i = 0; i < g.outbox.len && !waiting; i++)
+                waiting = g.outbox.items[i]->kind == OUT_CREATE_PULL &&
+                          !strcmp(g.outbox.items[i]->head, p->branch);
+            if (waiting)
+                draw_text(F_SMALL, S("Creating the pull request\xe2\x80\xa6"), cx, y + px(6),
+                          T.yellow);
+            else if (ui_button(&cx, y, "Create pull request", 'p', MOD_SHIFT, BTN_GHOST))
+                new_pull_open(p);
         }
         y += ui_button_h() + px(8);
     }

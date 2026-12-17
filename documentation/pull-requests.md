@@ -15,10 +15,26 @@ and the lines added and removed. On the right:
 | --- | --- |
 | Review | Opens the [review dialog](reviews.md); it shows the number of draft comments |
 | Done (Shift `D`) | Removes the item from the inbox. When it is not in the inbox the button is **Add to inbox** |
-| `⋯` (`M`) | The menu: Done, Mark for later, Add to inbox, Refresh, Review with agent (a pull request: opens the [agent's panel](agent.md) and asks it for a review; while the agent works it only says so), Copy GitHub link, Open on GitHub |
+| `⋯` (`M`) | The menu: Done, Mark for later, Add to inbox, Refresh, Edit title (`E`), Review with agent (a pull request: opens the [agent's panel](agent.md) and asks it for a review; while the agent works it only says so), Copy GitHub link, Open on GitHub |
 
 **Open on GitHub**, at the top right beside the path, opens the pull request or issue in the
 browser.
+
+### Editing the title and the description
+
+**Edit title**, in the menu, turns the title into a field: Enter or **Save** keeps it, Escape or
+**Cancel** leaves it as it was. An empty title is refused. **Edit**, at the top right of the
+description, turns it into a box: Cmd Enter or **Save** keeps it. Both are there for the author
+and for people who can push to the repository.
+
+### Labels and assignees
+
+Above the discussion, the labels, then the assignees with their avatars. For people who can
+triage the repository (triage, push, maintain or admin), **Edit labels** (or **Add labels**) and
+the **Edit** beside the assignees open a list of what can be chosen: the repository's labels,
+or the people who can be assigned. What is chosen is checked. Typing narrows the list; a click
+gives one or takes it off at once, and Enter does it to the first that matches. Escape or a
+click outside closes the list.
 
 ### The discussion
 
@@ -32,6 +48,22 @@ From top to bottom, in the order things happened:
 
 What is new since you last marked the item Done has a blue dot and a blue border. `N` and `P`
 jump to the next and previous new entry.
+
+### Editing and deleting your comments
+
+Your own comments have **Edit** at the top right, and **Delete** beside it: general comments,
+the comments of threads (in the Discussion and in the Changes) and the summaries of your
+reviews. Edit puts the text in a box: Cmd Enter or **Save** keeps it, Escape or **Cancel**
+leaves it. An empty comment is refused: delete it instead. Delete asks first, under the
+comment: "Delete this comment? It cannot be undone." A review's summary can be edited, not
+deleted.
+
+Every change of this page (a title, a description, a comment edited or deleted, a label, an
+assignee, auto-merge, the branch updated) goes through the [outbox](sync.md). It shows at once,
+marked "Saving…" while it waits; a change that failed is not shown, and the comment says "Not
+saved: see the outbox" or "Not deleted: see the outbox". Once GitHub took it, it stays shown
+until the page is fetched again, then GitHub's data is shown. A label or an assignee clicked
+twice before it left cancels the two: nothing is sent.
 
 ### Images and avatars
 
@@ -140,6 +172,7 @@ Below the discussion of an open pull request:
 | Reviews | Who approved, who asked for changes, who was asked and has not answered |
 | Comments | How many threads are unresolved |
 | The state | Ready to merge; can be merged with checks failing; conflicts with the base; out of date with the base; merging is blocked; still a draft |
+| Auto-merge | When it is on: "Auto-merge is on", and the method it will use once the requirements are met |
 
 ### Merging
 
@@ -154,6 +187,17 @@ A draft has **Ready for review** instead, for its author and for people who can 
 
 The merge is sent in the background. Until it is done the card says "Merging… (in the outbox)".
 
+**Enable auto-merge** asks GitHub to merge the pull request by itself, with the method on the
+merge button, once its checks and reviews allow it. It is there when the repository allows
+auto-merge and the pull request cannot be merged at once (GitHub refuses auto-merge then).
+When it is on the button is **Disable auto-merge**.
+
+A pull request out of date with its base has **Update branch** (Shift `U`): GitHub merges the
+base into its branch. Rev sends the head it shows, so GitHub refuses when the branch moved in
+the meantime. Until it is done the card says "Updating the branch…".
+
+Merging, auto-merge and Update branch are there for people who can push to the repository.
+
 ### Commits
 
 The Commits section lists the pull request's commits; those made since you last marked it Done
@@ -167,11 +211,19 @@ now. When a fetch fails, what was fetched before stays on screen.
 
 ## Limits
 
-- No merge queue and no auto-merge.
+- No merge queue. Auto-merge uses the method of the merge button; its commit message is
+  GitHub's default. Whether it is on is read from REST's `auto_merge`, without who turned it on.
 - The commit message of a merge cannot be edited: GitHub's default is used.
-- The title, the description, labels, assignees, reviewers and milestones cannot be changed
-  from Rev.
-- Comments cannot be edited or deleted after they are sent.
+- Reviewers, milestones and projects cannot be changed from Rev. New labels cannot be made:
+  only the repository's are offered, the first 300; the first 200 people who can be assigned.
+  Whether the person can triage is read from the repository's `permissions`: when GitHub does
+  not give them, nothing can be edited there.
+- Update branch merges the base in; GitHub's rebase update is not offered.
+- A review's summary cannot be deleted, as on GitHub. A change taken by GitHub is shown over its
+  data for five minutes at most, or until the page is fetched again after it.
+- Editing and deleting comments, the title and the description, labels, assignees, auto-merge
+  and Update branch were checked against the stand-in for GitHub only, never against
+  github.com.
 - Reactions: Rev does not say who gave a reaction, only how many and whether you did; GitHub's
   website names them. They are read with one more GraphQL request per fetch of an item, for the
   description, the last 100 comments and the last 100 reviews with 100 comments each; a
@@ -181,7 +233,8 @@ now. When a fetch fails, what was fetched before stays on screen.
   have none until the review is submitted. Reactions to commits are not shown. Reading,
   giving and taking back reactions were checked against the stand-in for GitHub only, never
   against github.com.
-- Pull requests and issues cannot be created from Rev.
+- Issues cannot be created from Rev. A pull request can, only from a
+  [local review](local-review.md) of a branch already pushed.
 - Only the first frame of an animated image is shown. SVG, JPEG, GIF and WebP are read on macOS
   only; elsewhere only PNG is, and the others stay links.
 - The signed addresses of a private repository's pictures are read for the description, the

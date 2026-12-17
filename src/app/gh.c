@@ -212,6 +212,14 @@ static void doc_key(ByteBuf *doc, const char *key, bool first) {
     array_push(doc, ':');
 }
 
+// Whether the person may label and assign in a repository, by its answer.
+static bool repo_can_triage(const JsonValue *repo) {
+    static const char *const k_roles[] = {"triage", "push", "maintain", "admin"};
+    for (u32 i = 0; i < ARRAY_LEN(k_roles); i++)
+        if (json_bool(json_get(json_get(repo, "permissions"), k_roles[i]), false)) return true;
+    return false;
+}
+
 bool gh_fetch_item(Arena *arena, const char *owner, const char *repo, u32 number, ItemKind *kind,
                    Str *doc_out, Str *error) {
     ByteBuf doc = {0};
@@ -231,7 +239,9 @@ bool gh_fetch_item(Arena *arena, const char *owner, const char *repo, u32 number
     doc_key(&doc, "repo", false);
     if (!gh_call(arena, "GET", base, S(""), &body, NULL, error)) goto done;
     array_append(&doc, (const u8 *)body.ptr, body.len);
-    bool private_repo = json_bool(json_get(json_parse(arena, body, NULL), "private"), false);
+    JsonValue *rv = json_parse(arena, body, NULL);
+    bool private_repo = json_bool(json_get(rv, "private"), false);
+    bool can_triage = repo_can_triage(rv);
     doc_key(&doc, "timeline", false);
     if (!gh_pages(arena, str_fmt(arena, "%.*s/issues/%u/timeline", STR_ARG(base), number), 10, &doc,
                   error))
@@ -287,6 +297,22 @@ bool gh_fetch_item(Arena *arena, const char *owner, const char *repo, u32 number
             cursor = next;
         }
         array_push(&doc, ']');
+    }
+    // What can be chosen, for those who may label and assign: not worth failing for.
+    static const struct {
+        const char *key, *path;
+        u32 pages;
+    } k_choices[] = {{"repo_labels", "labels", 3}, {"assignable", "assignees", 2}};
+    for (u32 i = 0; i < ARRAY_LEN(k_choices); i++) {
+        doc_key(&doc, k_choices[i].key, false);
+        usize mark = doc.len;
+        Str ignored;
+        if (!can_triage ||
+            !gh_pages(arena, str_fmt(arena, "%.*s/%s", STR_ARG(base), k_choices[i].path),
+                      k_choices[i].pages, &doc, &ignored)) {
+            doc.len = mark;
+            array_append(&doc, (const u8 *)"[]", 2);
+        }
     }
     // Only a private repository's pictures need signing; not worth failing for.
     doc_key(&doc, "images", false);
@@ -424,6 +450,39 @@ static void read_reactions(ItemData *d, const JsonValue *answer) {
     }
     reactions_of_list(d, json_get(item, "comments"), false);
     reactions_of_list(d, json_get(item, "reviews"), true);
+}
+
+// The non-empty names under `key` of a list's objects, each once, at most 500.
+typedef Array(Str) StrList;
+
+static void names_add(StrList *out, const JsonValue *list, const char *key) {
+    for (u32 i = 0; list && list->type == JSON_ARRAY && i < list->item_count; i++) {
+        Str name = js(list->items[i], key);
+        bool seen = !name.len || out->len >= 500;
+        for (usize k = 0; k < out->len && !seen; k++) seen = str_eq(out->items[k], name);
+        if (!seen) array_push(out, name);
+    }
+}
+
+static Str *names_copy(Arena *a, StrList *names, u32 *count) {
+    *count = (u32)names->len;
+    Str *out = arena_alloc_n(a, Str, *count + 1);
+    if (names->len) memcpy(out, names->items, names->len * sizeof(Str));
+    array_free(names);
+    return out;
+}
+
+static Str *names_of(Arena *a, const JsonValue *list, const char *key, u32 *count) {
+    StrList names = {0};
+    names_add(&names, list, key);
+    return names_copy(a, &names, count);
+}
+
+static Str *names_of_pages(Arena *a, const JsonValue *pages, const char *key, u32 *count) {
+    StrList names = {0};
+    for (u32 p = 0; pages && pages->type == JSON_ARRAY && p < pages->item_count; p++)
+        names_add(&names, pages->items[p], key);
+    return names_copy(a, &names, count);
 }
 
 static bool is_new(const Build *b, i64 time, Str author) {
@@ -706,12 +765,8 @@ ItemData *gh_parse_item(Str doc, ItemKind *kind, i64 done_at, const char *login)
     d->updated = jtime(issue, "updated_at");
     d->comment_count = (u32)json_int(json_get(issue, "comments"), 0);
     d->state = str_eq(js(issue, "state"), S("closed")) ? ST_CLOSED : ST_OPEN;
-    const JsonValue *labels = json_get(issue, "labels");
-    if (labels && labels->item_count) {
-        d->labels = arena_alloc_n(a, Str, labels->item_count);
-        for (u32 i = 0; i < labels->item_count; i++)
-            d->labels[d->label_count++] = js(labels->items[i], "name");
-    }
+    d->labels = names_of(a, json_get(issue, "labels"), "name", &d->label_count);
+    d->assignees = names_of(a, json_get(issue, "assignees"), "login", &d->assignee_count);
     d->mergeable = -1;
     if (pull) {
         d->head_ref = js(pull, "head.ref");
@@ -725,6 +780,11 @@ ItemData *gh_parse_item(Str doc, ItemKind *kind, i64 done_at, const char *login)
         d->mergeable_state = js(pull, "mergeable_state");
         const JsonValue *m = json_get(pull, "mergeable");
         if (m && m->type == JSON_BOOL) d->mergeable = m->boolean;
+        const JsonValue *am = json_get(pull, "auto_merge");
+        if (am && am->type == JSON_OBJECT) {
+            d->auto_merge = js(am, "merge_method");
+            if (!d->auto_merge.len) d->auto_merge = S("merge");
+        }
         if (json_bool(json_get(pull, "merged"), false))
             d->state = ST_MERGED;
         else if (d->state == ST_OPEN && json_bool(json_get(pull, "draft"), false))
@@ -737,6 +797,11 @@ ItemData *gh_parse_item(Str doc, ItemKind *kind, i64 done_at, const char *login)
     d->private_repo = json_bool(json_get(repo, "private"), false);
     d->repo_size_kb = (u32)json_int(json_get(repo, "size"), 0);
     d->default_branch = js(repo, "default_branch");
+    d->allow_auto_merge = json_bool(json_get(repo, "allow_auto_merge"), false);
+    d->can_triage = repo_can_triage(repo);
+    // A document cached by an older version has neither: nothing to choose from.
+    d->repo_labels = names_of_pages(a, json_get(v, "repo_labels"), "name", &d->repo_label_count);
+    d->assignable = names_of_pages(a, json_get(v, "assignable"), "login", &d->assignable_count);
 
     // The description, then what happened, in order.
     Entry body = {.kind = EN_BODY,
@@ -952,6 +1017,50 @@ bool gh_parse_ref(Str text, char *owner, usize ocap, char *repo, usize rcap, u32
     for (usize i = 0; i < num.len && num.ptr[i] >= '0' && num.ptr[i] <= '9' && i < 9; i++)
         *number = *number * 10 + (u32)(num.ptr[i] - '0');
     if (other_host && !*number) return false;
+    copy_str(owner, ocap, o);
+    copy_str(repo, rcap, r);
+    return true;
+}
+
+bool gh_remote_repo(Str url, char *owner, usize ocap, char *repo, usize rcap) {
+    url = str_trim(url);
+    static const char *const schemes[] = {"https://", "http://", "ssh://", "git://"};
+    bool scheme = false;
+    for (u32 i = 0; i < ARRAY_LEN(schemes); i++)
+        if (str_starts_with(url, str_from_cstr(schemes[i]))) {
+            url = str_sub(url, strlen(schemes[i]), url.len);
+            scheme = true;
+            break;
+        }
+    // Who signs in, before the host: "git@".
+    usize at = str_find_char(url, '@'), slash = str_find_char(url, '/');
+    if (at != STR_NPOS && (slash == STR_NPOS || at < slash)) url = str_sub(url, at + 1, url.len);
+    usize end = 0;
+    while (end < url.len && url.ptr[end] != '/' && url.ptr[end] != ':') end++;
+    Str host = str_sub(url, 0, end);
+    if (!(host.len == 10 && strncasecmp(host.ptr, "github.com", 10) == 0) &&
+        !(host.len == 14 && strncasecmp(host.ptr, "www.github.com", 14) == 0))
+        return false;
+    if (end >= url.len) return false;
+    Str path = str_sub(url, end + 1, url.len);
+    if (url.ptr[end] == ':') {
+        // scp's form takes the path after the colon; with a scheme it is a port, then the path.
+        if (scheme) {
+            usize s = str_find_char(path, '/');
+            if (s == STR_NPOS) return false;
+            for (usize i = 0; i < s; i++)
+                if (path.ptr[i] < '0' || path.ptr[i] > '9') return false;
+            path = str_sub(path, s + 1, path.len);
+        }
+    } else if (!scheme) {
+        return false; // "github.com/o/r" is a folder of that name, not an address
+    }
+    if (str_ends_with(path, S("/"))) path = str_sub(path, 0, path.len - 1);
+    if (str_ends_with(path, S(".git"))) path = str_sub(path, 0, path.len - 4);
+    usize s = str_find_char(path, '/');
+    if (s == STR_NPOS) return false;
+    Str o = str_sub(path, 0, s), r = str_sub(path, s + 1, path.len);
+    if (!name_ok(o) || !name_ok(r) || str_find_char(r, '/') != STR_NPOS) return false;
     copy_str(owner, ocap, o);
     copy_str(repo, rcap, r);
     return true;

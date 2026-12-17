@@ -497,6 +497,15 @@ static void overlays(void) {
     case OV_REACT:
         react_menu();
         break;
+    case OV_LABELS:
+        labels_menu();
+        break;
+    case OV_ASSIGNEES:
+        assignees_menu();
+        break;
+    case OV_NEW_PULL:
+        new_pull_dialog();
+        break;
     default:
         break;
     }

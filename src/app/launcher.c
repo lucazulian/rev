@@ -447,6 +447,30 @@ static const char *out_describe(const OutEntry *e) {
         return e->kind == OUT_REACT ? fmt("React with %s on %s", what, where)
                                     : fmt("Take back %s on %s", what, where);
     }
+    case OUT_EDIT_COMMENT:
+        return fmt("Edit %s on %s", e->event == CM_REVIEW ? "a review" : "a comment", where);
+    case OUT_DELETE_COMMENT:
+        return fmt("Delete a comment on %s", where);
+    case OUT_EDIT_TITLE:
+        return fmt("Change the title of %s", where);
+    case OUT_EDIT_BODY:
+        return fmt("Edit the description of %s", where);
+    case OUT_LABEL:
+        return fmt("Add the label %s to %s", e->body, where);
+    case OUT_UNLABEL:
+        return fmt("Remove the label %s from %s", e->body, where);
+    case OUT_ASSIGN:
+        return fmt("Assign %s to %s", e->body, where);
+    case OUT_UNASSIGN:
+        return fmt("Unassign %s from %s", e->body, where);
+    case OUT_AUTO_MERGE:
+        return fmt("Turn auto-merge on for %s", where);
+    case OUT_NO_AUTO_MERGE:
+        return fmt("Turn auto-merge off for %s", where);
+    case OUT_UPDATE_BRANCH:
+        return fmt("Update the branch of %s", where);
+    case OUT_CREATE_PULL:
+        return fmt("Create a pull request in %s/%s from %s", e->owner, e->repo, e->head);
     }
     return where;
 }

@@ -12,19 +12,19 @@ scroll 500 500 -500
 wait 300
 shot $OUT/reactions.bmp
 # grace's comment: thumbs up given, eyes taken back
-click 83 411
+click 83 441
 wait 100
-click 127 411
+click 127 441
 wait 100
 # linus's comment on a line: a heart
-click 80 734
+click 80 764
 wait 100
 shot $OUT/reactions-given.bmp
 # linus's review: the menu of the face, then a rocket
-click 46 524
+click 46 554
 wait 200
 shot $OUT/reactions-menu.bmp
-click 274 564
+click 274 594
 wait 1500
 wait idle
 wait 1500

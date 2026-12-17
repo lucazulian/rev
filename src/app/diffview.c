@@ -414,7 +414,8 @@ static void collect_threads(Pass *ps) {
                                                    .sending = false,
                                                    .github = true,
                                                    .subject = t->comments[k].subject,
-                                                   .react = &t->comments[k].react};
+                                                   .react = &t->comments[k].react,
+                                                   .id = t->comments[k].id};
             for (usize k = 0; k < g.outbox.len; k++) {
                 const OutEntry *e = g.outbox.items[k];
                 if (e->kind == OUT_REPLY && e->target == t->id)

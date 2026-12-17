@@ -72,8 +72,9 @@ On macOS the same actions are in the [menu bar](menus.md).
 | Shift `D` | Done |
 | Shift `L` | Mark for later |
 | Shift `M` | Merge, with the method shown on the button |
+| Shift `U` | Update the branch, when it is out of date with its base |
 | Shift `A` | Open or close [the agent's panel](agent.md); also in a local review |
-| `M` | The menu: Done, Mark for later, Add to inbox, Refresh (`R`), Review with agent (`V`, a pull request), Copy GitHub link (`L`), Open on GitHub (`O`) |
+| `M` | The menu: Done, Mark for later, Add to inbox, Refresh (`R`), Edit title (`E`), Review with agent (`V`, a pull request), Copy GitHub link (`L`), Open on GitHub (`O`) |
 
 The keys in the menu's parentheses work only while the menu is open.
 
@@ -91,6 +92,7 @@ The keys in the menu's parentheses work only while the menu is open.
 | Shift `S` | On a thread: resolve, or unresolve |
 | Shift `E` | On a line of a pull request: suggest an edit. In a local review: edit the file |
 | `N`, `P` | Next, previous thread |
+| Shift `P` | Local review of a branch: [create a pull request](local-review.md) |
 | Enter | On a file's header: fold or unfold it |
 | Cmd Click | On a line: the whole file at that line, in a new tab |
 | Cmd Shift Click | Local review: the line in your editor |

@@ -1,0 +1,14 @@
+# A local review of a branch already on GitHub: Shift P opens the dialog, filled from the commit;
+# Cmd Enter creates the pull request, which then comes into the inbox.
+wait idle
+wait 1500
+wait idle
+key p shift
+wait 200
+shot $OUT/new-pull.bmp
+key enter cmd
+wait 1500
+wait idle
+wait 1500
+wait idle
+quit

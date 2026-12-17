@@ -5,6 +5,7 @@
 #include "base/base64.h"
 #include "platform/os.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -144,6 +145,15 @@ static void item_job_done(void *arg) {
     ItemJob *j = arg;
     Item *it = j->it;
     it->loading = false;
+    if (it->refetch) {
+        // GitHub took a change after this fetch left: what it brings may not have it.
+        it->refetch = false;
+        if (j->d) item_apply(it, j->d, j->kind);
+        free(j);
+        job_end();
+        sync_item(it);
+        return;
+    }
     if (j->d) {
         item_apply(it, j->d, j->kind);
         it->error[0] = 0;
@@ -594,6 +604,7 @@ OutEntry *outbox_add(OutKind kind, const Item *it) {
     e->body = strdup("");
     e->node_id = strdup("");
     e->commit = strdup("");
+    e->title = strdup("");
     return e;
 }
 
@@ -604,16 +615,67 @@ void outbox_push(OutEntry *e) {
     g.dirty = true;
 }
 
+// Whether a change stays shown over the item's data after GitHub took it, until it is fetched.
+static bool out_shows_over_data(OutKind kind) {
+    switch (kind) {
+    case OUT_EDIT_COMMENT:
+    case OUT_DELETE_COMMENT:
+    case OUT_EDIT_TITLE:
+    case OUT_EDIT_BODY:
+    case OUT_LABEL:
+    case OUT_UNLABEL:
+    case OUT_ASSIGN:
+    case OUT_UNASSIGN:
+    case OUT_AUTO_MERGE:
+    case OUT_NO_AUTO_MERGE:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static void out_free(OutEntry *e) {
     free(e->body);
     free(e->node_id);
     free(e->commit);
+    free(e->title);
     for (u32 i = 0; i < e->draft_count; i++) {
         free(e->drafts[i].path);
         free(e->drafts[i].body);
     }
     free(e->drafts);
     free(e);
+}
+
+const OutEntry *out_next_shown(const Item *it, usize *i) {
+    if (*i == 0) {
+        // What GitHub took and the item's data now has, or that is too old to matter.
+        u64 now = os_now_ns();
+        for (usize k = 0; k < g.applied.len;) {
+            OutEntry *e = g.applied.items[k];
+            Item *of = item_find(e->owner, e->repo, e->number);
+            if (now >= e->until_ns || !of || of->generation >= e->until_generation) {
+                array_remove(&g.applied, k);
+                out_free(e);
+                continue;
+            }
+            k++;
+        }
+    }
+    for (;;) {
+        const OutEntry *e;
+        // GitHub took the applied ones first: they come before what still waits.
+        if (*i < g.applied.len)
+            e = g.applied.items[*i];
+        else if (*i < g.applied.len + g.outbox.len)
+            e = g.outbox.items[*i - g.applied.len];
+        else
+            return NULL;
+        (*i)++;
+        if (e->number == it->number && strcasecmp(e->owner, it->owner) == 0 &&
+            strcasecmp(e->repo, it->repo) == 0)
+            return e;
+    }
 }
 
 static void out_remove(OutEntry *e) {
@@ -643,6 +705,7 @@ typedef struct OutJob {
     OutEntry *e; // not touched by the main thread while sending
     bool ok, temporary;
     char error[240];
+    u32 created; // create pull: the number GitHub gave it
 } OutJob;
 
 static Str json_body1(Arena *a, const char *key, const char *value) {
@@ -679,6 +742,97 @@ static Str react_body(Arena *a, const OutEntry *e) {
     Str s = str_dup(a, (Str){(char *)out.items, out.len});
     array_free(&out);
     return s;
+}
+
+// {"key": [value]}: a label or an assignee, as the lists of GitHub's endpoints take it.
+static Str json_body_list(Arena *a, const char *key, const char *value) {
+    ByteBuf out = {0};
+    JsonWriter w = json_writer(&out);
+    json_begin_object(&w);
+    json_key(&w, key);
+    json_begin_array(&w);
+    json_write_str(&w, str_from_cstr(value));
+    json_end_array(&w);
+    json_end_object(&w);
+    Str s = str_dup(a, (Str){(char *)out.items, out.len});
+    array_free(&out);
+    return s;
+}
+
+// A label's name as one segment of a path: it may hold spaces, slashes and any other character.
+static Str path_segment(Arena *a, const char *s) {
+    ByteBuf out = {0};
+    for (const u8 *c = (const u8 *)s; *c; c++) {
+        if (isalnum(*c) || *c == '-' || *c == '_' || *c == '.' || *c == '~') {
+            array_push(&out, *c);
+        } else {
+            char hex[4];
+            snprintf(hex, sizeof hex, "%%%02X", *c);
+            array_append(&out, (const u8 *)hex, 3);
+        }
+    }
+    Str r = str_dup(a, (Str){(const char *)out.items, out.len});
+    array_free(&out);
+    return r;
+}
+
+// A mutation of GraphQL on a pull request, with its values as variables: they come from the
+// outbox file. method: GitHub's name of it, or NULL to leave it out.
+static Str pull_mutation(Arena *a, const char *query, const char *pull, const char *method) {
+    ByteBuf out = {0};
+    JsonWriter w = json_writer(&out);
+    json_begin_object(&w);
+    json_key(&w, "query");
+    json_write_str(&w, str_from_cstr(query));
+    json_key(&w, "variables");
+    json_begin_object(&w);
+    json_key(&w, "p");
+    json_write_str(&w, str_from_cstr(pull));
+    if (method) {
+        json_key(&w, "m");
+        json_write_str(&w, str_from_cstr(method));
+    }
+    json_end_object(&w);
+    json_end_object(&w);
+    Str s = str_dup(a, (Str){(char *)out.items, out.len});
+    array_free(&out);
+    return s;
+}
+
+static Str create_pull_body(Arena *a, const OutEntry *e) {
+    ByteBuf out = {0};
+    JsonWriter w = json_writer(&out);
+    json_begin_object(&w);
+    json_key(&w, "title");
+    json_write_str(&w, str_from_cstr(e->title));
+    json_key(&w, "head");
+    json_write_str(&w, str_from_cstr(e->head));
+    json_key(&w, "base");
+    json_write_str(&w, str_from_cstr(e->base));
+    json_key(&w, "body");
+    json_write_str(&w, str_from_cstr(e->body));
+    json_key(&w, "draft");
+    json_write_bool(&w, e->event != 0);
+    json_end_object(&w);
+    Str s = str_dup(a, (Str){(char *)out.items, out.len});
+    array_free(&out);
+    return s;
+}
+
+// GitHub's name of a merge method in GraphQL, from the one REST takes; NULL for another.
+static const char *graphql_method(const char *m) {
+    return !strcmp(m, "squash")   ? "SQUASH"
+           : !strcmp(m, "merge")  ? "MERGE"
+           : !strcmp(m, "rebase") ? "REBASE"
+                                  : NULL;
+}
+
+// GraphQL answers 200 with "errors" when it refuses: that is a refusal, not worth trying again.
+static bool graphql_ok(Str body, int *status, Str *error, const char *refused) {
+    if (str_find(body, S("\"errors\"")) == STR_NPOS) return true;
+    *status = 422;
+    *error = str_from_cstr(refused);
+    return false;
 }
 
 static void out_run(void *arg) {
@@ -786,6 +940,90 @@ static void out_run(void *arg) {
         }
         break;
     }
+    case OUT_EDIT_COMMENT:
+    case OUT_DELETE_COMMENT: {
+        bool del = e->kind == OUT_DELETE_COMMENT;
+        if (e->event == CM_REVIEW && !del) {
+            // A review's summary is changed through its review; a review cannot be deleted.
+            ok = gh_call(a, "PUT",
+                         str_fmt(a, "%.*s/pulls/%u/reviews/%llu", STR_ARG(base), e->number,
+                                 (unsigned long long)e->target),
+                         json_body1(a, "body", e->body), &body, &status, &error);
+            break;
+        }
+        if (e->event != CM_ISSUE && e->event != CM_LINE) {
+            status = 422;
+            error = S("this comment cannot be deleted");
+            break;
+        }
+        Str url = str_fmt(a, "%.*s/%s/comments/%llu", STR_ARG(base),
+                          e->event == CM_ISSUE ? "issues" : "pulls", (unsigned long long)e->target);
+        ok = gh_call(a, del ? "DELETE" : "PATCH", url, del ? S("") : json_body1(a, "body", e->body),
+                     &body, &status, &error);
+        if (del && status == 404) ok = true; // already gone
+        break;
+    }
+    case OUT_EDIT_TITLE:
+    case OUT_EDIT_BODY:
+        ok = gh_call(a, "PATCH", str_fmt(a, "%.*s/issues/%u", STR_ARG(base), e->number),
+                     json_body1(a, e->kind == OUT_EDIT_TITLE ? "title" : "body", e->body), &body,
+                     &status, &error);
+        break;
+    case OUT_LABEL:
+        ok = gh_call(a, "POST", str_fmt(a, "%.*s/issues/%u/labels", STR_ARG(base), e->number),
+                     json_body_list(a, "labels", e->body), &body, &status, &error);
+        break;
+    case OUT_UNLABEL:
+        ok = gh_call(a, "DELETE",
+                     str_fmt(a, "%.*s/issues/%u/labels/%.*s", STR_ARG(base), e->number,
+                             STR_ARG(path_segment(a, e->body))),
+                     S(""), &body, &status, &error);
+        if (status == 404) ok = true; // it was not there
+        break;
+    case OUT_ASSIGN:
+    case OUT_UNASSIGN:
+        ok = gh_call(a, e->kind == OUT_ASSIGN ? "POST" : "DELETE",
+                     str_fmt(a, "%.*s/issues/%u/assignees", STR_ARG(base), e->number),
+                     json_body_list(a, "assignees", e->body), &body, &status, &error);
+        break;
+    case OUT_AUTO_MERGE:
+    case OUT_NO_AUTO_MERGE: {
+        bool on = e->kind == OUT_AUTO_MERGE;
+        const char *method = graphql_method(e->body);
+        if (!e->node_id[0] || (on && !method)) {
+            status = 422;
+            error = S("not a pull request GitHub can merge by itself");
+            break;
+        }
+        Str req = on ? pull_mutation(a,
+                                     "mutation($p:ID!,$m:PullRequestMergeMethod!){"
+                                     "enablePullRequestAutoMerge(input:{pullRequestId:$p,"
+                                     "mergeMethod:$m}){clientMutationId}}",
+                                     e->node_id, method)
+                     : pull_mutation(a,
+                                     "mutation($p:ID!){disablePullRequestAutoMerge(input:{"
+                                     "pullRequestId:$p}){clientMutationId}}",
+                                     e->node_id, NULL);
+        ok = gh_call(a, "POST", S("/graphql"), req, &body, &status, &error) &&
+             graphql_ok(body, &status, &error,
+                        on ? "GitHub refused to turn auto-merge on: the repository may not "
+                             "allow it, or the pull request can already be merged"
+                           : "GitHub refused to turn auto-merge off");
+        break;
+    }
+    case OUT_UPDATE_BRANCH:
+        ok = gh_call(a, "PUT", str_fmt(a, "%.*s/pulls/%u/update-branch", STR_ARG(base), e->number),
+                     e->commit[0] ? json_body1(a, "expected_head_sha", e->commit) : S("{}"), &body,
+                     &status, &error);
+        break;
+    case OUT_CREATE_PULL:
+        ok = gh_call(a, "POST", str_fmt(a, "%.*s/pulls", STR_ARG(base)), create_pull_body(a, e),
+                     &body, &status, &error);
+        if (ok) {
+            i64 n = json_int(json_get(json_parse(a, body, NULL), "number"), 0);
+            j->created = n > 0 && n <= UINT32_MAX ? (u32)n : 0;
+        }
+        break;
     }
     j->ok = ok;
     j->temporary = !ok && (status == 0 || status >= 500 || status == 429);
@@ -799,8 +1037,15 @@ static void out_done(void *arg) {
     e->sending = false;
     g.out_busy = false;
     if (j->ok) {
-        Item *it = item_find(e->owner, e->repo, e->number);
+        Item *it = e->number ? item_find(e->owner, e->repo, e->number) : NULL;
         bool refresh = e->kind != OUT_DONE;
+        if (e->kind == OUT_CREATE_PULL && j->created) {
+            Item *made = item_get(e->owner, e->repo, j->created, IT_PULL);
+            made->own = true;
+            item_add_to_inbox(made);
+            sync_item(made);
+            ui_toast("Pull request #%u was created: it is in the inbox", j->created);
+        }
         if (it && (e->kind == OUT_REACT || e->kind == OUT_UNREACT)) {
             // A fetch already on its way may have left before GitHub took it: the one after.
             Reacted r = {.number = e->number,
@@ -813,8 +1058,24 @@ static void out_done(void *arg) {
             snprintf(r.subject, sizeof r.subject, "%s", e->node_id);
             array_push(&g.reacted, r);
         }
-        out_remove(e);
-        if (it && refresh) sync_item(it);
+        if (it && out_shows_over_data(e->kind)) {
+            // Shown over the data until a fetch that left after GitHub took it.
+            for (usize i = 0; i < g.outbox.len; i++)
+                if (g.outbox.items[i] == e) {
+                    array_remove(&g.outbox, i);
+                    break;
+                }
+            e->until_generation = it->generation + (it->loading ? 2 : 1);
+            e->until_ns = os_now_ns() + 300ull * 1000000000ull;
+            array_push(&g.applied, e);
+            outbox_save();
+        } else {
+            out_remove(e);
+        }
+        if (it && refresh) {
+            if (it->loading) it->refetch = true;
+            sync_item(it);
+        }
     } else {
         snprintf(e->error, sizeof e->error, "%s", j->error);
         e->tries++;

@@ -37,7 +37,11 @@ the background, in order:
 - reviews, with their comments;
 - resolving and unresolving threads;
 - reactions given and taken back (see [pull-requests.md](pull-requests.md));
-- merging, closing, reopening, marking a draft as ready;
+- comments edited and deleted; titles and descriptions edited; labels and assignees given and
+  taken off;
+- merging, closing, reopening, marking a draft as ready, turning auto-merge on and off,
+  updating a branch;
+- creating a pull request from a [local review](local-review.md);
 - marking a notification as done.
 
 The interface does not wait: a comment shows at once, marked "Sending…", and loses the mark

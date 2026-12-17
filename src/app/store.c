@@ -775,6 +775,9 @@ void outbox_save(void) {
         wstr(&w, "commit", e->commit);
         wint(&w, "event", e->event);
         wstr(&w, "thread_id", e->thread_id);
+        wstr(&w, "title", e->title);
+        wstr(&w, "head", e->head);
+        wstr(&w, "base", e->base);
         wbool(&w, "failed", e->failed);
         wstr(&w, "error", e->error);
         wint(&w, "created", e->created);
@@ -828,6 +831,9 @@ void outbox_load(void) {
         e->commit = jdup(json_get(ev, "commit"));
         e->event = (u8)json_int(json_get(ev, "event"), 0);
         jcopy(e->thread_id, sizeof e->thread_id, json_get(ev, "thread_id"));
+        e->title = jdup(json_get(ev, "title"));
+        jcopy(e->head, sizeof e->head, json_get(ev, "head"));
+        jcopy(e->base, sizeof e->base, json_get(ev, "base"));
         e->failed = json_bool(json_get(ev, "failed"), false);
         jcopy(e->error, sizeof e->error, json_get(ev, "error"));
         e->created = json_int(json_get(ev, "created"), 0);

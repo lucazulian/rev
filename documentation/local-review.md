@@ -1,8 +1,9 @@
 # Local review
 
 Rev reviews the changes of a repository on this computer the way it reviews a pull request:
-change by change, with comments under the lines. Nothing is sent anywhere. It is made for
-reading what you, or a coding agent, wrote before it is committed or pushed.
+change by change, with comments under the lines. Nothing is sent anywhere, unless you create a
+pull request from it. It is made for reading what you, or a coding agent, wrote before it is
+committed or pushed.
 
 ## Using it
 
@@ -99,10 +100,39 @@ to revert" within four seconds. The hunk's lines go back to what they were at th
 | A new file | Deletes the file |
 | A deleted file | Restores it |
 
+### Creating a pull request
+
+When a branch is reviewed against another, **Create pull request** (Shift `P`) is beside the
+base. It opens a dialog:
+
+| Field | What it holds at first |
+| --- | --- |
+| The base, after "into" | The base of the review, without `origin/`; `main` when the review is of the last commit |
+| Title | The commit's subject when the branch has one commit since the base; otherwise the branch's name, with `-` and `_` as spaces and a capital first letter |
+| Description | The commit's body when there is one commit; otherwise empty. Markdown; Cmd `P` previews it |
+| Create as a draft | Off |
+
+**Create pull request**, Cmd Enter, or Enter in the title or the base sends it through the
+[outbox](sync.md); a title and a base are needed. The page says "Creating the pull request…"
+until GitHub answers; then a toast gives its number, and the pull request is in the inbox.
+
+The repository is the one the remote `origin` names on github.com
+(`git@github.com:owner/repo.git`, `https://github.com/owner/repo`, `ssh://...`). The dialog says
+why it cannot be made when there is no `origin`, when `origin` is not on github.com, or when
+the branch has no `origin/<branch>` (it gives the `git push -u origin <branch>` to run). When
+commits of the branch are not on `origin` yet, it says how many: the pull request will not have
+them until you push.
+
 ## Limits
 
 - Reverting cannot be undone from Rev. A reverted new file that was never committed is gone.
-- Rev does not stage, commit, stash, switch branches or push.
+- Rev does not stage, commit, stash, switch branches or push. To create a pull request, the
+  branch must be pushed first, by you; Rev reads `origin` and its remote branches as git last
+  fetched them, and never fetches.
+- A pull request is created only from a branch of the repository `origin` names, on github.com:
+  not from a fork into its parent, not on an installation of your own, not with reviewers,
+  labels or a template. Creating it was checked against the stand-in for GitHub only, never
+  against github.com.
 - The editor inside Rev is plain: no syntax colors, no undo history beyond the text field's,
   files up to 512 KB, text only.
 - Comments are kept per worktree, outside the repository: they are not shared with other

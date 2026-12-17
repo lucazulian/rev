@@ -1,0 +1,84 @@
+# Changes to what is already on GitHub, on #7 with FAKE_EDIT=1: the person's comment and line
+# comment edited, the branch updated, auto-merge turned on, the comment deleted, a label and an
+# assignee given, the title and the description edited.
+wait idle
+wait 1200
+wait idle
+key enter
+wait 300
+wait idle
+wait 300
+wait idle
+scroll 500 500 -3000
+wait 300
+click 832 406
+wait 100
+key a cmd
+text Looked at it: fine.
+key enter cmd
+wait 100
+click 834 234
+wait 100
+key a cmd
+text And free it on every error path.
+key enter cmd
+wait 100
+key u shift
+wait 1500
+wait idle
+wait 1500
+wait idle
+scroll 500 500 -3000
+wait 300
+click 266 688
+wait 1500
+wait idle
+wait 1500
+wait idle
+scroll 500 500 -3000
+wait 300
+shot $OUT/edit-merge.bmp
+click 870 380
+wait 100
+shot $OUT/edit-delete.bmp
+click 325 438
+wait 1500
+wait idle
+wait 1500
+wait idle
+scroll 500 500 3000
+wait 300
+click 130 197
+wait 100
+shot $OUT/edit-labels.bmp
+text doc
+key enter
+wait 100
+key escape
+wait 100
+click 137 225
+wait 100
+text gra
+key enter
+wait 100
+key escape
+wait 100
+click 1367 92
+wait 100
+key e
+wait 100
+key a cmd
+text Own the name and scale it
+key enter
+wait 100
+click 876 266
+wait 100
+key a cmd
+text A new description.
+key enter cmd
+wait 1500
+wait idle
+wait 1500
+wait idle
+shot $OUT/edit-after.bmp
+quit

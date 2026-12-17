@@ -146,11 +146,11 @@ The application's own logic (`tests/test_app.c`):
 | Keymap | the name of any key reads back as the same key; a `keymap.json` of any content is read without harm, and a key pressed after it is a key or nothing |
 | Inbox groups | an item is in the first group whose rule names its repository, exactly or by its owner, whatever the case of the letters; a rule for another owner never takes it |
 | Local threads | saved threads load back the same; a threads file of any content (it is written by an agent) is read without harm and can be written and read again unchanged |
-| Outbox | saved entries load back the same, in order, with their drafts; an `outbox.json` of any content is read without harm |
+| Outbox | saved entries of every kind load back the same, in order, with their drafts and the fields of a pull request to create; an `outbox.json` of any content is read without harm |
 | Diffs | in a real git repository, the hunks Rev reads turn the old text into the new one, line numbers are the lines' places, counts are the lines added and removed, and each hunk is a patch `git apply -R` accepts, as Revert uses it |
 | Syntax colors | any line of any file gets one known color for each byte, and nothing is written past the line |
 | The tabs of settings | any text is colored with one known color for each byte and nothing written past it, and checked without harm: text that is not JSON gets exactly one error, a warning names a line of the text |
-| GitHub's answers | an item's combined document of any content gives nothing or an item whose lists can be walked |
+| GitHub's answers | an item's combined document of any content gives nothing or an item whose lists can be walked, each assignee once; any text as a git remote gives nothing or an owner and a repository without a slash |
 | HTML in comments | any mix of `<details>`, `<summary>`, `<picture>`, emphasis, code and stray brackets is prepared to at most twice its length, and every section found lies inside the text, each split leaving less |
 | The launcher's search | any word of a pull request's title finds it |
 | Images | a picture of one color made smaller fits the size asked, is never larger than it was, and keeps its color; any address, redirect and login is judged without harm, and a redirect followed is a full address; any answer of GitHub gives a list of at most 200 signed addresses, each with a picture's id |
