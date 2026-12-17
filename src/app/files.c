@@ -442,9 +442,21 @@ void files_view(Page *p, RectF r, const char *dir, const char *rev, bool worktre
                 ui_tip(br, fmt("%.*s  %.*s", (int)MIN(b->commit.len, 8), b->commit.ptr,
                                STR_ARG(b->summary)));
         }
+        // Where the followed agent reads: a tint that fades, and a bar in the gutter.
+        f32 tint = 0;
+        const char *badge = "";
+        bool marked = agent_mark(p, CS(fv->path), i + 1, &tint, &badge);
+        if (marked) {
+            draw_rect(lr, color_alpha(T.purple, 0.22f * tint));
+            draw_rect((RectF){lr.x + px(4), lr.y, px(3), lh},
+                      color_alpha(T.purple, 0.4f + 0.6f * tint));
+        }
         const char *no = fmt("%u", i + 1);
         draw_text(F_MONO, CS(no), code_x - px(16) - text_w(F_MONO, CS(no)), y, T.faint);
         code_draw(CS(fv->path), fv->lines[i], NULL, 0, T.bg, code_x, y);
+        if (marked && badge[0])
+            agent_badge(badge, code_x + text_w(F_MONO, fv->lines[i]), y, lh,
+                        body.x + body.w - px(12));
         if (ui_click(lr)) {
             fv->line_cursor = i;
             fv->tree_focus = false;

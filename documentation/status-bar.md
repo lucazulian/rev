@@ -68,7 +68,8 @@ meter. With metrics on it shows the 95th percentile of *input to frame*: the tim
 a click or a scroll to the frame that shows its effect. It turns yellow above 16 ms and red
 above 50 ms. Before anything was measured, and with diagnostics alone, it reads "Telemetry".
 A warning sign and a number follow it when warnings or errors were logged since the panel was
-last opened.
+last opened. With diagnostics on, their place is kept while there are none, so the button is as
+wide with them as without and the meters beside it do not move.
 
 A click on the button, or View > Telemetry, opens the **telemetry panel** above the bar, in
 the same place as the performance panel; opening one closes the other. Escape or a click elsewhere closes it, and

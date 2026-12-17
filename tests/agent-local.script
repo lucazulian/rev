@@ -9,7 +9,7 @@ click 1040 844
 wait 2500
 wait idle
 shot $OUT/agent-local.bmp
-click 977 261
+click 977 291
 wait 300
 # the line under the pointer explained
 move 700 673
@@ -17,6 +17,19 @@ key x shift
 wait 2500
 wait idle
 shot $OUT/agent-explain.bmp
+# Follow, the sight among the buttons under the field, then a message that has the agent read
+# two lines of src/main.c: the Review goes there and marks them
+click 1252 844
+wait 200
+click 1100 796
+text follow me
+key enter
+wait 2500
+wait idle
+shot $OUT/agent-follow.bmp
+# a click in the page, beside the filters: following ends
+click 500 171
+wait 200
 # the panel's left edge dragged: wider, and remembered
 press 927 400
 move 800 400

@@ -270,6 +270,13 @@ static bool download(Arena *arena, Str url, Body *body) {
 
 static void load_done(void *arg);
 
+bool image_is_svg(Str data) {
+    Str head = str_sub(data, 0, MIN(data.len, 512));
+    while (head.len && (u8)head.ptr[0] <= ' ') head = str_sub(head, 1, head.len);
+    return str_starts_with(head, S("<svg")) ||
+           (str_starts_with(head, S("<?xml")) && str_find(head, S("<svg")) != STR_NPOS);
+}
+
 static void load_run(void *arg) {
     ImageJob *j = arg;
     if (!atomic_load(&g_quit)) {
@@ -290,6 +297,8 @@ static void load_run(void *arg) {
             if (!from_disk && os_make_dir(j->dir)) os_write_file(j->path, data);
             j->natural_w = w;
             j->natural_h = h;
+            // An SVG is drawn at twice its size, to stay sharp: its own size is half of that.
+            if (image_is_svg(data)) j->natural_w = MAX(w / 2, 1), j->natural_h = MAX(h / 2, 1);
             rgba = image_shrink(rgba, &w, &h, j->max_side);
             if (j->round) image_round(rgba, w, h);
             j->rgba = rgba;

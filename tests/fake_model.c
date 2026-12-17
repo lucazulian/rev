@@ -604,6 +604,17 @@ static void anthropic(int fd, const JsonValue *req, Str key, Str version) {
             text_block(&b, &index, failed ? "all refused" : "something was read");
             message_end(&b, "end_turn");
         }
+    } else if (has(said, "follow me")) {
+        // Reads two lines of the fixture's src/main.c, for the panel's Follow to go to.
+        message_start(&b);
+        if (turn == 0) {
+            tool_block(&b, &index, "toolu_follow", "read_file",
+                       "{\"path\": \"src/main.c\", \"first_line\": 4, \"line_count\": 2}");
+            message_end(&b, "tool_use");
+        } else {
+            text_block(&b, &index, failed ? "it could not be read" : "Lines 4 and 5 were read.");
+            message_end(&b, "end_turn");
+        }
     } else if (has(said, "bad json")) {
         message_start(&b);
         if (turn == 0) {

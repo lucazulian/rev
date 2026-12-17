@@ -72,20 +72,27 @@ offers **Open Settings**.
 ### Asking
 
 The field and its controls share one frame at the bottom of the panel: the text on top and,
-under it, a row of controls without frames of their own. Write in the field and press Enter:
-there is no button to send. Shift Enter starts a new line. While the agent works, **Stop**
-shows at the right of the row and gives up the answer; a message sent meanwhile waits and
-goes when the answer ends.
+under it, a row of controls without frames of their own, except Review PR and Explain. A
+control that opens a list (the agent, its mode, its model) ends with a chevron. The field says
+"Message the agent — Enter sends" while it is empty. Write in the field and press Enter,
+or click the round button at the end of the field's first line, an arrow pointing up. Shift
+Enter starts a new line. The button is dim while the field is empty. While the agent works,
+the same button is **Stop**, red with a square: it gives up the answer.
 
 | Control | Where | What it does |
 | --- | --- | --- |
 | The agent's name | Left | The list of agents |
-| Review | Left | Asks for a review of the changes: its comments come back as proposals. Not on an issue, nor while the agent works |
-| Explain | Left | Asks what the changes do and why, file by file. On an issue: a summary of it and of its discussion |
+| Review PR (Review changes in a local review), framed with a sparkle | Left | Asks for a review of the changes: its comments come back as proposals. Not on an issue, nor while the agent works. **Review with agent** in the `⋯` menu of the pull request (`M` `V`) opens the panel and asks the same |
+| Explain, framed with a speech bubble | Left | Asks what the changes do and why, file by file. On an issue: a summary of it and of its discussion |
+| Follow, a sight | Left, after the agent's switches | Follows the agent through the files it reads (see below). Lit while on. Not on an issue |
 | An external agent's switches and other choices | Left | See below |
 | An external agent's mode | Right | See below |
 | The model | Right | An external agent's: the list of its models. Rev Agent's: only shown, as the settings name it |
-| Stop | Right, while the agent works | Gives up the answer |
+| Send or Stop, round | In the field | Sends the message; while the agent works, gives up the answer |
+
+The two requests, Review PR and Explain, have a frame and an icon; the other controls have none.
+A control shown as an icon says its name and whether it is on under the pointer:
+"Follow the agent: on".
 
 The controls go onto more rows when the panel is too narrow for one.
 
@@ -105,10 +112,53 @@ folder with the pull request's files.
 | Control | What a click does |
 | --- | --- |
 | The mode, the model, "Name: value" | Opens the list of its values; click one to choose it. Escape or a click elsewhere closes the list |
-| A switch (an option whose two values are on and off) | Turns it on or off. Its name is lit while it is on |
+| A switch (an option whose two values are on and off) | Turns it on or off. Its name is lit while it is on. A switch whose id or name holds "fast" shows a bolt, one with "ultracode" a small tree of agents |
 
 What is listed is what the agent sends, so it differs from one agent to another, and an agent
 that offers nothing shows no control. If the agent refuses a change, Rev says so.
+
+### Changes marked in the conversation
+
+Turning Follow on or off, choosing another model of an external agent, or another value of one
+of its choices is marked where it happened, in the middle of the conversation between two
+thin rules: "Follow on", "Switched to Sonnet", "Effort: high". While nothing was said after
+it, **Undo** stands beside the mark: it puts the setting back and takes the mark away. Changing
+the same setting again before anything is said rewrites the mark, and going back to where it
+was removes it. Nothing is marked before the conversation has begun.
+
+### When things were said
+
+Each note of the conversation keeps when it began and when it last changed, and the panel
+says so:
+
+| Mark | Where | What it says |
+| --- | --- | --- |
+| The day | In the middle, between two rules, above the first note of each day | "Today", "Yesterday", "Monday 14 December", with the year when it is another |
+| A pause | The same, after half an hour or more without a word | "2 h 5 min later" |
+| The end of a turn | At the right, under the agent's last note before your next message | "14:33 · 41 s": when it ended and how long it took from your message |
+| A tool call | Under the pointer, on its line | When it began and, once it ended, how long it took |
+
+Under the pointer a day, a pause or the end of a turn says the whole date: "Wednesday 16
+December 2026, 14:32:05". The times are kept with the conversation. A conversation kept by an
+earlier version of Rev has none, and shows none.
+
+### Following the agent
+
+With **Follow** on, the page goes where the agent reads. When the agent reads a file, Rev
+brings Changes forward at that line when the diff has the file, or at the file's header when
+the line is not in a hunk. In a local review a file the diff does not have opens in **Files**
+at that line. The lines the agent read are tinted in purple, with a bar beside them, and the
+first carries a badge, "AGENT · reading". The tint fades in four seconds; while the agent is
+still at work the last place it read stays lightly tinted until it goes elsewhere.
+
+Following ends as soon as you act in the page: a click or the wheel outside the panel, or a
+key that does not go to the field of the panel. A message says so at the bottom of the
+window, and the conversation marks "Follow off". Click the sight again to follow once more.
+
+Rev Agent is followed through its `read_file` calls. An external agent is followed through
+the files it asks Rev to read, and through the places its tool calls name: a call of the kind
+"read" is shown as reading, "edit", "delete" or "move" as writing ("AGENT · writing"), any
+other as "AGENT · here". A path outside the folder the agent works in is never followed.
 
 ### The line of figures
 
@@ -139,6 +189,7 @@ the line, and also under that line in Changes, marked "Proposed by the agent".
 | Button | What it does |
 | --- | --- |
 | Accept | Pull request: adds the comment to your review as a draft. Local review: adds it to the comments of the review, as yours |
+| Edit | Puts its text in a field, in the card or, in Changes, under the comment: change it, then **Save** (Cmd Enter). **Cancel** or Escape leaves it as it was. The card then says "Edited", and Changes "Agent, edited by you". Accept, Copy and Discuss use your text from then on |
 | Discuss | Lets you answer: what you write goes to the agent, which answers in a few sentences and may write the comment again. The card then shows the new text, and "Rewritten" |
 | Dismiss | Hides it from Changes and folds its card. **Restore** brings it back |
 | Copy | Copies its text |
@@ -152,6 +203,10 @@ In Changes, Shift C on a proposal is Discuss. The field that opens under the com
 button to send either: Enter sends what you wrote to the agent, Shift Enter starts a new
 line, Escape or **Cancel** closes it. In the panel, clicking the file and line of a
 card opens Changes there.
+
+Your text is kept with the conversation and holds until the agent writes the proposal again:
+after Discuss, if it rewrites the comment, its new text replaces yours. The agent is not told
+of an edit until you discuss the proposal, which sends it the text as it now reads.
 
 A proposal for the overall text of the review shows **Use as summary** instead of Accept: the
 text becomes that of the Review dialog, where you can still change it before submitting. In a
@@ -236,5 +291,16 @@ The keys can be changed: `toggle-agent`, `explain-with-agent` and `ask-agent` in
 - Images cannot be sent, and the agent's answers are not streamed into Changes: a proposal
   shows there once its block is complete.
 - One conversation per pull request or local repository; there is no list of earlier ones.
+- Following goes to a place only while the page of the panel is the one shown, and only
+  while the panel is open. A pull request has no Files: a file its diff does not have is not
+  shown, only marked. Searches and listings of the agent are not followed, only reads and
+  the places a tool call names.
+- Following was checked with the scripted model only, on a local review: Changes at the line,
+  the tint and the badge in a picture, "Follow on" and "Follow off" in the file of the
+  conversation. Following an external agent, the Files of a local review, and the marks of
+  writing were not run in a test. The tint and its fade cannot be changed.
+- Undo of a changed model or choice of an external agent was not run in a test; the scripted
+  agent offers a model and a mode only.
+- The pictures an external agent shows in its answers are not drawn in the panel.
 - On an issue there is nothing to comment on a line of: a proposal made there can only be
   copied.

@@ -82,6 +82,8 @@ static void connect_done(void *arg) {
         if (!j->from_cli && !getenv("REV_TOKEN")) token_save();
         git_auth_env();
         g.next_poll_ns = 0;
+        // The person is known now: which of the items seen they reviewed.
+        history_start();
     } else {
         snprintf(g.connect_error, sizeof g.connect_error, "%s", j->error);
     }
@@ -135,6 +137,7 @@ static void item_apply(Item *it, ItemData *d, ItemKind kind) {
     copy_str(it->title, sizeof it->title, d->title);
     d->fetched = (i64)time(NULL);
     images_learn(d->signed_images, d->signed_image_count);
+    history_note(it);
 }
 
 static void item_job_done(void *arg) {

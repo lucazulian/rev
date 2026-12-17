@@ -19,13 +19,13 @@ Settings > About shows the folder in use.
 | `token` | The personal access token, when you pasted one. Readable by you only. Absent when Rev uses the GitHub CLI |
 | `inbox.json` | The items of the inbox: which are in it, marked later, when each was marked Done and at which commit |
 | `outbox.json` | What is waiting to be sent to GitHub. See [sync.md](sync.md) |
-| `cache/<owner>_<repo>_<number>.json` | A pull request or issue as GitHub last described it: the discussion, threads, checks |
+| `cache/<owner>_<repo>_<number>.json` | A pull request or issue as GitHub last described it: the discussion, threads, checks. The launcher reads them all to find a pull request seen before |
 | `images/` | The pictures of discussions and the avatars, as downloaded, one file each. See [pull-requests.md](pull-requests.md) |
 | `repos/<owner>/<repo>.git` | The copy of a repository: a bare clone. See [repositories.md](repositories.md) |
 | `review/<id>.json` | What you marked as reviewed, one file per pull request, per commit page, and per local worktree and branch |
 | `drafts/` | Draft review comments, one file per pull request |
 | `threads/<id>.json` | The comments of a local review, one file per worktree. Beside it, while an agent listens, `<id>.json.agent` |
-| `agent/<owner>--<repo>--<number>.json`, `agent/local-<id>.json` | The conversation with the agent beside a pull request or a local repository: what was said, which proposals were accepted or dismissed. See [agent.md](agent.md) |
+| `agent/<owner>--<repo>--<number>.json`, `agent/local-<id>.json` | The conversation with the agent beside a pull request or a local repository: what was said and when, the settings changed in it, which proposals were accepted or dismissed, and your own text for those you edited. See [agent.md](agent.md) |
 | `agent/work/<owner>/<repo>/<number>` | The files of a pull request, for an external agent: a worktree of the copy Rev keeps |
 | `programs/claude-agent-acp/<version>/` | Claude Agent as Rev downloaded it, the two newest versions; `rev.json` in it is the command to run. See [agent.md](agent.md) |
 | `diagnostics/` | Only while `telemetry.diagnostics` is on: the session's lock, and the crash and hang reports, the newest 20. See [status-bar.md](status-bar.md) |

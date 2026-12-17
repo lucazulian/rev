@@ -52,10 +52,16 @@ check "and its badge, written as <img>" grep -q '^GET /images/badge.png$' "$IMG"
 check "the avatar of its author" grep -q '^GET /grace.png$' "$IMG"
 check "and of a reviewer" grep -q '^GET /linus.png$' "$IMG"
 check "the picture attached to the private repository, from its signed address" grep -q '^GET /private-user-images/1/2-7387a75a-4193-4150-a2d1-1c29c493db1f.png?jwt=test&v=1$' "$IMG"
+check "a <picture> gave the image of the dark theme while it was dark, then the light one" sh -c "d=\$(grep -n '^GET /images/dark.png\$' '$IMG' | head -1 | cut -d: -f1); l=\$(grep -n '^GET /images/light.png\$' '$IMG' | head -1 | cut -d: -f1); test -n \"\$d\" && test -n \"\$l\" && test \"\$d\" -lt \"\$l\""
+check "a closed <details> was opened by its summary: the image inside it was asked for" grep -q '^GET /images/inside.png$' "$IMG"
+check "the bot's comment was drawn closed, then open" sh -c "test -s '$OUT/details-closed.bmp' && test -s '$OUT/details-open.bmp'"
 check "and never from the address only a browser may read" sh -c "! grep -q '^GET /user-attachments/' '$IMG'"
 check "the pictures are kept in the data folder" sh -c "[ \$(ls '$FIX/data/images' | wc -l) -ge 5 ]"
 check "and each was downloaded once" sh -c "[ \$(sort '$IMG' | uniq -d | wc -l) -eq 0 ]"
 check "the review was sent" grep -q 'POST /repos/acme/widgets/pulls/7/reviews' "$LOG"
+check "the launcher asked GitHub among the pull requests the person reviewed" grep -q 'GET /search/issues?q=widget+scaling+reviewed-by:tester' "$LOG"
+check "and among those they are involved in" grep -q 'GET /search/issues?q=widget+scaling+involves:tester' "$LOG"
+check "the launcher's results were drawn" picture launcher-search.bmp
 check "with its summary" grep -q '"body": "Looks good overall."' "$LOG"
 check "with the comment on src/main.c:4" grep -q '"path": "src/main.c", "line": 4, "side": "RIGHT", "body": "This needs a test."' "$LOG"
 check "as a comment, not an approval" grep -q '"event": "COMMENT"' "$LOG"
@@ -122,6 +128,10 @@ ALOG=$AFIX/requests.log
 TALK=$AFIX/data/agent/acme--widgets--7.json
 check "the panel was drawn" picture agent-review.bmp
 check "the review was asked of the model" grep -q '"text": "Review this pull request"' "$TALK"
+check "Review with agent, in the menu of the pull request, asked again" test "$(grep -c '"text": "Review this pull request"' "$TALK")" -eq 2
+check "a proposal edited in the panel keeps the person's text with the conversation" grep -q '"body": "Please cover the empty name too."' "$TALK"
+check "and the edited text is the draft accepted" sh -c "cat '$AFIX'/data/drafts/*.json | grep -q 'Please cover the empty name too.'"
+check "the edited proposal was drawn" picture agent-edited.bmp
 check "its proposals are kept with the conversation" grep -q 'rev-comment path=\\"docs/notes.md\\" line=\\"1\\"' "$TALK"
 check "the accepted proposal was sent with the review" grep -q '"path": "docs/notes.md", "line": 1, "side": "RIGHT", "body": "This line needs a test."' "$ALOG"
 check "what was said about the second went to the model" grep -q '"text": "On proposal 2: Ask for a test instead."' "$TALK"
@@ -136,6 +146,11 @@ check "a proposal accepted in a local review is a comment of the person" sh -c "
 check "a line was explained" sh -c "cat '$AFIX'/data/agent/local-*.json | grep -q '\"text\": \"Explain src/main.c:4\"'"
 check "and the answer shown" sh -c "cat '$AFIX'/data/agent/local-*.json | grep -q 'It adds a greeting'"
 check "the panel was made wider by its edge, and the width kept" grep -q '"agent_width": 600' "$AFIX/data/state.json"
+check "following the agent was marked in the conversation" sh -c "cat '$AFIX'/data/agent/local-*.json | grep -q '\"text\": \"Follow on\"'"
+check "and the agent read the lines it was followed to" sh -c "cat '$AFIX'/data/agent/local-*.json | grep -q 'Lines 4 and 5 were read.'"
+check "a click in the page stopped following" sh -c "cat '$AFIX'/data/agent/local-*.json | grep -q '\"text\": \"Follow off\"'"
+check "the notes say when they were said" sh -c "cat '$AFIX'/data/agent/local-*.json | grep -q '\"at\": [0-9]'"
+check "the followed lines were drawn" picture agent-follow.bmp
 # From the field of a comment, on a conversation and comments started again.
 rm -rf "$AFIX/data/agent" "$AFIX/data/threads" "$AFIX/data/state.json"
 "$HERE/run.sh" "$AFIX" "$(script agent-compose.script)" review "$AFIX/work" </dev/null >"$OUT/agent-compose.log" 2>&1

@@ -2092,6 +2092,62 @@ TEST(agent_accepted_proposal_is_a_draft_of_the_review) {
     draft_remove(it, drafts_of(it)->items[drafts_of(it)->len - 1].id);
 }
 
+// The person's text for a proposal is the one accepted, is kept with the conversation, and
+// gives way when the agent writes the proposal again.
+TEST(agent_edited_proposal_is_what_is_accepted) {
+    app_begin();
+    os_make_dir(store_path("agent"));
+    Str talk =
+        S("{\"agent\": \"Rev Agent\", \"notes\": ["
+          "{\"kind\": 0, \"text\": \"Review this pull request\"},"
+          "{\"kind\": 1, \"text\": \"<rev-comment path=\\\"src/a.c\\\" line=\\\"4\\\">"
+          "Needs a test.</rev-comment><rev-comment path=\\\"src/a.c\\\" "
+          "line=\\\"8\\\">Two.</rev-comment>\"},"
+          "{\"kind\": 1, \"text\": \"<rev-comment id=\\\"2\\\">Two, again.</rev-comment>\"}],"
+          "\"marks\": [{\"id\": 2, \"state\": 0, \"body\": \"Mine, of the first.\", "
+          "\"rev\": 0}, {\"id\": 1, \"state\": 0, \"body\": 7}]}");
+    CHECK(os_write_file(store_path("agent/acme--gadgets--35.json"), talk));
+    Item *it = item_get("acme", "gadgets", 35, IT_PULL);
+    Page *p = page_new(PG_ITEM);
+    snprintf(p->owner, sizeof p->owner, "acme");
+    snprintf(p->repo, sizeof p->repo, "gadgets");
+    p->number = 35;
+    agent_toggle(p);
+    AgentProposal *list;
+    CHECK_EQ(agent_proposals(p, &list), 2);
+    // Written again by the agent after the person's edit: the agent's text shows.
+    CHECK_STR(list[1].body, S("Two, again."));
+    CHECK(!list[1].edited);
+    CHECK(!list[0].edited); // a body that is not text is no edit
+    agent_edit(p, 1, S("  Please add a test for the loop.\n"));
+    agent_edit(p, 2, S("   ")); // nothing: left as it was
+    agent_edit(p, 9, S("x"));   // names nothing
+    CHECK_EQ(agent_proposals(p, &list), 2);
+    CHECK(list[0].edited);
+    CHECK_STR(list[0].body, S("Please add a test for the loop."));
+    CHECK_STR(list[1].body, S("Two, again."));
+    CHECK_EQ(list[0].state, AP_OPEN);
+    usize before = drafts_of(it)->len;
+    agent_accept(p, 1);
+    Drafts *drafts = drafts_of(it);
+    CHECK_EQ(drafts->len, before + 1);
+    if (drafts->len)
+        CHECK_STR(CS(drafts->items[drafts->len - 1].body), S("Please add a test for the loop."));
+    page_free(p);
+    // Another page of the same pull request finds the edit, and its state, again.
+    p = page_new(PG_ITEM);
+    snprintf(p->owner, sizeof p->owner, "acme");
+    snprintf(p->repo, sizeof p->repo, "gadgets");
+    p->number = 35;
+    agent_toggle(p);
+    CHECK_EQ(agent_proposals(p, &list), 2);
+    CHECK(list[0].edited);
+    CHECK_STR(list[0].body, S("Please add a test for the loop."));
+    CHECK_EQ(list[0].state, AP_ACCEPTED);
+    page_free(p);
+    draft_remove(it, drafts_of(it)->items[drafts_of(it)->len - 1].id);
+}
+
 // What is said about a proposal, by the person and back by the agent, belongs to the
 // proposal: it is what shows under its comment.
 TEST(agent_discussion_of_a_proposal_stays_with_it) {
@@ -2428,4 +2484,241 @@ PROP(gh_prop_any_answer_gives_signed_images_without_harm, 300) {
         PROP_CHECK(str_find(v->items[i]->string, S("jwt=")) != STR_NPOS);
         PROP_CHECK(image_asset_id(v->items[i]->string).len == 36);
     }
+}
+
+// --- the history the launcher searches ---------------------------------------------------------
+
+static HistoryHit hit_of(const char *title, const char *author, const char *branch, u32 number) {
+    HistoryHit h = {.number = number, .kind = IT_PULL};
+    snprintf(h.owner, sizeof h.owner, "acme");
+    snprintf(h.repo, sizeof h.repo, "widgets");
+    snprintf(h.title, sizeof h.title, "%s", title);
+    snprintf(h.author, sizeof h.author, "%s", author);
+    snprintf(h.branch, sizeof h.branch, "%s", branch);
+    snprintf(h.labels, sizeof h.labels, "enhancement");
+    return h;
+}
+
+TEST(history_match_takes_every_word_from_anywhere) {
+    HistoryHit h = hit_of("Own the widget's name and add scaling", "grace", "feature/scale", 7);
+    i32 s, t;
+    CHECK(history_match(&h, S("scaling"), &s));
+    CHECK(history_match(&h, S("SCALING widget"), &s));
+    CHECK(history_match(&h, S("grace"), &s));
+    CHECK(history_match(&h, S("@grace scal"), &s));
+    CHECK(history_match(&h, S("feature/scale"), &s));
+    CHECK(history_match(&h, S("enhancement"), &s));
+    CHECK(history_match(&h, S("acme/widgets"), &s));
+    CHECK(history_match(&h, S("#7"), &s));
+    CHECK(history_match(&h, S("7"), &s));
+    // Every word has to be found: one that is nowhere leaves the item out.
+    CHECK(!history_match(&h, S("scaling linus"), &s));
+    CHECK(!history_match(&h, S("#8"), &s));
+    CHECK(!history_match(&h, S("@race"), &s));
+    CHECK(!history_match(&h, S(""), &s));
+    CHECK(!history_match(&h, S("   "), &s));
+    // The start of a word of the title counts more than its middle, the number most.
+    CHECK(history_match(&h, S("scal"), &s) && history_match(&h, S("caling"), &t) && s > t);
+    CHECK(history_match(&h, S("#7"), &s) && history_match(&h, S("grace"), &t) && s > t);
+    // Letters of the title in order, as the launcher matches the rest.
+    CHECK(history_match(&h, S("wdgtnm"), &s));
+    CHECK(s < 1000);
+}
+
+PROP(history_prop_any_word_of_the_title_finds_it, 300) {
+    char title[120];
+    Str t = prop_utf8(p, 100);
+    copy_str(title, sizeof title, t);
+    HistoryHit h = hit_of(title, "ada", "main", prop_u32(p, 99999) + 1);
+    Str q = prop_utf8(p, 30);
+    i32 s;
+    history_match(&h, q, &s); // anything is read without harm
+    // A piece of the title without spaces is found.
+    Str all = CS(h.title);
+    if (all.len) {
+        usize a = prop_u32(p, (u32)all.len - 1), b = a + 1 + prop_u32(p, (u32)(all.len - a - 1));
+        Str piece = str_sub(all, a, b);
+        bool plain = utf8_valid_prefix(piece) == piece.len;
+        // A word: no blank in it, nor a # or an @ that would make it a number or an author.
+        for (usize i = 0; i < piece.len; i++)
+            plain &= (u8)piece.ptr[i] > ' ' && piece.ptr[i] != '#' && piece.ptr[i] != '@';
+        if (plain) PROP_CHECK(history_match(&h, piece, &s));
+    }
+}
+
+static void history_wait(void) {
+    u64 start = os_now_ns();
+    while (history_searching() && os_now_ns() - start < 10000000000ull) {
+        pool_run_main(g.pool);
+        usleep(1000);
+    }
+}
+
+TEST(history_reads_the_items_kept_in_the_cache) {
+    app_begin();
+    if (!g.pool) g.pool = pool_new(1);
+    snprintf(g.login, sizeof g.login, "tester");
+    os_make_dir(store_path("cache"));
+    os_write_file(store_path("cache/acme_widgets_7.json"),
+                  S("{\"issue\":{\"number\":7,\"title\":\"Add scaling to the widget\",\"state\":"
+                    "\"closed\",\"user\":{\"login\":\"grace\"},\"html_url\":"
+                    "\"https://github.com/acme/widgets/pull/7\",\"updated_at\":"
+                    "\"2026-11-02T10:00:00Z\"},\"pull\":{\"merged\":true,\"head\":{\"ref\":"
+                    "\"feature/scale\"},\"base\":{\"ref\":\"main\"}},\"reviews\":[[{\"id\":1,"
+                    "\"user\":{\"login\":\"Tester\"},\"state\":\"APPROVED\",\"submitted_at\":"
+                    "\"2026-11-01T10:00:00Z\",\"body\":\"ok\"}]]}"));
+    os_write_file(store_path("cache/my_org_tools_3.json"),
+                  S("{\"issue\":{\"number\":3,\"title\":\"Crash on start\",\"state\":\"open\","
+                    "\"user\":{\"login\":\"linus\"},\"html_url\":"
+                    "\"https://ghe.example.com/my_org/tools/issues/3\"}}"));
+    os_write_file(store_path("cache/broken.json"), S("{\"issue\": [1"));
+    history_clear();
+    history_start();
+    history_wait();
+    HistoryHit hits[8];
+    u32 n = history_search(S("scaling"), hits, 8);
+    CHECK_EQ(n, 1);
+    if (n) {
+        CHECK_STR(CS(hits[0].owner), S("acme"));
+        CHECK_EQ(hits[0].number, 7);
+        CHECK_EQ(hits[0].state, ST_MERGED);
+        CHECK(hits[0].reviewed); // the person's review, whatever the case of the login
+        CHECK(!hits[0].remote);
+    }
+    // The cache's name could be read two ways; the item's link says which.
+    n = history_search(S("crash"), hits, 8);
+    CHECK_EQ(n, 1);
+    if (n) {
+        CHECK_STR(CS(hits[0].owner), S("my_org"));
+        CHECK_STR(CS(hits[0].repo), S("tools"));
+        CHECK_EQ(hits[0].kind, IT_ISSUE);
+        CHECK(!hits[0].reviewed);
+    }
+    CHECK_EQ(history_search(S("feature/scale"), hits, 8), 1);
+    CHECK_EQ(history_search(S("nothing like it"), hits, 8), 0);
+    CHECK(history_find("acme", "widgets", 7) != NULL);
+    history_clear();
+    g.login[0] = 0;
+}
+
+TEST(gh_parse_ref_reads_links_of_any_github) {
+    char owner[64], repo[104];
+    u32 number;
+    bool is_issue, typed;
+    CHECK(gh_parse_ref(S("https://github.com/acme/widgets/pull/7/files#diff-1"), owner,
+                       sizeof owner, repo, sizeof repo, &number, &is_issue, &typed));
+    CHECK_STR(CS(owner), S("acme"));
+    CHECK_EQ(number, 7);
+    CHECK(gh_parse_ref(S("https://www.github.com/acme/widgets/issues/3?x=1"), owner, sizeof owner,
+                       repo, sizeof repo, &number, &is_issue, &typed));
+    CHECK_EQ(number, 3);
+    CHECK(is_issue);
+    // An installation of one's own: for a pull request or an issue only.
+    CHECK(gh_parse_ref(S("https://ghe.example.com/my-org/tools/pull/12"), owner, sizeof owner, repo,
+                       sizeof repo, &number, &is_issue, &typed));
+    CHECK_STR(CS(owner), S("my-org"));
+    CHECK_STR(CS(repo), S("tools"));
+    CHECK_EQ(number, 12);
+    CHECK(!gh_parse_ref(S("https://example.com/a/b"), owner, sizeof owner, repo, sizeof repo,
+                        &number, &is_issue, &typed));
+    CHECK(!gh_parse_ref(S("https://example.com"), owner, sizeof owner, repo, sizeof repo, &number,
+                        &is_issue, &typed));
+    CHECK(!gh_parse_ref(S("https://example.com/a/b/pull/x"), owner, sizeof owner, repo, sizeof repo,
+                        &number, &is_issue, &typed));
+}
+
+// The HTML of a comment as the Markdown reader knows it: emphasis, the picture of the theme,
+// and nothing of the layout of a <details>.
+TEST(md_prepare_reads_the_html_of_comments) {
+    app_begin();
+    CHECK_STR(md_prepare(g.frame, S("<summary><strong>Walkthrough</strong></summary>"), true),
+              S("<summary>**Walkthrough**</summary>"));
+    CHECK_STR(md_prepare(g.frame, S("a <B>b</B> <em>c</em>"), false), S("a **b** *c*"));
+    // Not in code.
+    CHECK_STR(md_prepare(g.frame, S("`<b>x</b>`"), false), S("`<b>x</b>`"));
+    CHECK_STR(md_prepare(g.frame, S("```\n<b>\n<dd>\n```"), false), S("```\n<b>\n<dd>\n```"));
+    Str pic =
+        S("<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://x/d.svg\">"
+          "<img src=\"https://x/l.svg\" width=\"300\" alt=\"Score\"></picture> after");
+    CHECK_STR(md_prepare(g.frame, pic, true),
+              S("<img src=\"https://x/d.svg\" width=\"300\" alt=\"Score\"> after"));
+    CHECK_STR(md_prepare(g.frame, pic, false),
+              S("<img src=\"https://x/l.svg\" width=\"300\" alt=\"Score\"> after"));
+    // A picture without a dark source, or never closed.
+    CHECK_STR(md_prepare(g.frame, S("<picture><img src=\"a\"></picture>"), true),
+              S("<img src=\"a\">"));
+    CHECK_STR(md_prepare(g.frame, S("<picture><img src=\"a\">"), true),
+              S("<picture><img src=\"a\">"));
+    CHECK_STR(md_prepare(g.frame, S("<dl>\n<dd>\n<br>\n\ntext\n<br>\n</dd>\n</dl>"), false),
+              S("\ntext\n<br>\n"));
+}
+
+TEST(md_details_finds_the_summary_and_what_it_holds) {
+    app_begin();
+    Str before, summary, body, after;
+    CHECK(!md_details(S("no details here"), &before, &summary, &body, &after));
+    CHECK(!md_details(S("```\n<details>\n```"), &before, &summary, &body, &after));
+    Str text = S("Intro\n<details>\n<summary>**Walk**</summary>\nInside\n<details>\n"
+                 "<summary>Deep</summary>\nx\n</details>\nStill inside\n</details>\nAfter");
+    CHECK(md_details(text, &before, &summary, &body, &after));
+    CHECK_STR(str_trim(before), S("Intro"));
+    CHECK_STR(summary, S("**Walk**"));
+    CHECK(str_find(body, S("Still inside")) != STR_NPOS);
+    CHECK(str_find(body, S("<summary>Deep</summary>")) != STR_NPOS);
+    CHECK_STR(str_trim(after), S("After"));
+    // Without a summary, or never closed: it holds the rest.
+    CHECK(md_details(S("<details>\nAll of it"), &before, &summary, &body, &after));
+    CHECK_STR(summary, S("Details"));
+    CHECK_STR(str_trim(body), S("All of it"));
+    CHECK_EQ(after.len, 0);
+}
+
+PROP(md_prop_any_comment_is_prepared_and_split_without_harm, 400) {
+    app_begin();
+    static const char *const parts[] = {"<details>",
+                                        "</details>",
+                                        "<summary>",
+                                        "</summary>",
+                                        "<picture>",
+                                        "</picture>",
+                                        "<source media=dark srcset=",
+                                        "<img src=",
+                                        "<strong>",
+                                        "</b>",
+                                        "```",
+                                        "`",
+                                        "<dd>",
+                                        "\n",
+                                        "text ",
+                                        ">",
+                                        "<",
+                                        "\""};
+    ByteBuf b = {0};
+    u32 n = prop_u32(p, 40);
+    for (u32 i = 0; i < n; i++) {
+        const char *part = parts[prop_u32(p, ARRAY_LEN(parts) - 1)];
+        array_append(&b, (const u8 *)part, strlen(part));
+    }
+    Str text = str_dup(g.frame, (Str){(const char *)b.items, b.len});
+    array_free(&b);
+    Str prepared = md_prepare(g.frame, text, prop_bool(p));
+    // A <picture> becomes one <img>, whose source may be the longer dark one: never past twice.
+    PROP_CHECK(prepared.len <= 2 * text.len + 64);
+    Str rest = prepared;
+    for (int depth = 0; depth < 50; depth++) {
+        Str before, summary, body, after;
+        if (!md_details(rest, &before, &summary, &body, &after)) break;
+        PROP_CHECK(before.ptr >= rest.ptr && before.ptr + before.len <= rest.ptr + rest.len);
+        PROP_CHECK(body.ptr >= rest.ptr && body.ptr + body.len <= rest.ptr + rest.len);
+        PROP_CHECK(after.len < rest.len);
+        rest = after;
+    }
+}
+
+TEST(image_is_svg_knows_an_svg_by_its_start) {
+    CHECK(image_is_svg(S("<svg width=\"16\" height=\"16\"></svg>")));
+    CHECK(image_is_svg(S("\n  <?xml version=\"1.0\"?>\n<svg></svg>")));
+    CHECK(!image_is_svg(S("\x89PNG\r\n")));
+    CHECK(!image_is_svg(S("<?xml version=\"1.0\"?><html></html>")));
+    CHECK(!image_is_svg(S("")));
 }

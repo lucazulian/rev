@@ -9,12 +9,18 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <strings.h>
 #include <time.h>
 
 Theme T;
 
 // rev-dark and rev-light. The dark one has the colors of One Dark; the tints of a diff's
 // lines are the theme's green and red laid thinly over its background.
+bool theme_dark(void) {
+    return T.bg.r + T.bg.g + T.bg.b < 1.5f;
+}
+
 void theme_set(bool dark) {
     if (dark) {
         T = (Theme){
@@ -263,6 +269,14 @@ static const char *const k_icons[IC_COUNT] = {
     [IC_AGENT] = SVG(P("M12 3L14 10L21 12L14 14L12 21L10 14L3 12L10 10Z")),
     [IC_REFRESH] = SVG(P("M19 12A7 7 0 1 1 16.9 7") P("M17.5 3V7.5H13")),
     [IC_PENCIL] = SVG(P("M5 19L6 15L16 5L19 8L9 18Z")),
+    [IC_FOLLOW] = SVG(DOT(12, 12, 6.5) DOT(12, 12, 1.5) P("M12 2.5V5.5") P("M12 18.5V21.5")
+                          P("M2.5 12H5.5") P("M18.5 12H21.5")),
+    [IC_AGENTS] = SVG(DOT(12, 5.2, 2.2) DOT(5, 18.8, 2.2) DOT(12, 18.8, 2.2) DOT(19, 18.8, 2.2)
+                          P("M12 7.4V16.6") P("M5 16.6V12H19V16.6")),
+    [IC_BOLT] = SVG(P("M13.5 3L4.5 13.5H11.5L10.5 21L19.5 10.5H12.5Z")),
+    [IC_COPY] = SVG(P("M8.5 8.5H19.5V19.5H8.5Z") P("M15.5 8.5V4.5H4.5V15.5H8.5")),
+    [IC_SEND] = SVG(P("M12 19V5.5") P("M6 11.5L12 5.5L18 11.5")),
+    [IC_STOP] = SVG("<path d=\"M7 7H17V17H7Z\" fill=\"currentColor\"/>"),
 };
 
 typedef struct IconSlot {
@@ -1229,9 +1243,11 @@ static void wrap_run(Wrap *wr, int font, u32 style, Str s, Color c, bool code, S
                             style);
             if (href.len) {
                 RectF r = {wr->x, wr->y, aw, wr->lh};
+                // Under the spaces too, but for those that end the link.
                 if (g.painting)
-                    draw_rect((RectF){wr->x, wr->y + wr->lh - px(3), ww, MAX(1, px(1))},
-                              color_alpha(c, 0.5f));
+                    draw_rect(
+                        (RectF){wr->x, wr->y + wr->lh - px(3), q < s.len ? aw : ww, MAX(1, px(1))},
+                        color_alpha(c, 0.5f));
                 if (ui_click(r)) open_url(str_cstr(g.frame, href));
             }
         }
@@ -1323,7 +1339,34 @@ void md_cache_clear(void) {
     memset(g_heights, 0, sizeof g_heights);
 }
 
-f32 md_draw(Str text, f32 x, f32 y, f32 w) {
+// The code of a block copied last, and when: its button says Copied for a moment.
+static u64 g_code_copied, g_code_copied_ns;
+
+// Copy, at the top right of a block of code while the pointer is over it.
+static void code_copy_button(RectF block, Str code) {
+    if (!ui_hover(block) || !code.len) return;
+    u64 key = str_hash(code) | 1;
+    bool copied = g_code_copied == key && g.now_ns < g_code_copied_ns + 2000000000ull;
+    Str label = copied ? S("Copied") : S("Copy");
+    f32 lh = fm(F_SMALL).line_height, isz = px(12);
+    RectF b = {0, block.y + px(4), text_w(F_SMALL, label) + isz + px(18), lh + px(6)};
+    b.x = block.x + block.w - b.w - px(4);
+    bool hot = ui_hover(b);
+    draw_box(b, hot ? T.hover : T.raised, px(4), px(1), T.border);
+    Color c = copied ? T.green : hot ? T.text : T.dim;
+    draw_icon(copied ? IC_CHECK : IC_COPY, b.x + px(6), b.y + roundf((b.h - isz) * 0.5f), isz, c);
+    draw_text(F_SMALL, label, b.x + px(12) + isz, b.y + px(3), c);
+    if (ui_click(b)) {
+        // A block ends with the line break of its last line, which is not part of the code.
+        if (code.len && code.ptr[code.len - 1] == '\n') code.len--;
+        clipboard_set(code);
+        g_code_copied = key;
+        g_code_copied_ns = g.now_ns;
+        g.dirty = true;
+    }
+}
+
+static f32 md_flat(Str text, f32 x, f32 y, f32 w) {
     if (!text.len) return 0;
     w = MAX(w, px(60));
     u64 key = (str_hash(text) ^ hash_u64((u64)(w * 8))) | 1;
@@ -1393,6 +1436,7 @@ f32 md_draw(Str text, f32 x, f32 y, f32 w) {
                 i = e + 1;
             }
             clip_pop();
+            code_copy_button((RectF){bx, cy, bw, bh}, bl->code);
             cy += bh;
             break;
         }
@@ -1424,6 +1468,239 @@ f32 md_draw(Str text, f32 x, f32 y, f32 w) {
     slot->key = key;
     slot->h = cy - y;
     return cy - y;
+}
+
+// --- the HTML of comments, and <details> -------------------------------------------------------
+
+static bool starts_nocase(Str s, const char *word) {
+    usize n = strlen(word);
+    return s.len >= n && !strncasecmp(s.ptr, word, n);
+}
+
+// The value of an attribute in a tag, or "".
+static Str tag_attr(Str tag, const char *name) {
+    usize n = strlen(name);
+    for (usize i = 1; i + n + 1 < tag.len; i++) {
+        if (strncasecmp(tag.ptr + i, name, n) || tag.ptr[i + n] != '=' ||
+            (tag.ptr[i - 1] != ' ' && tag.ptr[i - 1] != '\n' && tag.ptr[i - 1] != '\t'))
+            continue;
+        usize a = i + n + 1;
+        char q = a < tag.len ? tag.ptr[a] : 0;
+        bool quoted = q == '"' || q == '\'';
+        usize b = a += quoted;
+        while (b < tag.len && (quoted ? tag.ptr[b] != q : tag.ptr[b] != ' ' && tag.ptr[b] != '>'))
+            b++;
+        return str_sub(tag, a, b);
+    }
+    return S("");
+}
+
+// A <picture> at the start of s, made into one <img> for the theme; returns how much of s it
+// took, 0 when it is not one.
+static usize picture(ByteBuf *out, Str s, bool dark) {
+    usize end = str_find(s, S("</picture>"));
+    if (end == STR_NPOS || end > 4000) return 0;
+    Str inner = str_sub(s, 0, end);
+    Str dark_src = S("");
+    for (usize i = 0; i < inner.len; i++) {
+        if (inner.ptr[i] != '<') continue;
+        usize close = i;
+        while (close < inner.len && inner.ptr[close] != '>') close++;
+        Str tag = str_sub(inner, i, close);
+        if (starts_nocase(str_sub(tag, 1, tag.len), "source") &&
+            str_find(tag_attr(tag, "media"), S("dark")) != STR_NPOS) {
+            dark_src = tag_attr(tag, "srcset");
+            usize space = str_find_char(dark_src, ' ');
+            if (space != STR_NPOS) dark_src = str_sub(dark_src, 0, space);
+        }
+        if (starts_nocase(str_sub(tag, 1, tag.len), "img")) {
+            Str src = tag_attr(tag, "src");
+            if (dark && dark_src.len && src.len) {
+                // The same <img>, with the source of the dark theme.
+                usize at = (usize)(src.ptr - tag.ptr);
+                array_append(out, (const u8 *)tag.ptr, at);
+                array_append(out, (const u8 *)dark_src.ptr, dark_src.len);
+                array_append(out, (const u8 *)tag.ptr + at + src.len, tag.len - at - src.len);
+                array_push(out, '>');
+            } else {
+                array_append(out, (const u8 *)tag.ptr, tag.len);
+                array_push(out, '>');
+            }
+            break;
+        }
+        i = close;
+    }
+    return end + strlen("</picture>");
+}
+
+Str md_prepare(Arena *arena, Str text, bool dark) {
+    static const struct {
+        const char *tag, *md;
+    } k_emphasis[] = {{"<strong>", "**"}, {"</strong>", "**"}, {"<b>", "**"}, {"</b>", "**"},
+                      {"<em>", "*"},      {"</em>", "*"},      {"<i>", "*"},  {"</i>", "*"}};
+    ByteBuf out = {0};
+    bool fence = false, after_dd = false;
+    usize i = 0;
+    while (i < text.len) {
+        usize e = i;
+        while (e < text.len && text.ptr[e] != '\n') e++;
+        Str line = str_sub(text, i, e), bare = str_trim(line);
+        bool last = e >= text.len;
+        if (str_starts_with(bare, S("```")) || str_starts_with(bare, S("~~~"))) fence = !fence;
+        // What only lays a <details> out: GitHub shows nothing for it.
+        bool layout =
+            !fence && (str_eq(bare, S("<dl>")) || str_eq(bare, S("</dl>")) ||
+                       str_eq(bare, S("<dd>")) || str_eq(bare, S("</dd>")) ||
+                       (after_dd && (str_eq(bare, S("<br>")) || str_eq(bare, S("<br/>")))));
+        after_dd = !fence && str_eq(bare, S("<dd>"));
+        if (!layout) {
+            bool code = false;
+            for (usize k = 0; k < line.len; k++) {
+                char c = line.ptr[k];
+                if (c == '`') code = !code;
+                if (!fence && !code && c == '<') {
+                    Str rest = str_sub(line, k, line.len);
+                    if (starts_nocase(rest, "<picture")) {
+                        usize took = picture(&out, str_sub(text, i + k, text.len), dark);
+                        if (took && i + k + took <= e) {
+                            k += took - 1;
+                            continue;
+                        }
+                    }
+                    bool done = false;
+                    for (usize t = 0; t < ARRAY_LEN(k_emphasis) && !done; t++)
+                        if (starts_nocase(rest, k_emphasis[t].tag)) {
+                            array_append(&out, (const u8 *)k_emphasis[t].md,
+                                         strlen(k_emphasis[t].md));
+                            k += strlen(k_emphasis[t].tag) - 1;
+                            done = true;
+                        }
+                    if (done) continue;
+                }
+                array_push(&out, (u8)c);
+            }
+        }
+        if (!last && !layout) array_push(&out, '\n');
+        i = e + 1;
+    }
+    Str r = str_dup(arena, (Str){(const char *)out.items, out.len});
+    array_free(&out);
+    return r;
+}
+
+// Where the tag `word` starts a line (after spaces) at or after `from`, outside fenced code;
+// STR_NPOS when nowhere.
+static usize line_tag(Str text, usize from, const char *word) {
+    bool fence = false;
+    usize i = 0;
+    while (i < text.len) {
+        usize e = i;
+        while (e < text.len && text.ptr[e] != '\n') e++;
+        Str bare = str_trim(str_sub(text, i, e));
+        if (str_starts_with(bare, S("```")) || str_starts_with(bare, S("~~~"))) fence = !fence;
+        usize lead = (usize)(bare.ptr - text.ptr);
+        if (!fence && bare.len && lead >= from && starts_nocase(bare, word)) return lead;
+        i = e + 1;
+    }
+    return STR_NPOS;
+}
+
+bool md_details(Str text, Str *before, Str *summary, Str *body, Str *after) {
+    usize open = line_tag(text, 0, "<details");
+    if (open == STR_NPOS) return false;
+    usize open_end = open;
+    while (open_end < text.len && text.ptr[open_end] != '>') open_end++;
+    if (open_end >= text.len) return false;
+    *before = str_sub(text, 0, open);
+    Str rest = str_sub(text, open_end + 1, text.len);
+    // Its summary: the first <summary> before anything else of note, else none.
+    *summary = S("Details");
+    usize s0 = str_find(rest, S("<summary"));
+    usize start = 0;
+    if (s0 != STR_NPOS && !str_trim(str_sub(rest, 0, s0)).len) {
+        usize s1 = s0;
+        while (s1 < rest.len && rest.ptr[s1] != '>') s1++;
+        usize s2 = str_find(str_sub(rest, s1, rest.len), S("</summary>"));
+        if (s1 < rest.len && s2 != STR_NPOS) {
+            *summary = str_trim(str_sub(rest, s1 + 1, s1 + s2));
+            start = s1 + s2 + strlen("</summary>");
+        }
+    }
+    // What it holds, to the </details> that closes it: those inside it are its own.
+    Str inner = str_sub(rest, start, rest.len);
+    u32 depth = 1;
+    usize at = 0;
+    while (depth) {
+        usize next_open = line_tag(inner, at, "<details");
+        usize next_close = str_find(str_sub(inner, at, inner.len), S("</details>"));
+        if (next_close == STR_NPOS) {
+            at = inner.len; // never closed: it holds the rest
+            break;
+        }
+        next_close += at;
+        if (next_open != STR_NPOS && next_open < next_close) {
+            depth++, at = next_open + 1;
+        } else {
+            depth--, at = next_close + (depth ? strlen("</details>") : 0);
+        }
+    }
+    *body = str_sub(inner, 0, at);
+    usize tail = MIN(at + strlen("</details>"), inner.len);
+    *after = at < inner.len ? str_sub(inner, tail, inner.len) : S("");
+    return true;
+}
+
+// The <details> that were opened, by their text: GitHub shows them closed.
+static u64 g_details_open[128];
+
+static bool details_open(u64 key) {
+    for (u32 i = 0; i < ARRAY_LEN(g_details_open); i++)
+        if (g_details_open[i] == key) return true;
+    return false;
+}
+
+static void details_toggle(u64 key) {
+    for (u32 i = 0; i < ARRAY_LEN(g_details_open); i++)
+        if (g_details_open[i] == key) {
+            g_details_open[i] = 0;
+            return;
+        }
+    // The oldest opened is forgotten first.
+    memmove(g_details_open + 1, g_details_open, sizeof g_details_open - sizeof g_details_open[0]);
+    g_details_open[0] = key;
+}
+
+static f32 md_parts(Str text, f32 x, f32 y, f32 w, u32 depth) {
+    Str before, summary, body, after;
+    if (depth >= 8 || !md_details(text, &before, &summary, &body, &after))
+        return md_flat(text, x, y, w);
+    f32 cy = y;
+    if (str_trim(before).len) cy += md_flat(before, x, cy, w) + px(8);
+    u64 key = (str_hash(summary) * 31 ^ str_hash(body)) | 1;
+    bool open = details_open(key);
+    // The summary, with a chevron that says whether it is open, lit under the pointer; a click
+    // opens or closes it.
+    f32 isz = px(12), lh = fm(F_UI).line_height;
+    f32 sh = md_flat(summary, x + px(18), cy, w - px(18));
+    sh = MAX(sh, lh);
+    RectF row = {x - px(4), cy - px(2), w + px(4), sh + px(4)};
+    bool hot = ui_hover(row);
+    draw_icon(open ? IC_CHEV_DOWN : IC_CHEV_RIGHT, x, cy + roundf((lh + px(3) - isz) * 0.5f), isz,
+              hot ? T.text : T.dim);
+    if (ui_click(row)) {
+        details_toggle(key);
+        md_cache_clear();
+        g.dirty = true;
+    }
+    cy += sh;
+    if (open && str_trim(body).len) cy += px(8) + md_parts(body, x, cy, w, depth + 1);
+    if (str_trim(after).len) cy += px(8) + md_parts(after, x, cy, w, depth + 1);
+    return cy - y;
+}
+
+f32 md_draw(Str text, f32 x, f32 y, f32 w) {
+    if (!text.len) return 0;
+    return md_parts(md_prepare(g.frame, text, theme_dark()), x, y, w, 0);
 }
 
 static struct {

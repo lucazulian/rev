@@ -117,6 +117,7 @@ f32 thread_draw(const ThreadView *tv, f32 x, f32 y, f32 w, int *action) {
     }
     if (tv->proposal) {
         if (ui_button(&bx, cy, "Accept", 0, 0, BTN_PRIMARY)) *action = TA_ACCEPT;
+        if (ui_button(&bx, cy, "Edit", 0, 0, BTN_GHOST)) *action = TA_EDIT;
         if (ui_button(&bx, cy, "Discuss", tv->target ? 'c' : 0, MOD_SHIFT, BTN_GHOST))
             *action = TA_DISCUSS;
         if (ui_button(&bx, cy, "Dismiss", 0, 0, BTN_GHOST)) *action = TA_DISMISS;
@@ -1144,7 +1145,12 @@ void item_menu(void) {
         overlay_close();
         return;
     }
-    u32 rows = 4;
+    // On the pull request's own page: its review asked of the agent, in the panel.
+    Page *here = page_cur();
+    bool reviewable = it->kind == IT_PULL && here && here->kind == PG_ITEM &&
+                      here->number == it->number && !strcmp(here->owner, it->owner) &&
+                      !strcmp(here->repo, it->repo);
+    u32 rows = 4 + reviewable;
     RectF r = {g.menu_x, g.menu_y, px(230), px(30) * (f32)rows + px(10)};
     if (!menu_begin(r)) return;
     f32 y = r.y + px(5);
@@ -1173,6 +1179,11 @@ void item_menu(void) {
             overlay_close();
             return;
         }
+    }
+    if (reviewable && menu_row(r, &y, "Review with agent", 'v', 0, false)) {
+        overlay_close();
+        agent_review(here);
+        return;
     }
     if (menu_row(r, &y, "Copy GitHub link", 'l', 0, false)) {
         clipboard_set(CS(url));

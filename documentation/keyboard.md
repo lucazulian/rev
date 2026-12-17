@@ -73,7 +73,7 @@ On macOS the same actions are in the [menu bar](menus.md).
 | Shift `L` | Mark for later |
 | Shift `M` | Merge, with the method shown on the button |
 | Shift `A` | Open or close [the agent's panel](agent.md); also in a local review |
-| `M` | The menu: Done, Mark for later, Add to inbox, Refresh (`R`), Copy GitHub link (`L`), Open on GitHub (`O`) |
+| `M` | The menu: Done, Mark for later, Add to inbox, Refresh (`R`), Review with agent (`V`, a pull request), Copy GitHub link (`L`), Open on GitHub (`O`) |
 
 The keys in the menu's parentheses work only while the menu is open.
 

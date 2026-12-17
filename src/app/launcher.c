@@ -103,6 +103,14 @@ static void launch(const LaunchEntry *e) {
     }
 }
 
+static Icon hit_icon(const HistoryHit *h) {
+    if (h->kind == IT_ISSUE) return h->state == ST_CLOSED ? IC_ISSUE_CLOSED : IC_ISSUE;
+    return h->state == ST_MERGED   ? IC_MERGED
+           : h->state == ST_CLOSED ? IC_PULL_CLOSED
+           : h->state == ST_DRAFT  ? IC_DRAFT
+                                   : IC_PULL;
+}
+
 static const char *expand_home(Str path) {
     if (path.len && path.ptr[0] == '~') {
         const char *home = getenv("HOME");
@@ -135,12 +143,41 @@ void launcher_overlay(void) {
                 e.label = fmt("%s/%s #%u", e.owner, e.repo, e.number);
                 e.detail =
                     e.typed ? (e.is_issue ? "Issue" : "Pull request") : "Pull request or issue";
+                // Seen before: its title says which it is.
+                const HistoryHit *h = history_find(e.owner, e.repo, e.number);
+                if (h && h->title[0]) {
+                    e.label = fmt("%s/%s #%u  %s", e.owner, e.repo, e.number, h->title);
+                    e.is_issue = h->kind == IT_ISSUE;
+                    e.icon = hit_icon(h);
+                }
             } else {
                 e.kind = LA_REPO;
                 e.icon = IC_REPO;
                 e.label = fmt("%s/%s", e.owner, e.repo);
                 e.detail = "Repository";
             }
+            entries[n++] = e;
+        }
+    }
+    // The pull requests and issues seen before, or found on GitHub, by any of their words.
+    if (q.len) {
+        HistoryHit hits[12];
+        u32 hn = history_search(q, hits, ARRAY_LEN(hits));
+        for (u32 i = 0; i < hn && n < ARRAY_LEN(entries); i++) {
+            const HistoryHit *h = &hits[i];
+            if (n && entries[0].kind == LA_ITEM && entries[0].number == h->number &&
+                !strcasecmp(entries[0].owner, h->owner) && !strcasecmp(entries[0].repo, h->repo))
+                continue;
+            LaunchEntry e = {.kind = LA_ITEM,
+                             .icon = hit_icon(h),
+                             .number = h->number,
+                             .is_issue = h->kind == IT_ISSUE,
+                             .label = h->title[0] ? fmt("%s", h->title) : fmt("#%u", h->number)};
+            copy_str(e.owner, sizeof e.owner, CS(h->owner));
+            copy_str(e.repo, sizeof e.repo, CS(h->repo));
+            e.detail =
+                fmt("%s/%s #%u%s%s", h->owner, h->repo, h->number,
+                    h->reviewed ? " \xc2\xb7 reviewed" : "", h->remote ? " \xc2\xb7 GitHub" : "");
             entries[n++] = e;
         }
     }
@@ -203,6 +240,9 @@ void launcher_overlay(void) {
             }
 
     f32 row = px(34), field_h = px(40);
+    // As many rows as the window has room for.
+    u32 room = (u32)MAX(((f32)g.h - px(90) - field_h - px(60)) / row, 1);
+    n = MIN(n, room);
     f32 h = field_h + px(16) + row * (f32)MAX(n, 1) + px(8);
     RectF r = {((f32)g.w - w) / 2, px(90), w, h};
     if (!panel_begin(r, true)) return;
@@ -219,7 +259,13 @@ void launcher_overlay(void) {
     if (g.focus != id) ui_focus(id);
     usize before = g.launcher.buf.len;
     bool enter = te_field(&g.launcher, id, (RectF){r.x + px(8), r.y + px(8), w - px(16), field_h},
-                          "Type owner/repo, paste a GitHub link, or enter a local path", false);
+                          "Search pull requests by title, author or branch, paste a link, type "
+                          "owner/repo or a path",
+                          false);
+    if (history_searching() && q.len)
+        draw_text(F_SMALL, S("Searching\xe2\x80\xa6"),
+                  r.x + w - px(18) - text_w(F_SMALL, S("Searching\xe2\x80\xa6")),
+                  r.y + px(8) + (field_h - fm(F_SMALL).line_height) / 2, T.faint);
     if (g.launcher.buf.len != before) g.launcher_cursor = 0;
     f32 y = r.y + field_h + px(16);
     if (!n) draw_text(F_UI, S("Nothing matches"), r.x + px(16), y + px(8), T.faint);

@@ -394,6 +394,31 @@ static void tool_job(void *arg) {
     }
 }
 
+char *tool_relative(const char *root, Str path, Arena *arena) {
+    char real_root[PATH_MAX];
+    const char *why;
+    char *abs = tool_resolve(root, path, arena, &why);
+    if (!abs || !realpath(root, real_root)) return NULL;
+    Str a = str_from_cstr(abs), r = str_from_cstr(real_root);
+    if (!str_starts_with(a, r) || a.len <= r.len + 1 || a.ptr[r.len] != '/') return NULL;
+    return abs + r.len + 1;
+}
+
+// Tells whoever follows the agent which file it is about to read, from the caller's thread:
+// the job that reads runs on the pool, and the callback is not for it.
+static void visit_read(const ToolEnv *env, const JsonValue *input) {
+    const JsonValue *path = json_get(input, "path");
+    if (!env->visit || !path || path->type != JSON_STRING) return;
+    ArenaMark scratch = scratch_begin(NULL);
+    char *rel = tool_relative(env->root ? env->root : ".", path->string, scratch.arena);
+    i64 first = json_int(json_get(input, "first_line"), 1);
+    i64 count = json_int(json_get(input, "line_count"), 0);
+    if (rel)
+        env->visit(env->user, rel, (u32)CLAMP(first, 1, (i64)UINT32_MAX),
+                   (u32)CLAMP(count, 0, (i64)UINT32_MAX), TOOL_VISIT_READ);
+    scratch_end(scratch);
+}
+
 ToolRun *tool_start(const ToolEnv *env, Str name, const JsonValue *input) {
     Arena *arena = arena_new(KB(64));
     ToolRun *run = arena_alloc(arena, ToolRun);
@@ -410,6 +435,8 @@ ToolRun *tool_start(const ToolEnv *env, Str name, const JsonValue *input) {
         run->input = json_parse(arena, str_dup(arena, (Str){(char *)text.items, text.len}), &error);
         array_free(&text);
     }
+    if (run->input && run->input->type == JSON_OBJECT && str_eq(name, S("read_file")))
+        visit_read(env, run->input);
     if (env->pool)
         pool_submit(env->pool, tool_job, run);
     else

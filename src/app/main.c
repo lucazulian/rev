@@ -917,6 +917,7 @@ int rev_main(int argc, char **argv) {
 
     config_reload();
     inbox_load();
+    history_start();
     outbox_load();
     token_load();
     Tab inbox = {0};

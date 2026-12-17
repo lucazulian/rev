@@ -38,9 +38,33 @@ again or Escape closes it.
 | --- | --- |
 | `owner/repo` | That repository's page |
 | `owner/repo#12` | That pull request or issue |
-| A GitHub link (`https://github.com/owner/repo/pull/12`, `.../issues/3`, `.../owner/repo`) | What it points to |
+| A GitHub link (`https://github.com/owner/repo/pull/12`, `.../issues/3`, `.../owner/repo`, with or without `https://` and `www.`) | What it points to; a pull request or issue seen before shows its title |
+| A link of GitHub Enterprise (`https://git.example.com/owner/repo/pull/12`) | That pull request or issue, asked of the API Rev is connected to |
 | A path (`~/code/project`, `/abs/path`, `.`) | The local review of the repository there |
-| Part of a name | The actions and recent repositories that match |
+| Words of a title, an author, a branch, a label | The pull requests and issues that match, then the actions and recent repositories |
+| `#12`, `12`, `@login` | The pull requests and issues with that number, or by that author |
+
+### Finding a pull request reviewed before
+
+The launcher finds pull requests and issues that are no longer in the inbox: reviewed, marked
+Done, closed or merged. It looks in two places.
+
+- What Rev has seen: the items of the inbox, and every pull request or issue opened before,
+  whose document is kept in `cache/` of the data folder (see [Storage](storage.md)). Rev
+  reads that folder when it starts and again once connected; an item opened or refreshed
+  later is added as it arrives. Every word typed must be found in the item's title, number,
+  `owner/repo`, author, branch, base or labels; when no item has them all, the title is
+  matched loosely (letters in order) from three characters on.
+- GitHub: when Rev is connected, 400 ms after the last key, the text is searched among the
+  pull requests and issues the person reviewed (`reviewed-by:`), then among those they are
+  involved in (`involves:`: wrote, were asked to review, commented on, were mentioned in),
+  20 of each at most, the most recently updated first. "Searching…" shows at the right of
+  the field meanwhile. A text shorter than three characters, a path or an address is not
+  searched.
+
+Each row shows `owner/repo #N`, "reviewed" when the person sent a review to it, and "GitHub"
+when it was found only by the search. Those Rev has seen come first, the best match first; at
+most 12 are listed.
 
 With nothing typed it lists the actions (Inbox, Open local repository…, Settings page, Open
 Settings, Open Default Settings, Open Keymap, Open Default Keymap, Refresh, Sync status, About
@@ -74,4 +98,15 @@ section, or click it.
 - The open tabs are not restored when Rev starts again: it starts on the inbox. Recent
   repositories are in the launcher.
 - Only the last 12 repositories are remembered as recent.
-- The launcher does not search GitHub: a repository is opened by its full `owner/repo`.
+- The launcher does not search repositories on GitHub: a repository is opened by its full
+  `owner/repo`.
+- "Reviewed" in the list of what Rev has seen comes from the reviews in the cached document
+  and from the outbox: a review sent from the website to a pull request Rev never opened is
+  only known through the search of GitHub.
+- The search of GitHub uses its search of issues, with the text as it was typed: GitHub's
+  own rules decide what matches (whole words, no loose matching), and it is limited to 30
+  searches a minute. It was only run against the stand-in for GitHub, never against GitHub.
+- An item that was never opened and is not in the inbox is found only by the search of
+  GitHub, so not while offline.
+- The list of what Rev has seen is read again only when Rev starts or connects: a document
+  removed from `cache/` stays listed until then.

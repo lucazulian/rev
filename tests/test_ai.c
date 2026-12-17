@@ -437,3 +437,349 @@ TEST(install_uses_a_copy_downloaded_before_and_fetches_nothing_unasked) {
     install_free(in);
     unsetenv("REV_IGNORE_INSTALLED_PROGRAMS");
 }
+
+// --- when things were said, and where the agent is ---------------------------------------------
+
+TEST(ai_transcript_notes_say_when) {
+    Transcript t = {0};
+    i64 before = os_wall_ms();
+    Note *n = transcript_add(&t, NOTE_USER, S("go"));
+    i64 after = os_wall_ms();
+    CHECK(n->at >= before && n->at <= after);
+    CHECK_EQ(n->until, n->at);
+    transcript_add(&t, NOTE_ASSISTANT, S("on"));
+    t.notes.items[1].at = t.notes.items[1].until = 1000;
+    transcript_append(&t, NOTE_ASSISTANT, S(" it"));
+    CHECK_EQ(t.notes.items[1].at, 1000);
+    CHECK(t.notes.items[1].until >= before);
+    // A clock that went back leaves a note that ends before it began: not so.
+    Note late = {.at = os_wall_ms() + 3600000};
+    note_touch(&late);
+    CHECK_EQ(late.until, late.at);
+    transcript_clear(&t);
+}
+
+TEST(ai_transcript_turn_from_the_message_to_its_last_note) {
+    Transcript t = {0};
+    transcript_add(&t, NOTE_USER, S("first"));
+    transcript_add(&t, NOTE_TOOL, S("read_file a.c"));
+    transcript_add(&t, NOTE_ASSISTANT, S("done"));
+    transcript_change(&t, "follow", S("off"), S("on"), S("Follow on"));
+    transcript_add(&t, NOTE_USER, S("second"));
+    transcript_add(&t, NOTE_ASSISTANT, S("ok"));
+    static const i64 at[] = {1000, 2000, 5000, 90000, 100000, 0};
+    static const i64 until[] = {1000, 9000, 6000, 90000, 100000, 0};
+    for (usize i = 0; i < t.notes.len; i++) {
+        t.notes.items[i].at = at[i];
+        t.notes.items[i].until = until[i];
+    }
+    i64 start = -1, end = -1;
+    // The call ended last; the mark of the change is no part of the turn.
+    CHECK(transcript_turn(&t, 0, &start, &end));
+    CHECK_EQ(start, 1000);
+    CHECK_EQ(end, 9000);
+    // An answer that says nothing of when: no turn to tell of.
+    CHECK(!transcript_turn(&t, 4, &start, &end));
+    CHECK(!transcript_turn(&t, 1, &start, &end)); // not a message of the person's
+    CHECK(!transcript_turn(&t, 9, &start, &end));
+    t.notes.items[0].at = 0;
+    CHECK(!transcript_turn(&t, 0, &start, &end));
+    transcript_clear(&t);
+}
+
+TEST(ai_transcript_told_again_keeps_the_times_kept) {
+    Transcript kept = {0}, told = {0};
+    transcript_add(&kept, NOTE_USER, S("hello"))->at = 1000;
+    transcript_add(&kept, NOTE_ASSISTANT, S("hi"))->at = 2000;
+    kept.notes.items[1].until = 2500;
+    transcript_add(&kept, NOTE_ASSISTANT, S("more"))->at = 3000;
+    transcript_add(&told, NOTE_USER, S("hello"));
+    transcript_add(&told, NOTE_ASSISTANT, S("hi"));
+    transcript_add(&told, NOTE_ASSISTANT, S("other"));
+    transcript_add(&told, NOTE_ASSISTANT, S("past the end"));
+    u64 revision = told.revision;
+    transcript_take_times(&told, &kept);
+    CHECK(told.revision > revision);
+    CHECK_EQ(told.notes.items[0].at, 1000);
+    CHECK_EQ(told.notes.items[1].at, 2000);
+    CHECK_EQ(told.notes.items[1].until, 2500);
+    CHECK_EQ(told.notes.items[2].at, 0);
+    CHECK_EQ(told.notes.items[2].until, 0);
+    CHECK_EQ(told.notes.items[3].at, 0);
+    transcript_clear(&kept);
+    transcript_clear(&told);
+}
+
+static Str ai_day(i32 year, i32 mon, i32 mday, i32 wday, i32 ty, i32 tm_, i32 td) {
+    static char out[64];
+    struct tm day = {.tm_year = year - 1900, .tm_mon = mon - 1, .tm_mday = mday, .tm_wday = wday};
+    struct tm today = {.tm_year = ty - 1900, .tm_mon = tm_ - 1, .tm_mday = td};
+    when_day(&day, &today, out, sizeof out);
+    return str_from_cstr(out);
+}
+
+TEST(ai_when_day_names) {
+    CHECK_STR(ai_day(2026, 12, 16, 3, 2026, 12, 16), S("Today"));
+    CHECK_STR(ai_day(2026, 12, 15, 2, 2026, 12, 16), S("Yesterday"));
+    CHECK_STR(ai_day(2026, 12, 14, 1, 2026, 12, 16), S("Monday 14 December"));
+    // Across the end of a month and of a year.
+    CHECK_STR(ai_day(2026, 2, 28, 6, 2026, 3, 1), S("Yesterday"));
+    CHECK_STR(ai_day(2024, 2, 28, 3, 2024, 3, 1), S("Wednesday 28 February"));
+    CHECK_STR(ai_day(2026, 12, 31, 4, 2027, 1, 1), S("Yesterday"));
+    CHECK_STR(ai_day(2025, 12, 30, 2, 2027, 1, 1), S("Tuesday 30 December 2025"));
+    CHECK_STR(ai_day(2026, 1, 1, 4, 2026, 12, 16), S("Thursday 1 January"));
+    // A day after today, from a clock put back, is named as any other.
+    CHECK_STR(ai_day(2026, 12, 17, 4, 2026, 12, 16), S("Thursday 17 December"));
+}
+
+static Str ai_length(i64 ms) {
+    static char out[32];
+    when_length(ms, out, sizeof out);
+    return str_from_cstr(out);
+}
+
+TEST(ai_when_length_names) {
+    CHECK_STR(ai_length(-5), S("0.0 s"));
+    CHECK_STR(ai_length(420), S("0.4 s"));
+    CHECK_STR(ai_length(9999), S("9.9 s"));
+    CHECK_STR(ai_length(10000), S("10 s"));
+    CHECK_STR(ai_length(59999), S("59 s"));
+    CHECK_STR(ai_length(60000), S("1 min"));
+    CHECK_STR(ai_length(3599999), S("59 min"));
+    CHECK_STR(ai_length(3600000), S("1 h"));
+    CHECK_STR(ai_length(3600000 + 5 * 60000), S("1 h 5 min"));
+    CHECK_STR(ai_length(86399999), S("23 h 59 min"));
+    CHECK_STR(ai_length(86400000), S("1 day"));
+    CHECK_STR(ai_length(3 * 86400000ll + 5), S("3 days"));
+}
+
+PROP(ai_transcript_prop_turn_ends_at_its_latest_note, 300) {
+    Transcript t = {0};
+    u32 n = 0;
+    while (prop_more(p, &n, 1, 12)) {
+        NoteKind kind = (NoteKind)prop_u32(p, NOTE_INFO);
+        Note *note = transcript_add(&t, kind, S("x"));
+        if (kind == NOTE_INFO && prop_bool(p)) snprintf(note->id, sizeof note->id, "change:mode");
+        note->at = prop_bool(p) ? 0 : (i64)prop_u32(p, 100000);
+        note->until = note->at + (i64)prop_u32(p, 5000);
+        prop_note(p, "%s at %lld until %lld", note_is_change(note) ? "change" : "note",
+                  (long long)note->at, (long long)note->until);
+    }
+    for (usize u = 0; u < t.notes.len; u++) {
+        i64 start = 0, end = 0, want = 0;
+        bool user = t.notes.items[u].kind == NOTE_USER;
+        for (usize i = u + 1; user && i < t.notes.len; i++) {
+            const Note *x = &t.notes.items[i];
+            if (x->kind == NOTE_USER) break;
+            if (!note_is_change(x) && x->until > want) want = x->until;
+            if (!note_is_change(x) && x->at > want) want = x->at;
+        }
+        bool turn = transcript_turn(&t, u, &start, &end);
+        PROP_CHECK_EQ(turn, user && t.notes.items[u].at > 0 && want > 0);
+        if (turn) {
+            PROP_CHECK_EQ(start, t.notes.items[u].at);
+            PROP_CHECK_EQ(end, want);
+        }
+    }
+    transcript_clear(&t);
+}
+
+// The place a tool call's locations name, from their JSON.
+static bool location_of(const char *json, Str *path, u32 *line) {
+    static Arena *arena;
+    if (!arena) arena = arena_new(KB(16));
+    const JsonValue *v = json_parse(arena, str_from_cstr(json), NULL);
+    return acp_tool_location(v, path, line);
+}
+
+TEST(acp_tool_location_is_the_last_one_that_names_a_file) {
+    Str path;
+    u32 line;
+    CHECK(location_of("[{\"path\":\"/p/a.c\",\"line\":3},{\"path\":\"/p/b.c\",\"line\":12}]", &path,
+                      &line));
+    CHECK_STR(path, S("/p/b.c"));
+    CHECK_EQ(line, 12);
+    // One without a path, or with one that is no text, is passed over.
+    CHECK(
+        location_of("[{\"path\":\"/p/a.c\",\"line\":3},{\"line\":9},{\"path\":7},{\"path\":\"\"}]",
+                    &path, &line));
+    CHECK_STR(path, S("/p/a.c"));
+    CHECK_EQ(line, 3);
+    CHECK(location_of("[{\"path\":\"/p/a.c\"}]", &path, &line));
+    CHECK_EQ(line, 0);
+}
+
+TEST(acp_tool_location_takes_only_a_line_number_for_a_line) {
+    Str path;
+    u32 line;
+    CHECK(location_of("[{\"path\":\"a\",\"line\":1}]", &path, &line));
+    CHECK_EQ(line, 1);
+    CHECK(location_of("[{\"path\":\"a\",\"line\":4294967295}]", &path, &line));
+    CHECK_EQ(line, UINT32_MAX);
+    static const char *const none[] = {
+        "[{\"path\":\"a\",\"line\":0}]",          "[{\"path\":\"a\",\"line\":-4}]",
+        "[{\"path\":\"a\",\"line\":4294967296}]", "[{\"path\":\"a\",\"line\":\"12\"}]",
+        "[{\"path\":\"a\",\"line\":null}]",
+    };
+    for (usize i = 0; i < ARRAY_LEN(none); i++) {
+        CHECK(location_of(none[i], &path, &line));
+        CHECK_EQ(line, 0);
+    }
+}
+
+TEST(acp_tool_location_of_what_is_no_list_of_places_is_none) {
+    Str path;
+    u32 line;
+    static const char *const none[] = {
+        "[]", "{}", "null", "\"/p/a.c\"", "{\"path\":\"/p/a.c\"}", "[\"/p/a.c\"]", "[[]]", "[7]",
+    };
+    for (usize i = 0; i < ARRAY_LEN(none); i++) CHECK(!location_of(none[i], &path, &line));
+    CHECK(!acp_tool_location(NULL, &path, &line));
+}
+
+TEST(acp_tool_visit_by_kind) {
+    CHECK_EQ(acp_tool_visit(S("read")), TOOL_VISIT_READ);
+    CHECK_EQ(acp_tool_visit(S("edit")), TOOL_VISIT_WRITE);
+    CHECK_EQ(acp_tool_visit(S("delete")), TOOL_VISIT_WRITE);
+    CHECK_EQ(acp_tool_visit(S("move")), TOOL_VISIT_WRITE);
+    static const char *const at[] = {"search", "execute", "think", "fetch", "other", "", "Read"};
+    for (usize i = 0; i < ARRAY_LEN(at); i++)
+        CHECK_EQ(acp_tool_visit(str_from_cstr(at[i])), TOOL_VISIT_AT);
+}
+
+// The path of the last diff of a tool call's content, or "" when it shows none.
+static Str diff_path_of(const char *json, Arena *arena) {
+    const JsonValue *v = json_parse(arena, str_from_cstr(json), NULL);
+    Str p = S("");
+    return acp_tool_diff_path(v, &p) ? p : S("");
+}
+
+TEST(acp_tool_diff_path_is_the_last_diff_with_a_path) {
+    Arena *a = arena_new(KB(16));
+    CHECK_STR(diff_path_of("[{\"type\":\"diff\",\"path\":\"/p/a.c\",\"newText\":\"x\"}]", a),
+              S("/p/a.c"));
+    CHECK_STR(diff_path_of("[{\"type\":\"diff\",\"path\":\"/p/a.c\"},{\"type\":\"content\"},"
+                           "{\"type\":\"diff\",\"path\":\"/p/b.c\"},{\"type\":\"diff\"}]",
+                           a),
+              S("/p/b.c"));
+    static const char *const none[] = {
+        "[]",
+        "null",
+        "{\"type\":\"diff\",\"path\":\"/p/a.c\"}",
+        "[{\"type\":\"content\",\"path\":\"/p/a.c\"}]",
+        "[{\"type\":\"diff\",\"path\":\"\"}]",
+        "[{\"type\":\"diff\",\"path\":7}]",
+        "[{\"path\":\"/p/a.c\"}]",
+    };
+    for (usize i = 0; i < ARRAY_LEN(none); i++) CHECK_STR(diff_path_of(none[i], a), S(""));
+    arena_free(a);
+}
+
+PROP(acp_prop_tool_location_is_the_last_that_names_a_file, 200) {
+    Arena *arena = arena_new(KB(16));
+    ByteBuf json = {0};
+    JsonWriter w = json_writer(&json);
+    json_begin_array(&w);
+    Str want_path = S("");
+    u32 want_line = 0, count = 0;
+    bool any = false;
+    while (prop_more(p, &count, 3, 6)) {
+        u32 kind = prop_pick(p, 5);
+        if (kind == 0) {
+            json_write_str(&w, S("not a place"));
+            continue;
+        }
+        json_begin_object(&w);
+        Str path = kind == 1 ? S("") : str_fmt(arena, "/p/f%u.c", prop_u32(p, 9));
+        if (kind != 2) {
+            json_key(&w, "path");
+            json_write_str(&w, path);
+        }
+        i64 line = prop_i64(p, -3, 5000000000ll);
+        bool with_line = prop_bool(p);
+        if (with_line) {
+            json_key(&w, "line");
+            json_write_raw(&w, str_fmt(arena, "%lld", (long long)line));
+        }
+        json_end_object(&w);
+        if (kind != 2 && path.len) {
+            any = true;
+            want_path = path;
+            want_line = with_line && line > 0 && line <= (i64)UINT32_MAX ? (u32)line : 0;
+        }
+    }
+    json_end_array(&w);
+    Str text = str_dup(arena, (Str){(const char *)json.items, json.len});
+    array_free(&json);
+    prop_note(p, "locations: %.*s", STR_ARG(text));
+    const JsonValue *v = json_parse(arena, text, NULL);
+    PROP_CHECK(v != NULL);
+    Str path = S("");
+    u32 line = 0;
+    bool found = acp_tool_location(v, &path, &line);
+    PROP_CHECK_EQ(found, any);
+    if (found && any) {
+        PROP_CHECK_STR(path, want_path);
+        PROP_CHECK_EQ(line, want_line);
+    }
+    arena_free(arena);
+}
+
+static const char *fmt_input(const char *format, const char *dir) {
+    static char out[4200];
+    snprintf(out, sizeof out, format, dir);
+    return out;
+}
+
+// What the visit callback of a ToolEnv heard.
+typedef struct Visits {
+    char path[256];
+    u32 line, lines, count;
+    ToolVisit how;
+} Visits;
+
+static void heard(void *user, const char *path, u32 line, u32 lines, ToolVisit how) {
+    Visits *v = user;
+    snprintf(v->path, sizeof v->path, "%s", path);
+    v->line = line, v->lines = lines, v->how = how;
+    v->count++;
+}
+
+TEST(ai_tools_say_which_file_the_agent_reads) {
+    Visits v = {0};
+    ToolEnv env = {.root = world(), .mode = TOOL_MODE_PLAN, .visit = heard, .user = &v};
+    bool failed;
+    call(&env, "read_file", "{\"path\":\"sub/b.txt\",\"first_line\":2,\"line_count\":1}", &failed);
+    CHECK(!failed);
+    CHECK_EQ(v.count, 1);
+    CHECK_STR(str_from_cstr(v.path), S("sub/b.txt"));
+    CHECK_EQ(v.line, 2);
+    CHECK_EQ(v.lines, 1);
+    CHECK_EQ(v.how, TOOL_VISIT_READ);
+    // An absolute path inside the folder is told relative to it; no line is the first.
+    call(&env, "read_file", fmt_input("{\"path\":\"%s/a.txt\"}", world()), &failed);
+    CHECK_EQ(v.count, 2);
+    CHECK_STR(str_from_cstr(v.path), S("a.txt"));
+    CHECK_EQ(v.line, 1);
+    CHECK_EQ(v.lines, 0);
+    // Nothing outside the folder, nor what is not a read, is told.
+    call(&env, "read_file", "{\"path\":\"../x.txt\"}", &failed);
+    call(&env, "read_file", "{\"path\":\"/etc/hosts\"}", &failed);
+    call(&env, "search", "{\"query\":\"line\"}", &failed);
+    call(&env, "list_files", "{}", &failed);
+    CHECK_EQ(v.count, 2);
+}
+
+TEST(ai_tool_relative_is_inside_the_folder_or_nothing) {
+    Arena *a = arena_new(KB(16));
+    const char *root = world();
+    CHECK_STR(str_from_cstr(tool_relative(root, S("sub/b.txt"), a)), S("sub/b.txt"));
+    CHECK_STR(str_from_cstr(tool_relative(root, S("./sub//b.txt"), a)), S("sub/b.txt"));
+    CHECK_STR(str_from_cstr(tool_relative(root, str_fmt(a, "%s/a.txt", root), a)), S("a.txt"));
+    CHECK(tool_relative(root, S(""), a) == NULL);
+    CHECK(tool_relative(root, S("."), a) == NULL);
+    CHECK(tool_relative(root, S("../a.txt"), a) == NULL);
+    CHECK(tool_relative(root, S("/etc/hosts"), a) == NULL);
+    CHECK(tool_relative(root, S(".git/config"), a) == NULL);
+    arena_free(a);
+}

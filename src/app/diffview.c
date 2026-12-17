@@ -291,6 +291,12 @@ bool dv_has_line(DiffView *dv, Str path, u32 line, bool left) {
     return false;
 }
 
+bool dv_has_file(DiffView *dv, Str path) {
+    for (u32 i = 0; dv->diff && i < dv->diff->file_count; i++)
+        if (str_eq(dv->diff->files[i].path, path)) return true;
+    return false;
+}
+
 bool dv_lines(DiffView *dv, Str path, u32 line, u32 start, bool left, Str *quote) {
     *quote = S("");
     if (!dv->diff || !line) return false;
@@ -469,7 +475,8 @@ static void collect_threads(Pass *ps) {
                      .start = pr->start,
                      .left = pr->left};
         v.comments = arena_alloc_n(g.frame, TComment, said_count + 1);
-        v.comments[v.count++] = (TComment){S("Agent"), pr->body, 0, false, false, false};
+        Str by = pr->edited ? S("Agent, edited by you") : S("Agent");
+        v.comments[v.count++] = (TComment){by, pr->body, 0, false, false, false};
         for (u32 k = 0; k < said_count; k++)
             if (said[k].id == pr->id)
                 v.comments[v.count++] = (TComment){
@@ -563,7 +570,7 @@ static void push_thread(Pass *ps, u32 f, i32 ti, f32 *y) {
     push_row(dv, ROW_THREAD, f, 0, 0, ti, h + px(4), y);
     if (dv->composing && dv->compose_reply == v->id && v->src != 1)
         push_row(dv, ROW_COMPOSE, f, 0, 0, ti, dv->compose_h, y);
-    if (dv->composing && dv->compose_edit == v->id && v->src == 1)
+    if (dv->composing && dv->compose_edit == v->id && (v->src == 1 || v->src == 3))
         push_row(dv, ROW_COMPOSE, f, 0, 0, ti, dv->compose_h, y);
 }
 
@@ -685,7 +692,10 @@ static void compose_submit(Pass *ps) {
     Str body = str_trim(te_str(&dv->compose));
     if (!body.len) return;
     const char *text = str_cstr(g.frame, body);
-    if (dv->compose_edit) {
+    if (dv->compose_edit > AGENT_THREAD_ID) {
+        // The person's own text for the agent's proposal.
+        agent_edit(ps->page, (u32)(dv->compose_edit - AGENT_THREAD_ID), body);
+    } else if (dv->compose_edit) {
         Drafts *drafts = drafts_of(ps->item);
         for (usize i = 0; i < drafts->len; i++)
             if (drafts->items[i].id == dv->compose_edit) {
@@ -912,6 +922,15 @@ static void line_draw(Pass *ps, const struct DiffRow *row, f32 y, bool target, b
         draw_rect((RectF){r.x, r.y, px(3), lh}, T.accent);
         draw_rect(r, color_alpha(T.accent, 0.08f));
     }
+    // Where the followed agent reads: a tint that fades, and a bar in the gutter.
+    f32 tint = 0;
+    const char *badge = "";
+    bool marked =
+        l->new_no && ps->page && agent_mark(ps->page, file->path, l->new_no, &tint, &badge);
+    if (marked) {
+        draw_rect(r, color_alpha(T.purple, 0.22f * tint));
+        draw_rect((RectF){r.x - px(6), r.y, px(3), lh}, color_alpha(T.purple, 0.4f + 0.6f * tint));
+    }
     f32 nx = ps->x + px(8);
     if (l->old_no) {
         const char *no = fmt("%u", l->old_no);
@@ -926,6 +945,8 @@ static void line_draw(Pass *ps, const struct DiffRow *row, f32 y, bool target, b
         draw_text(F_MONO, CS(sign), ps->code_x - px(14), y, l->kind == '+' ? T.green : T.red);
     code_draw(file->path, l->text, l->spans, l->span_count,
               l->kind == '+' ? T.add_word : T.del_word, ps->code_x, y);
+    if (marked && badge[0])
+        agent_badge(badge, ps->code_x + text_w(F_MONO, l->text), y, lh, r.x + r.w - px(6));
 }
 
 static f32 tree_view(Pass *ps, RectF r) {
@@ -1144,6 +1165,9 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
 
     // A place asked for from elsewhere: a thread of the discussion.
     if (dv->pending_path[0] && !dv->loading) {
+        // The line when the diff shows it, else the file's header.
+        i32 header = -1;
+        bool found = false;
         for (usize i = 0; i < dv->rows.len; i++) {
             const struct DiffRow *row = &dv->rows.items[i];
             const DFile *file = &d->files[row->file];
@@ -1154,12 +1178,17 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
                 hit = dv->pending_line && (l->new_no == dv->pending_line ||
                                            (l->kind == '-' && l->old_no == dv->pending_line));
             }
-            if (row->kind == ROW_FILE && dv->cursor == 0) dv->cursor = (u32)i, dv->scroll = row->y;
+            if (row->kind == ROW_FILE && header < 0) header = (i32)i;
             if (hit) {
                 dv->cursor = (u32)i;
                 dv->scroll = MAX(0, row->y - px(120));
+                found = true;
                 break;
             }
+        }
+        if (!found && header >= 0) {
+            dv->cursor = (u32)header;
+            dv->scroll = dv->rows.items[header].y;
         }
         dv->use_hover = false;
         dv->pending_path[0] = 0;
@@ -1537,6 +1566,15 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
                     compose_open_reply(dv, v->id);
                     break;
                 }
+                if (action == TA_EDIT) {
+                    compose_close(dv);
+                    dv->composing = true;
+                    dv->compose_edit = v->id;
+                    dv->compose_h = px(150);
+                    te_set(&dv->compose, v->count ? v->comments[0].body : S(""));
+                    ui_focus(compose_id);
+                    break;
+                }
                 if (action == TA_ACCEPT) agent_accept(page, proposal);
                 if (action == TA_DISMISS) agent_dismiss(page, proposal);
                 clip_pop();
@@ -1592,11 +1630,12 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
                 enter;
             cy += ah + px(6);
             f32 bx = cx;
-            const char *lbl = dv->compose_edit      ? "Save draft"
-                              : dv->compose_reply   ? "Reply"
-                              : ps.local            ? "Comment"
-                              : dv->compose_suggest ? "Suggest"
-                                                    : "Add review comment";
+            const char *lbl = dv->compose_edit > AGENT_THREAD_ID ? "Save"
+                              : dv->compose_edit                 ? "Save draft"
+                              : dv->compose_reply                ? "Reply"
+                              : ps.local                         ? "Comment"
+                              : dv->compose_suggest              ? "Suggest"
+                                                                 : "Add review comment";
             if ((!to_agent && ui_button(&bx, cy, lbl, KEY_ENTER, MOD_CMD, BTN_PRIMARY)) || send) {
                 compose_submit(&ps);
                 clip_pop();

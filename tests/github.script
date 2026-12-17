@@ -62,6 +62,33 @@ wait 300
 menu Rev > Settings > Open Default Keymap
 wait 300
 shot $OUT/default-keymap.bmp
+# the launcher finds the pull request reviewed and marked Done by words of its title, and asks
+# GitHub for the others the person reviewed; Enter opens the best
+key t cmd
+wait 200
+text widget scaling
+wait 1500
+wait idle
+shot $OUT/launcher-search.bmp
+key enter
+wait 1500
+wait idle
+shot $OUT/launcher-opened.bmp
+# a bot's comment on the issue: its section closed until its summary is clicked
+key t cmd
+wait 200
+text acme/widgets#3
+key enter
+wait 1500
+wait idle
+scroll 500 500 -3000
+wait 300
+wait idle
+shot $OUT/details-closed.bmp
+click 90 658
+wait 1500
+wait idle
+shot $OUT/details-open.bmp
 menu Rev > About Rev
 wait 200
 key enter

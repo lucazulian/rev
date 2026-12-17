@@ -118,6 +118,7 @@ In `src/app`:
 | `agentpanel.c` | The agent's panel: the conversation, the proposals, an external agent's choices, the line of figures, its width, what is kept of them |
 | `statusbar.c` | The status bar and its meters, the performance panel, the telemetry panel |
 | `menus.c` | The menu bar of macOS |
+| `history.c` | The pull requests and issues seen before, read from the cache, and the search of GitHub that finds them for the launcher |
 | `images.c` | Pictures from the network: the images of Markdown and the avatars, downloaded, kept on disk, made into textures |
 | `cli.c` | `rev review`, `rev open`, `rev agent`, installing the command |
 

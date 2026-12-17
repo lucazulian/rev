@@ -74,9 +74,9 @@ click 1040 844
 wait 2500
 wait idle
 shot $FIX/agent-review.bmp
-click 977 261
+click 977 291
 wait 300
-click 460 544
+click 510 544
 wait 200
 text Ask for a test instead.
 key enter cmd

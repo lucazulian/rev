@@ -19,12 +19,16 @@
 #include <string.h>
 
 #define MAX_PROPOSALS 256
-#define MAX_DIFF KB(200) // of the diff quoted to the agent
-#define MAX_PART KB(16)  // of a description, or of the discussion
+#define MAX_DIFF KB(200)          // of the diff quoted to the agent
+#define MAX_PART KB(16)           // of a description, or of the discussion
+#define TINT_NS 4000000000ull     // how long the place of a followed agent stays tinted
+#define PAUSE_MS (30 * 60 * 1000) // a silence this long is a break in the conversation
 
 typedef struct Mark {
     u32 id;
     u8 state;
+    char *body; // the person's text in place of the agent's, or NULL
+    u32 rev;    // the revision of the agent's text it replaces
 } Mark;
 
 typedef struct AgentPanel {
@@ -50,12 +54,16 @@ typedef struct AgentPanel {
     char *about_text;
     u32 about_proposal;
     Array(Mark) marks;
+    u32 editing;   // the proposal whose text is in a field of its card, or 0
+    TextEdit edit; // that text
     f32 scroll, content_h, input_h;
     bool stick, menu_open, was_busy;
     bool resizing, grip_shown; // the left edge is being dragged; the pointer shows it can be
     i32 pick;                  // a list of the agent's is open: 0 its models, 1 + i option i
     f32 pick_x, pick_y, pick_scroll;
     f32 menu_x, menu_y; // where the list of agents hangs from
+    // Following: Changes and Files go where the agent reads, until the person acts in the page.
+    bool following;
     u64 seen;
     char file[1100]; // where the conversation is kept
 } AgentPanel;
@@ -304,7 +312,9 @@ static void stop_agents(AgentPanel *ap) {
 static void clear_thread(AgentPanel *ap) {
     stop_agents(ap);
     transcript_clear(&ap->history);
+    for (usize i = 0; i < ap->marks.len; i++) free(ap->marks.items[i].body);
     ap->marks.len = 0;
+    ap->editing = 0;
     free(ap->wait_text), free(ap->wait_shown);
     ap->wait_text = ap->wait_shown = NULL;
     ap->scroll = 0;
@@ -318,6 +328,7 @@ void agent_free(AgentPanel *ap) {
     array_free(&ap->marks);
     ai_config_free(&ap->config);
     te_free(&ap->input);
+    te_free(&ap->edit);
     free(ap->context), free(ap->about_text);
     free(ap);
 }
@@ -353,6 +364,21 @@ static void panel_save(AgentPanel *ap) {
         json_write_int(&w, n->kind);
         json_key(&w, "text");
         json_write_str(&w, (Str){(char *)n->text.items, n->text.len});
+        if (n->at) {
+            json_key(&w, "at");
+            json_write_int(&w, n->at);
+        }
+        if (n->until && n->until != n->at) {
+            json_key(&w, "until");
+            json_write_int(&w, n->until);
+        }
+        // A changed setting keeps what it was, so that it can still be taken back.
+        if (note_is_change(n)) {
+            json_key(&w, "id");
+            json_write_str(&w, CS(n->id));
+            json_key(&w, "before");
+            json_write_str(&w, (Str){(char *)n->detail.items, n->detail.len});
+        }
         json_end_object(&w);
     }
     json_end_array(&w);
@@ -364,6 +390,12 @@ static void panel_save(AgentPanel *ap) {
         json_write_int(&w, ap->marks.items[i].id);
         json_key(&w, "state");
         json_write_int(&w, ap->marks.items[i].state);
+        if (ap->marks.items[i].body) {
+            json_key(&w, "body");
+            json_write_str(&w, CS(ap->marks.items[i].body));
+            json_key(&w, "rev");
+            json_write_int(&w, ap->marks.items[i].rev);
+        }
         json_end_object(&w);
     }
     json_end_array(&w);
@@ -387,13 +419,31 @@ static void panel_load(AgentPanel *ap) {
             Str said = json_str(json_get(notes->items[i], "text"), S(""));
             if (kind < NOTE_USER || kind > NOTE_INFO) continue;
             // What was at work then is not any more.
-            transcript_add(&ap->history, (NoteKind)kind, said);
+            Note *n = transcript_add(&ap->history, (NoteKind)kind, said);
+            // When it was said, if the file says: a time that cannot be one is unknown.
+            n->at = MAX(json_int(json_get(notes->items[i], "at"), 0), 0);
+            n->until = MAX(json_int(json_get(notes->items[i], "until"), 0), n->at);
+            Str id = json_str(json_get(notes->items[i], "id"), S(""));
+            Str before = json_str(json_get(notes->items[i], "before"), S(""));
+            if (kind == NOTE_INFO && str_starts_with(id, S("change:")) && id.len < sizeof n->id) {
+                copy_str(n->id, sizeof n->id, id);
+                array_append(&n->detail, (const u8 *)before.ptr, MIN(before.len, 200));
+            }
         }
         const JsonValue *marks = json_get(v, "marks");
         for (u32 i = 0; marks && marks->type == JSON_ARRAY && i < marks->item_count; i++) {
-            Mark m = {(u32)json_int(json_get(marks->items[i], "id"), 0),
-                      (u8)json_int(json_get(marks->items[i], "state"), 0)};
-            if (m.id && m.state <= AP_DISMISSED) array_push(&ap->marks, m);
+            const JsonValue *mv = marks->items[i];
+            Mark m = {.id = (u32)json_int(json_get(mv, "id"), 0),
+                      .state = (u8)json_int(json_get(mv, "state"), 0)};
+            if (!m.id || m.state > AP_DISMISSED) continue;
+            Str body = json_str(json_get(mv, "body"), S(""));
+            if (body.len) {
+                body.len = MIN(body.len, KB(64));
+                m.body = strdup(str_cstr(a, body));
+                ASSERT(m.body);
+                m.rev = (u32)MAX(json_int(json_get(mv, "rev"), 0), 0);
+            }
+            array_push(&ap->marks, m);
         }
     }
     arena_free(a);
@@ -563,9 +613,171 @@ static void keep_history(AgentPanel *ap) {
     Transcript *t = transcript(ap);
     if (t == &ap->history) return;
     transcript_clear(&ap->history);
-    for (usize i = 0; i < t->notes.len; i++)
-        transcript_add(&ap->history, t->notes.items[i].kind,
-                       (Str){(char *)t->notes.items[i].text.items, t->notes.items[i].text.len});
+    for (usize i = 0; i < t->notes.len; i++) {
+        const Note *from = &t->notes.items[i];
+        Note *n = transcript_add(&ap->history, from->kind,
+                                 (Str){(char *)from->text.items, from->text.len});
+        n->at = from->at, n->until = from->until;
+        if (note_is_change(from)) {
+            memcpy(n->id, from->id, sizeof n->id);
+            array_append(&n->detail, from->detail.items, from->detail.len);
+        }
+    }
+}
+
+// --- following the agent -----------------------------------------------------------------------
+
+// Brings the place forward in the page, when the person looks at it: Changes at the line
+// when the diff has the file, else Files for a local review. An issue has no files.
+static void follow_to(Page *p, const char *path, u32 line) {
+    if (page_cur() != p) return;
+    bool local = p->kind == PG_LOCAL;
+    Item *it = local ? NULL : item_find(p->owner, p->repo, p->number);
+    if (it && it->kind == IT_ISSUE) return;
+    Str s = CS(path);
+    p->range_old[0] = p->range_new[0] = 0;
+    if (local && p->dv && p->dv->diff && !dv_has_file(p->dv, s)) {
+        p->section = LS_FILES;
+        copy_str(p->goto_path, sizeof p->goto_path, s);
+        p->goto_line = line;
+        return;
+    }
+    p->section = local ? LS_REVIEW : SEC_CHANGES;
+    if (p->dv) {
+        copy_str(p->dv->pending_path, sizeof p->dv->pending_path, s);
+        p->dv->pending_line = line;
+    } else {
+        copy_str(p->goto_path, sizeof p->goto_path, s);
+        p->goto_line = line;
+    }
+}
+
+// The agent is at a file (ToolEnv.visit), on the main thread: it polls the agent. Followed,
+// the page goes there and the lines are marked.
+static void visit(void *user, const char *path, u32 line, u32 lines, ToolVisit how) {
+    AgentPanel *ap = user;
+    Page *p = page_of(ap->id);
+    if (!p || !ap->following || !p->agent_open) return;
+    copy_str(p->agent_path, sizeof p->agent_path, CS(path));
+    p->agent_how = (u8)how;
+    if (how == TOOL_VISIT_READ) {
+        p->agent_first = MAX(line, 1);
+        p->agent_last = lines ? p->agent_first + lines - 1 : UINT32_MAX;
+    } else {
+        p->agent_first = p->agent_last = line;
+    }
+    p->agent_ns = os_now_ns();
+    follow_to(p, path, line);
+    g.dirty = true;
+}
+
+bool agent_mark(Page *p, Str path, u32 line, f32 *tint, const char **badge) {
+    *tint = 0;
+    *badge = "";
+    if (!p->agent_ns || !p->agent_path[0] || !str_eq(path, CS(p->agent_path))) return false;
+    u64 since = g.now_ns > p->agent_ns ? g.now_ns - p->agent_ns : 0;
+    f32 fade = since >= TINT_NS ? 0 : 1.0f - (f32)((f64)since / (f64)TINT_NS);
+    // The last place of an agent at work stays lit, more faintly, until it goes elsewhere.
+    bool here = p->agent && p->agent->following && busy(p->agent);
+    f32 t = here ? MAX(fade, 0.35f) : fade;
+    if (t <= 0) return false;
+    if (fade > 0) g.dirty = true; // the tint fades a little at each frame
+    if (line && (!p->agent_first || line < p->agent_first || line > p->agent_last)) return false;
+    *tint = t;
+    if (line && line == p->agent_first)
+        *badge = p->agent_how == TOOL_VISIT_READ ? "AGENT \xc2\xb7 reading"
+                 : p->agent_how == TOOL_VISIT_AT ? "AGENT \xc2\xb7 here"
+                                                 : "AGENT \xc2\xb7 writing";
+    return true;
+}
+
+void agent_badge(const char *badge, f32 x, f32 y, f32 lh, f32 right) {
+    Str s = CS(badge);
+    f32 sh = fm(F_SMALL).line_height, h = MIN(lh, sh + px(4)), w = text_w(F_SMALL, s) + px(14);
+    // After the end of the line, or against the right edge when the line reaches it.
+    RectF b = {roundf(MIN(x + px(16), right - w)), roundf(y + (lh - h) * 0.5f), w, h};
+    // Opaque under its light fill, so that the text of a long line does not show through.
+    draw_box(b, T.bg, h * 0.5f, 0, T.bg);
+    draw_box(b, color_alpha(T.purple, 0.14f), h * 0.5f, px(1), color_alpha(T.purple, 0.6f));
+    draw_text(F_SMALL, s, b.x + px(7), b.y + roundf((h - sh) * 0.5f), T.purple);
+}
+
+// Following on or off, marked in the conversation like the agent's other settings, with
+// Undo beside the mark while nothing was said after it.
+static void follow_set(AgentPanel *ap, bool on) {
+    if (ap->following == on) return;
+    ap->following = on;
+    transcript_change(transcript(ap), "follow", on ? S("off") : S("on"), on ? S("on") : S("off"),
+                      on ? S("Follow on") : S("Follow off"));
+    ui_toast(on ? "Following the agent until you act in the page"
+                : "No longer following the agent");
+    panel_save(ap);
+    g.dirty = true;
+}
+
+static int toggle_on(const AcpOption *o);
+
+// Another value for one of the agent's own options, marked in the conversation.
+static void set_option(AgentPanel *ap, u32 which, u32 k) {
+    u32 count = 0;
+    const AcpOption *opts = ap->acp ? acp_options(ap->acp, &count) : NULL;
+    if (!opts || which >= count || k >= opts[which].choices.count) return;
+    const AcpOption *o = &opts[which];
+    i32 was = o->choices.current;
+    if (!acp_set_option(ap->acp, o->id, o->choices.items[k].value)) {
+        ui_toast("%s cannot change that now", agent_name(ap));
+        return;
+    }
+    if (was < 0 || (u32)was >= o->choices.count) return;
+    int on = toggle_on(o);
+    const char *text = on >= 0 ? fmt("%s %s", o->name, (int)k == on ? "on" : "off")
+                               : fmt("%s: %s", o->name, o->choices.items[k].name);
+    transcript_change(transcript(ap), fmt("opt:%s", o->id), CS(o->choices.items[was].value),
+                      CS(o->choices.items[k].value), CS(text));
+}
+
+// Another model of the agent in use: the agent keeps the conversation.
+static void set_model(AgentPanel *ap, u32 k) {
+    const AcpModels *m = ap->acp ? acp_models(ap->acp) : NULL;
+    if (!m || k >= m->count || (i32)k == m->current) return;
+    i32 was = m->current;
+    if (!acp_set_model(ap->acp, m->items[k].value)) {
+        ui_toast("%s cannot change its model now", agent_name(ap));
+        return;
+    }
+    if (was < 0 || (u32)was >= m->count) return;
+    transcript_change(transcript(ap), "model", CS(m->items[was].value), CS(m->items[k].value),
+                      CS(fmt("Switched to %s", m->items[k].name)));
+}
+
+// Takes back the last change of the agent's settings, while nothing was said after it: the
+// setting goes back to what it was and the mark leaves the conversation.
+static void undo_change(AgentPanel *ap) {
+    Str what_str, before_str;
+    if (!transcript_last_change(transcript(ap), &what_str, &before_str)) return;
+    // Copies: the note goes away with the change.
+    char what[80], before[200];
+    snprintf(what, sizeof what, "%.*s", STR_ARG(what_str));
+    snprintf(before, sizeof before, "%.*s", STR_ARG(before_str));
+    if (!strcmp(what, "follow")) {
+        follow_set(ap, !strcmp(before, "on"));
+    } else if (!strcmp(what, "model")) {
+        const AcpModels *m = ap->acp ? acp_models(ap->acp) : NULL;
+        for (u32 k = 0; m && k < m->count; k++)
+            if (!strcmp(m->items[k].value, before)) set_model(ap, k);
+    } else if (!strncmp(what, "opt:", 4)) {
+        u32 count = 0;
+        const AcpOption *opts = ap->acp ? acp_options(ap->acp, &count) : NULL;
+        for (u32 i = 0; opts && i < count; i++) {
+            if (strcmp(opts[i].id, what + 4) != 0) continue;
+            for (u32 k = 0; k < opts[i].choices.count; k++)
+                if (!strcmp(opts[i].choices.items[k].value, before)) set_option(ap, i, k);
+        }
+    }
+    // Still there: the agent no longer offers what it had.
+    Str still;
+    if (transcript_last_change(transcript(ap), &still, &before_str) && str_eq(still, CS(what)))
+        ui_toast("%s cannot go back to that now", agent_name(ap));
 }
 
 static bool agent_start(Page *p, AgentPanel *ap) {
@@ -575,6 +787,8 @@ static bool agent_start(Page *p, AgentPanel *ap) {
                         .rev = ap->rev[0] ? ap->rev : NULL,
                         .pool = g.pool,
                         .brief = agent_brief(p->kind == PG_LOCAL),
+                        .visit = visit,
+                        .user = ap,
                         .mode = TOOL_MODE_PLAN};
     MessageQueue none = {0};
     if (ap->chosen < 0) {
@@ -767,10 +981,15 @@ void agent_poll_all(void) {
 
 // --- proposals of the page ---------------------------------------------------------------------
 
-static u8 mark_of(const AgentPanel *ap, u32 id) {
+static Mark *mark_find(AgentPanel *ap, u32 id) {
     for (usize i = 0; i < ap->marks.len; i++)
-        if (ap->marks.items[i].id == id) return ap->marks.items[i].state;
-    return AP_OPEN;
+        if (ap->marks.items[i].id == id) return &ap->marks.items[i];
+    return NULL;
+}
+
+static u8 mark_of(AgentPanel *ap, u32 id) {
+    Mark *m = mark_find(ap, id);
+    return m ? m->state : AP_OPEN;
 }
 
 static void mark_set(AgentPanel *ap, u32 id, u8 state) {
@@ -780,7 +999,7 @@ static void mark_set(AgentPanel *ap, u32 id, u8 state) {
             panel_save(ap);
             return;
         }
-    Mark m = {id, state};
+    Mark m = {.id = id, .state = state};
     array_push(&ap->marks, m);
     panel_save(ap);
 }
@@ -800,7 +1019,16 @@ static u32 collect(AgentPanel *ap, AgentProposal **out, Str **texts) {
                        ? agent_scan(g.frame, said, list, &count, MAX_PROPOSALS)
                        : said;
     }
-    for (u32 i = 0; i < count; i++) list[i].state = mark_of(ap, list[i].id);
+    for (u32 i = 0; i < count; i++) {
+        const Mark *m = mark_find(ap, list[i].id);
+        if (!m) continue;
+        list[i].state = m->state;
+        // The person's text holds until the agent writes the proposal again.
+        if (m->body && m->rev == list[i].revisions) {
+            list[i].body = CS(m->body);
+            list[i].edited = true;
+        }
+    }
     *out = list;
     if (texts) *texts = shown;
     return count;
@@ -945,6 +1173,24 @@ void agent_dismiss(Page *p, u32 id) {
     if (p && p->agent && proposal(p, id)) mark_set(p->agent, id, AP_DISMISSED);
 }
 
+void agent_edit(Page *p, u32 id, Str body) {
+    const AgentProposal *pr = proposal(p, id);
+    body = str_trim(body);
+    if (!pr || !body.len) return;
+    AgentPanel *ap = p->agent;
+    u32 rev = pr->revisions;
+    char *copy = strdup(str_cstr(g.frame, body));
+    ASSERT(copy);
+    Mark *m = mark_find(ap, id);
+    if (!m) {
+        array_push(&ap->marks, ((Mark){.id = id, .state = AP_OPEN}));
+        m = &ap->marks.items[ap->marks.len - 1];
+    }
+    free(m->body);
+    m->body = copy, m->rev = rev;
+    panel_save(ap);
+}
+
 void agent_discuss(Page *p, u32 id, Str text) {
     const AgentProposal *pr = proposal(p, id);
     text = str_trim(text);
@@ -967,6 +1213,20 @@ static u64 input_id(const AgentPanel *ap) {
     return ui_id("agent-input", ap->id);
 }
 
+static u64 edit_id(const AgentPanel *ap) {
+    return ui_id("agent-edit", ap->id);
+}
+
+// The proposal's text in a field of its card, in the panel.
+static void agent_edit_begin(Page *p, u32 id) {
+    const AgentProposal *pr = proposal(p, id);
+    if (!pr) return;
+    AgentPanel *ap = p->agent;
+    ap->editing = id;
+    te_set(&ap->edit, pr->body);
+    ui_focus(edit_id(ap));
+}
+
 void agent_toggle(Page *p) {
     p->agent_open = !p->agent_open;
     if (p->agent_open)
@@ -979,6 +1239,25 @@ void agent_toggle(Page *p) {
         ap->grip_shown = ap->resizing = false;
         ap->pick = -1;
     }
+}
+
+static void ask_review(Page *p, AgentPanel *ap) {
+    agent_say(p, ap,
+              S("Review these changes. Write each comment you would leave as a "
+                "rev-comment block on the line it is about, and only those that "
+                "matter: bugs, risks, what is unclear. Then say in a sentence or two "
+                "what you think of the whole."),
+              p->kind == PG_LOCAL ? S("Review these changes") : S("Review this pull request"));
+}
+
+void agent_review(Page *p) {
+    AgentPanel *ap = panel_of(p);
+    if (!p->agent_open) agent_toggle(p);
+    if (busy(ap)) {
+        ui_toast("The agent is working: ask for the review when it is done");
+        return;
+    }
+    ask_review(p, ap);
 }
 
 void agent_ask(Page *p, const char *label, Str text, const char *question) {
@@ -1012,9 +1291,17 @@ RectF agent_split(Page *p, RectF r, RectF *panel) {
     w = MAX(w, px(280));
     if (w > r.w - px(300)) w = MAX(r.w - px(300), px(200));
     *panel = (RectF){r.x + r.w - w, r.y, w, r.h};
+    AgentPanel *ap = panel_of(p);
+    // Following ends as soon as the person acts in the page: a click or the wheel outside the
+    // panel, a key that does not go to its field. Heard before the page hears it.
+    if (ap->following && !g.painting && !g.ev_used) {
+        bool outside = !rect_contains(*panel, g.ev.x, g.ev.y);
+        bool pointer = (g.ev.kind == EV_MOUSE_DOWN || g.ev.kind == EV_SCROLL) && outside;
+        bool key = (g.ev.kind == EV_KEY_DOWN || g.ev.kind == EV_TEXT) && g.focus != input_id(ap);
+        if (pointer || key) follow_set(ap, false);
+    }
     // The edge between the page and the panel is dragged to make the panel wider or narrower.
     // It is taken a little on either side, and before the page on its left hears the event.
-    AgentPanel *ap = panel_of(p);
     RectF grip = {panel->x - px(4), panel->y, px(8), panel->h};
     bool on_grip = ap->resizing || (ui_hover(grip) && !ap->menu_open && ap->pick < 0);
     ap->grip_shown = on_grip;
@@ -1034,7 +1321,98 @@ RectF agent_split(Page *p, RectF r, RectF *panel) {
     return r;
 }
 
-enum { ACT_NONE, ACT_ACCEPT, ACT_DISCUSS, ACT_DISMISS, ACT_RESTORE, ACT_COPY, ACT_OPEN };
+enum {
+    ACT_NONE,
+    ACT_ACCEPT,
+    ACT_DISCUSS,
+    ACT_DISMISS,
+    ACT_RESTORE,
+    ACT_COPY,
+    ACT_OPEN,
+    ACT_UNDO,
+    ACT_EDIT,
+    ACT_SAVE,
+    ACT_CANCEL
+};
+
+// --- when things were said ---------------------------------------------------------------------
+
+static bool flat_button(RectF box, const char *label, Color color, bool dropdown);
+
+static void local_time(i64 ms, struct tm *out) {
+    time_t s = (time_t)(ms / 1000);
+    if (!localtime_r(&s, out)) *out = (struct tm){.tm_mday = 1, .tm_year = 70};
+}
+
+// A local day, as a number that grows by one each day.
+static i64 local_day(i64 ms) {
+    struct tm tm;
+    local_time(ms, &tm);
+    return (i64)(tm.tm_year + 1900) * 400 + tm.tm_yday;
+}
+
+// "14:32", or "14:32:05".
+static const char *clock_text(i64 ms, bool seconds) {
+    struct tm tm;
+    local_time(ms, &tm);
+    return seconds ? fmt("%02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec)
+                   : fmt("%02d:%02d", tm.tm_hour, tm.tm_min);
+}
+
+// "Wednesday 16 December 2026, 14:32:05": what a mark says under the pointer.
+static const char *full_time(i64 ms) {
+    struct tm tm, epoch = {.tm_year = -1900};
+    char day[64];
+    local_time(ms, &tm);
+    // Against a today that is no day, when_day names the day in full, with its year.
+    when_day(&tm, &epoch, day, sizeof day);
+    return fmt("%s, %s", day, clock_text(ms, true));
+}
+
+static const char *length_text(i64 ms) {
+    char out[32];
+    when_length(ms, out, sizeof out);
+    return fmt("%s", out);
+}
+
+// A line of the conversation between two rules: a day, a pause, a changed setting. With
+// `undo`, Undo stands after the text, and is pressed when this returns true.
+static bool rule_line(const char *text, const char *tip, bool undo, f32 x, f32 y, f32 w) {
+    f32 line = fm(F_SMALL).line_height, air = px(10), cy = roundf(y + line * 0.5f);
+    f32 tw = text_w(F_SMALL, CS(text));
+    f32 uw = undo ? text_w(F_SMALL, S("Undo")) + px(12) : 0;
+    f32 all = tw + (undo ? px(6) + uw : 0);
+    f32 tx = roundf(x + MAX((w - all) * 0.5f, 0));
+    if (tx - air > x) draw_rect((RectF){x, cy, tx - air - x, MAX(1, px(1))}, T.border);
+    if (x + w > tx + all + air)
+        draw_rect((RectF){tx + all + air, cy, x + w - tx - all - air, MAX(1, px(1))}, T.border);
+    draw_text(F_SMALL, CS(text), tx, y, T.dim);
+    if (tip) ui_tip((RectF){tx, y, tw, line}, tip);
+    if (!undo) return false;
+    RectF b = {tx + tw + px(6), y - px(2), uw, line + px(4)};
+    return flat_button(b, "Undo", T.accent, false);
+}
+
+// Whether nothing but marks of changed settings follow note `i` until the person's next
+// message: the turn before it is over.
+static bool turn_over(const Transcript *t, usize i) {
+    for (; i < t->notes.len && t->notes.items[i].kind != NOTE_USER; i++)
+        if (!note_is_change(&t->notes.items[i])) return false;
+    return true;
+}
+
+// The end of the turn begun by the person's message at note `user`: "14:33 · 41 s" at the
+// right, and under the pointer the whole date. Returns its height, 0 when it has no time.
+static f32 turn_line(const Transcript *t, usize user, f32 x, f32 y, f32 w) {
+    i64 start, end;
+    if (!transcript_turn(t, user, &start, &end)) return 0;
+    const char *text = fmt("%s \xc2\xb7 %s", clock_text(end, false), length_text(end - start));
+    f32 line = fm(F_SMALL).line_height, tw = text_w(F_SMALL, CS(text));
+    RectF at = {x + w - tw, y, tw, line};
+    draw_text(F_SMALL, CS(text), at.x, y, T.faint);
+    ui_tip(at, fmt("%s \xc2\xb7 %s", full_time(end), length_text(end - start)));
+    return line + px(8);
+}
 
 static void open_at(Page *p, const AgentProposal *pr) {
     if (pr->summary || !pr->path.len) return;
@@ -1054,8 +1432,9 @@ static f32 tag(f32 x, f32 y, const char *text, Color c) {
 }
 
 // A proposal among the agent's words. Returns its height.
-static f32 card(const AgentProposal *pr, const AgentSaid *said, u32 said_count, f32 x, f32 y, f32 w,
-                int *act, u32 *act_id) {
+static f32 card(AgentPanel *ap, const AgentProposal *pr, const AgentSaid *said, u32 said_count,
+                f32 x, f32 y, f32 w, int *act, u32 *act_id) {
+    bool editing = ap->editing == pr->id && pr->state == AP_OPEN;
     f32 pad = px(10), ix = x + pad, iw = w - 2 * pad, cy = y + px(8);
     Color edge = pr->state == AP_ACCEPTED    ? color_alpha(T.green, 0.7f)
                  : pr->state == AP_DISMISSED ? T.border
@@ -1065,6 +1444,7 @@ static f32 card(const AgentProposal *pr, const AgentSaid *said, u32 said_count, 
     if (pr->state == AP_ACCEPTED) lx = tag(lx, cy, "Accepted", T.green);
     if (pr->state == AP_DISMISSED) lx = tag(lx, cy, "Dismissed", T.faint);
     if (pr->revisions) lx = tag(lx, cy, "Rewritten", T.dim);
+    if (pr->edited) lx = tag(lx, cy, "Edited", T.dim);
     cy += fm(F_SMALL).line_height + px(4);
     Str place = text_fit(F_MONO, CS(where(pr)), iw);
     RectF pr_rect = {ix, cy, text_w(F_MONO, place), fm(F_MONO).line_height};
@@ -1072,6 +1452,22 @@ static f32 card(const AgentProposal *pr, const AgentSaid *said, u32 said_count, 
     draw_text(F_MONO, place, ix, cy, link && ui_hover(pr_rect) ? T.accent : T.dim);
     if (link && ui_click(pr_rect)) *act = ACT_OPEN, *act_id = pr->id;
     cy += fm(F_MONO).line_height + px(6);
+    if (editing) {
+        // The proposal's text in a field: Cmd Enter saves it, Escape leaves it as it was.
+        u64 id = edit_id(ap);
+        f32 h = 0;
+        if (te_area(&ap->edit, id, ix, cy, iw, 3, "The comment\xe2\x80\xa6", &h, false))
+            *act = ACT_SAVE, *act_id = pr->id;
+        if (g.focus == id && ui_key_any_focus(KEY_ESCAPE, 0)) *act = ACT_CANCEL, *act_id = pr->id;
+        cy += h + px(8);
+        f32 bx = ix;
+        if (ui_button(&bx, cy, "Save", KEY_ENTER, MOD_CMD, BTN_PRIMARY))
+            *act = ACT_SAVE, *act_id = pr->id;
+        if (ui_button(&bx, cy, "Cancel", 0, 0, BTN_GHOST)) *act = ACT_CANCEL, *act_id = pr->id;
+        cy += ui_button_h() + px(8);
+        draw_box((RectF){x, y, w, cy - y}, (Color){0}, px(8), px(1), T.accent);
+        return cy - y + px(8);
+    }
     if (pr->state != AP_DISMISSED) {
         cy += md_draw(pr->body, ix, cy, iw);
         // What was said about it since: the person's answers, and the agent's.
@@ -1088,6 +1484,7 @@ static f32 card(const AgentProposal *pr, const AgentSaid *said, u32 said_count, 
     if (pr->state == AP_OPEN) {
         const char *yes = pr->summary ? "Use as summary" : "Accept";
         if (ui_button(&bx, cy, yes, 0, 0, BTN_PRIMARY)) *act = ACT_ACCEPT, *act_id = pr->id;
+        if (ui_button(&bx, cy, "Edit", 0, 0, BTN_GHOST)) *act = ACT_EDIT, *act_id = pr->id;
         if (ui_button(&bx, cy, "Discuss", 0, 0, BTN_GHOST)) *act = ACT_DISCUSS, *act_id = pr->id;
         if (ui_button(&bx, cy, "Dismiss", 0, 0, BTN_GHOST)) *act = ACT_DISMISS, *act_id = pr->id;
     } else if (pr->state == AP_DISMISSED) {
@@ -1103,8 +1500,9 @@ static f32 card(const AgentProposal *pr, const AgentSaid *said, u32 said_count, 
 // What the agent said, with its proposals where it made them.
 // An answer of the agent: its words, and the card of each proposal where it was made. With
 // `cards_only`, the words are left out: they are shown with the proposal they discuss.
-static f32 answer(Str text, const AgentProposal *list, u32 count, const AgentSaid *said,
-                  u32 said_count, bool cards_only, f32 x, f32 y, f32 w, int *act, u32 *act_id) {
+static f32 answer(AgentPanel *ap, Str text, const AgentProposal *list, u32 count,
+                  const AgentSaid *said, u32 said_count, bool cards_only, f32 x, f32 y, f32 w,
+                  int *act, u32 *act_id) {
     f32 cy = y;
     usize at = 0;
     while (at <= text.len) {
@@ -1118,7 +1516,8 @@ static f32 answer(Str text, const AgentProposal *list, u32 count, const AgentSai
         while (end < text.len && text.ptr[end] >= '0' && text.ptr[end] <= '9' && id < 100000)
             id = id * 10 + (u32)(text.ptr[end++] - '0');
         if (end < text.len && text.ptr[end] == '\x1f') end++;
-        if (id && id <= count) cy += card(&list[id - 1], said, said_count, x, cy, w, act, act_id);
+        if (id && id <= count)
+            cy += card(ap, &list[id - 1], said, said_count, x, cy, w, act, act_id);
         at = end;
     }
     return cy - y;
@@ -1234,9 +1633,10 @@ static void pick_menu(AgentPanel *ap, RectF panel) {
         for (u32 i = 0; i < m->count; i++) {
             RectF item = {r.x, r.y + px(4) + (f32)i * row - ap->pick_scroll, r.w, row};
             if (item.y < r.y - 1 || item.y + item.h > r.y + r.h + 1 || !ui_click(item)) continue;
-            bool done = option ? acp_set_option(ap->acp, option->id, m->items[i].value)
-                               : acp_set_model(ap->acp, m->items[i].value);
-            if (!done) ui_toast("%s cannot change that now", agent_name(ap));
+            if (option)
+                set_option(ap, (u32)ap->pick - 1, i);
+            else
+                set_model(ap, i);
             break;
         }
         ap->pick = -1;
@@ -1262,10 +1662,11 @@ static void pick_menu(AgentPanel *ap, RectF panel) {
 }
 
 // The row of controls inside the frame of the field, under the text. None has a frame of its
-// own. At the left: which agent, Review and Explain, the agent's switches and other choices.
-// At the right: its mode, the model, and Stop while it works. They go onto more rows
-// when they do not fit.
-enum { BAR_CHOOSER, BAR_REVIEW, BAR_EXPLAIN, BAR_OPTION, BAR_MODEL, BAR_STOP };
+// own. At the left: which agent, Review PR and Explain (framed, with an icon: the two requests
+// that start a turn), Follow, the agent's switches and other
+// choices. At the right: its mode and the model. They go onto more rows when they do not fit.
+// Send and Stop are one round button in the field itself.
+enum { BAR_CHOOSER, BAR_REVIEW, BAR_EXPLAIN, BAR_FOLLOW, BAR_OPTION, BAR_MODEL };
 
 typedef struct BarItem {
     u8 what;
@@ -1273,17 +1674,54 @@ typedef struct BarItem {
     const char *label;
     Color color;
     bool dropdown, right;
+    Icon icon; // a switch shown as an icon, lit when it is on; IC_NONE for a label
+    bool lit;
+    bool framed; // a request: a frame, its icon and its label
     f32 x, w;
     u32 row;
 } BarItem;
 
+// The switches that show as an icon instead of their name: Rev's own Follow, and the options
+// of agents whose id or name holds one of these words. The others keep their name.
+static const struct {
+    const char *word;
+    Icon icon;
+} k_toggle_icons[] = {
+    {"follow", IC_FOLLOW},    // a sight: the page keeps the agent in view
+    {"fast", IC_BOLT},        // a bolt: quicker answers
+    {"ultracode", IC_AGENTS}, // one agent over several: work handed out to many
+};
+
+static bool holds_word(const char *text, const char *word) {
+    usize n = strlen(word);
+    for (; *text; text++)
+        if (!strncasecmp(text, word, n)) return true;
+    return false;
+}
+
+static Icon toggle_icon(const char *id, const char *name) {
+    for (usize i = 0; i < ARRAY_LEN(k_toggle_icons); i++)
+        if (holds_word(id, k_toggle_icons[i].word) || holds_word(name, k_toggle_icons[i].word))
+            return k_toggle_icons[i].icon;
+    return IC_NONE;
+}
+
 #define BAR_MAX (ACP_MAX_OPTIONS + 6)
 
 static f32 bar_row_h(void) {
-    return fm(F_SMALL).line_height + px(10);
+    return fm(F_UI).line_height + px(8);
 }
 
-static u32 bar_items(AgentPanel *ap, bool working, bool issue, BarItem *out) {
+// What a chevron at the right of a control takes: the chevron and the space before it.
+static f32 dropdown_room(void) {
+    return px(5) + 2 * px(3);
+}
+
+static f32 flat_width(const char *label, bool dropdown) {
+    return ceilf(text_w(F_UI, CS(label))) + 2 * px(8) + (dropdown ? dropdown_room() : 0);
+}
+
+static u32 bar_items(AgentPanel *ap, bool working, bool issue, bool local, BarItem *out) {
     u32 n = 0, count = 0;
     const AcpOption *opts = ap->acp ? acp_options(ap->acp, &count) : NULL;
     const AcpModels *models = ap->acp ? acp_models(ap->acp) : NULL;
@@ -1295,10 +1733,19 @@ static u32 bar_items(AgentPanel *ap, bool working, bool issue, BarItem *out) {
                   .color = T.text,
                   .dropdown = true};
     if (!working && !issue)
-        out[n++] = (BarItem){.what = BAR_REVIEW, .label = "Review", .color = T.accent};
-    if (!working) out[n++] = (BarItem){.what = BAR_EXPLAIN, .label = "Explain", .color = T.accent};
+        out[n++] = (BarItem){.what = BAR_REVIEW,
+                             .label = local ? "Review changes" : "Review PR",
+                             .color = T.accent,
+                             .icon = IC_AGENT,
+                             .framed = true};
+    if (!working)
+        out[n++] = (BarItem){.what = BAR_EXPLAIN,
+                             .label = "Explain",
+                             .color = T.accent,
+                             .icon = IC_COMMENT,
+                             .framed = true};
     // The agent's choices: first those that stay at the left, then its modes at the right.
-    for (int side = 0; side < 2; side++)
+    for (int side = 0; side < 2; side++) {
         for (u32 i = 0; i < count; i++) {
             const AcpOption *o = &opts[i];
             bool mode = !strcmp(o->category, "mode");
@@ -1307,16 +1754,29 @@ static u32 bar_items(AgentPanel *ap, bool working, bool issue, BarItem *out) {
             const char *now = o->choices.current >= 0 && (u32)o->choices.current < o->choices.count
                                   ? o->choices.items[o->choices.current].name
                                   : "?";
-            // A switch shows its name alone, lit when it is on.
+            // A switch shows its name alone, or its icon, lit when it is on.
+            bool lit = on >= 0 && o->choices.current == on;
+            Icon icon = on >= 0 && !mode ? toggle_icon(o->id, o->name) : IC_NONE;
             out[n++] = (BarItem){.what = BAR_OPTION,
                                  .option = i,
                                  .label = mode      ? now
+                                          : icon    ? fmt("%s: %s", o->name, lit ? "on" : "off")
                                           : on >= 0 ? o->name
                                                     : fmt("%s: %s", o->name, now),
-                                 .color = on >= 0 && o->choices.current == on ? T.accent : T.dim,
-                                 .dropdown = on < 0,
-                                 .right = mode};
+                                 .color = lit ? T.accent : T.dim,
+                                 .dropdown = mode,
+                                 .right = mode,
+                                 .icon = icon,
+                                 .lit = lit};
         }
+        // Follow, after the agent's own switches: lit while the page follows the agent.
+        if (side == 0 && !issue)
+            out[n++] =
+                (BarItem){.what = BAR_FOLLOW,
+                          .label = ap->following ? "Follow the agent: on" : "Follow the agent: off",
+                          .icon = IC_FOLLOW,
+                          .lit = ap->following};
+    }
     // The model: the agent's, which can be changed here, or the one of the settings.
     if (models && models->current >= 0 && (u32)models->current < models->count)
         out[n++] = (BarItem){.what = BAR_MODEL,
@@ -1326,9 +1786,6 @@ static u32 bar_items(AgentPanel *ap, bool working, bool issue, BarItem *out) {
                              .right = true};
     else if (ap->chosen < 0 && g.ai.model[0])
         out[n++] = (BarItem){.what = BAR_MODEL, .label = g.ai.model, .color = T.dim, .right = true};
-    // No button sends: Enter does.
-    if (working)
-        out[n++] = (BarItem){.what = BAR_STOP, .label = "Stop", .color = T.red, .right = true};
     return n;
 }
 
@@ -1339,7 +1796,9 @@ static u32 bar_layout(BarItem *items, u32 n, f32 avail) {
     f32 lx = 0, sep = px(2);
     for (u32 i = 0; i < n; i++) {
         BarItem *b = &items[i];
-        b->w = MIN(text_w(F_SMALL, CS(b->label)) + px(12) + (b->dropdown ? px(12) : 0), avail);
+        b->w = b->icon && !b->framed
+                   ? roundf(fm(F_UI).line_height * 1.25f) + px(8)
+                   : MIN(flat_width(b->label, b->dropdown) + (b->framed ? px(18) : 0), avail);
         if (lx > 0 && lx + b->w > avail) rows++, lx = 0;
         b->x = lx;
         b->row = rows - 1;
@@ -1355,15 +1814,82 @@ static u32 bar_layout(BarItem *items, u32 n, f32 avail) {
     return rows;
 }
 
+// A switch as an icon: lit when it is on, and its name and state under the pointer.
+static bool icon_button(RectF box, Icon icon, bool lit, const char *tip) {
+    bool hot = ui_hover(box);
+    if (lit)
+        draw_box(box, color_alpha(T.accent, 0.16f), px(4), 0, T.accent);
+    else if (hot)
+        draw_box(box, T.hover, px(4), 0, T.hover);
+    f32 size = roundf(MIN(box.w, box.h) * 0.6f);
+    draw_icon(icon, roundf(box.x + (box.w - size) * 0.5f), roundf(box.y + (box.h - size) * 0.5f),
+              size,
+              lit   ? T.accent
+              : hot ? T.text
+                    : T.dim);
+    ui_tip(box, tip);
+    return ui_click(box);
+}
+
+// Send while the agent is idle, Stop while it works: one round button at the end of the
+// field's first line. Send is dim until there is something to send.
+static bool round_button(RectF b, bool stop, bool ready) {
+    bool hot = ui_hover(b) && (stop || ready);
+    Color c = stop ? T.red : ready ? T.accent : T.dim;
+    draw_box(b,
+             color_alpha(c, hot             ? 0.38f
+                            : stop || ready ? 0.2f
+                                            : 0.08f),
+             b.w * 0.5f, px(1),
+             color_alpha(c, hot             ? 1.0f
+                            : stop || ready ? 0.7f
+                                            : 0.35f));
+    if (stop) {
+        // A small square with soft corners.
+        f32 sq = roundf(b.w * 0.36f);
+        RectF square = {roundf(b.x + (b.w - sq) * 0.5f), roundf(b.y + (b.h - sq) * 0.5f), sq, sq};
+        draw_box(square, c, px(2), 0, c);
+    } else {
+        // An arrow pointing up: a stem under a head two strokes wide.
+        f32 thick = MAX(1, roundf(px(1.5f))), d = roundf(b.w * 0.2f);
+        f32 cx = roundf(b.x + b.w * 0.5f), top = roundf(b.y + b.h * 0.5f - d - thick * 0.5f);
+        draw_rect((RectF){cx - thick * 0.5f, top, thick, 2 * d + thick}, c);
+        for (int i = -4; i <= 4; i++) {
+            f32 o = d * (f32)i / 4.0f;
+            draw_rect((RectF){roundf(cx + o - thick * 0.5f), roundf(top + fabsf(o)), thick, thick},
+                      c);
+        }
+    }
+    ui_tip(b, stop ? "Stop the agent" : "Send (\xe2\x86\xb5)");
+    return ui_click(b) && (stop || ready);
+}
+
+// A request: framed in its color, its icon before its label; filled under the pointer.
+static bool framed_button(RectF box, Icon icon, const char *label, Color color) {
+    bool hot = ui_hover(box);
+    draw_box(box, color_alpha(color, hot ? 0.26f : 0.14f), px(4), MAX(1, px(1)),
+             color_alpha(color, hot ? 0.9f : 0.6f));
+    f32 size = roundf(fm(F_UI).line_height * 0.8f);
+    draw_icon(icon, box.x + px(8), box.y + roundf((box.h - size) * 0.5f), size, color);
+    f32 tx = box.x + px(8) + px(18);
+    draw_text(F_UI, text_fit(F_UI, CS(label), box.x + box.w - px(8) - tx), tx,
+              box.y + roundf((box.h - fm(F_UI).line_height) * 0.5f), color);
+    return ui_click(box);
+}
+
 // A control without a frame: lit under the pointer, with a chevron when it opens a list.
 static bool flat_button(RectF box, const char *label, Color color, bool dropdown) {
     if (ui_hover(box)) draw_box(box, T.hover, px(4), 0, T.hover);
-    f32 room = box.w - px(12) - (dropdown ? px(12) : 0);
-    draw_text(F_SMALL, text_fit(F_SMALL, CS(label), room), box.x + px(6),
-              box.y + roundf((box.h - fm(F_SMALL).line_height) * 0.5f), color);
-    if (dropdown)
-        draw_icon(IC_CHEV_DOWN, box.x + box.w - px(15), box.y + roundf((box.h - px(11)) * 0.5f),
-                  px(11), T.dim);
+    // The text in the middle of the room left of the chevron, as the interface's buttons.
+    f32 room = box.w - (dropdown ? dropdown_room() : 0);
+    Str fit = text_fit(F_UI, CS(label), room - 2 * px(8));
+    f32 x = MAX(roundf(box.x + (room - text_w(F_UI, fit)) * 0.5f), box.x + px(2));
+    draw_text(F_UI, fit, x, box.y + roundf((box.h - fm(F_UI).line_height) * 0.5f), color);
+    if (dropdown) {
+        f32 size = px(10);
+        draw_icon(IC_CHEV_DOWN, roundf(box.x + box.w - px(8) - size * 0.8f),
+                  box.y + roundf((box.h - size) * 0.5f), size, T.dim);
+    }
     return ui_click(box);
 }
 
@@ -1429,7 +1955,7 @@ void agent_view(Page *p, RectF r) {
     // The field is laid out from below, with the height it had in the pass before.
     f32 field_h = ap->input_h > 0 ? ap->input_h : px(64);
     BarItem items[BAR_MAX];
-    u32 item_count = bar_items(ap, working, issue, items);
+    u32 item_count = bar_items(ap, working, issue, local, items);
     // Without the status bar the state of the sync floats over the corner: the row stops
     // short of it.
     f32 bar_w = r.w - 2 * pad - px(8) - (status_bar_h() > 0 ? 0 : px(36));
@@ -1471,19 +1997,36 @@ void agent_view(Page *p, RectF r) {
     }
     RectF frame = {r.x + pad, cy, r.w - 2 * pad, field_h + bar_h};
     f32 ah = 0;
+    // The round button stands at the end of the field's first line; the text makes room for it.
+    f32 ulh = fm(F_UI).line_height, side = roundf(ulh + px(4));
+    RectF round_r = {frame.x + frame.w - side - px(6), cy + px(8) + roundf((ulh - side) * 0.5f),
+                     side, side};
+    f32 text_w_field = frame.w - side - px(10);
+    bool ready = str_trim(te_str(&ap->input)).len > 0;
+    // Heard before the field, drawn after the cover that hides the field's right edge.
+    bool round_hit = !g.painting && round_button(round_r, working, ready);
+    if (!g.painting && round_hit && working) {
+        if (ap->ai) ai_agent_stop(ap->ai);
+        if (ap->acp) acp_cancel(ap->acp);
+        return;
+    }
     // Enter sends; with Shift it is a new line.
     bool enter = g.focus == input_id(ap) && g.ev.kind == EV_KEY_DOWN && !g.ev_used &&
                  g.ev.key == KEY_ENTER && !(g.ev.mods & (MOD_SHIFT | MOD_ALT));
     if (enter) g.ev_used = true;
-    bool send = te_area(&ap->input, input_id(ap), frame.x, cy, frame.w, 2,
+    bool send = te_area(&ap->input, input_id(ap), frame.x, cy, text_w_field, 2,
                         ap->about_proposal ? "What should change in it\xe2\x80\xa6"
-                                           : "Ask about these changes\xe2\x80\xa6",
+                                           : "Message the agent \xe2\x80\x94 Enter sends",
                         &ah, false) ||
-                enter;
+                enter || (round_hit && !working);
     if (!g.painting) ap->input_h = ah;
-    // The field's own frame gives way to the one around the field and the row.
+    // The field's own frame gives way to the one around the field, the button and the row.
+    draw_rect((RectF){frame.x + text_w_field - px(7), cy + px(1), frame.w - text_w_field + px(6),
+                      field_h - px(1)},
+              T.input);
     draw_rect((RectF){frame.x + px(1), cy + field_h - px(7), frame.w - px(2), bar_h + px(6)},
               T.input);
+    if (g.painting) round_button(round_r, working, ready);
     draw_box(frame, color_alpha(T.input, 0), px(6), px(1),
              g.focus == input_id(ap) ? T.accent : T.border);
     f32 bar_y = cy + field_h;
@@ -1493,23 +2036,25 @@ void agent_view(Page *p, RectF r) {
                      bar_row_h() - px(2)};
         bool inert = b->what == BAR_MODEL && !b->dropdown;
         if (inert) {
-            draw_text(F_SMALL, text_fit(F_SMALL, CS(b->label), box.w - px(12)), box.x + px(6),
-                      box.y + roundf((box.h - line) * 0.5f), b->color);
+            draw_text(F_UI, text_fit(F_UI, CS(b->label), box.w - 2 * px(8)), box.x + px(8),
+                      box.y + roundf((box.h - fm(F_UI).line_height) * 0.5f), b->color);
             continue;
         }
-        if (!flat_button(box, b->label, b->color, b->dropdown)) continue;
+        if (b->framed) {
+            if (!framed_button(box, b->icon, b->label, b->color)) continue;
+        } else if (b->icon) {
+            box.w = box.h;
+            if (!icon_button(box, b->icon, b->lit, b->label)) continue;
+        } else if (!flat_button(box, b->label, b->color, b->dropdown)) {
+            continue;
+        }
         switch (b->what) {
         case BAR_CHOOSER:
             ap->menu_open = true;
             ap->menu_x = box.x, ap->menu_y = box.y;
             return;
         case BAR_REVIEW:
-            agent_say(p, ap,
-                      S("Review these changes. Write each comment you would leave as a "
-                        "rev-comment block on the line it is about, and only those that "
-                        "matter: bugs, risks, what is unclear. Then say in a sentence or two "
-                        "what you think of the whole."),
-                      local ? S("Review these changes") : S("Review this pull request"));
+            ask_review(p, ap);
             return;
         case BAR_EXPLAIN:
             agent_say(p, ap,
@@ -1518,9 +2063,8 @@ void agent_view(Page *p, RectF r) {
                             : S("Explain what these changes do and why, file by file, briefly."),
                       issue ? S("Summarise this issue") : S("Explain the changes"));
             return;
-        case BAR_STOP:
-            if (ap->ai) ai_agent_stop(ap->ai);
-            if (ap->acp) acp_cancel(ap->acp);
+        case BAR_FOLLOW:
+            follow_set(ap, !ap->following);
             return;
         case BAR_MODEL:
             ap->pick = 0;
@@ -1533,9 +2077,7 @@ void agent_view(Page *p, RectF r) {
             const AcpOption *o = &opts[b->option];
             int on = toggle_on(o);
             if (on >= 0) {
-                u32 to = o->choices.current == on ? 1 - (u32)on : (u32)on;
-                if (!acp_set_option(ap->acp, o->id, o->choices.items[to].value))
-                    ui_toast("%s cannot change that now", agent_name(ap));
+                set_option(ap, b->option, o->choices.current == on ? 1 - (u32)on : (u32)on);
             } else {
                 ap->pick = (i32)b->option + 1;
                 ap->pick_x = box.x, ap->pick_y = box.y, ap->pick_scroll = 0;
@@ -1624,14 +2166,56 @@ void agent_view(Page *p, RectF r) {
                            x, y, w, T.dim);
         }
     }
+    i64 last_time = 0;
+    usize last_user = SIZE_MAX;
+    bool turn_shown = false;
     for (usize i = 0; i < t->notes.len; i++) {
         const Note *n = &t->notes.items[i];
         Str said = texts[i];
+        // The turn before a message of the person's ends under its last note; the day stands
+        // above the first note of each, and a long silence is a break of its own.
+        // A turn that is over ends before the marks of changed settings that follow it.
+        bool ends = n->kind == NOTE_USER || (note_is_change(n) && turn_over(t, i));
+        if (ends && !about[i] && last_user != SIZE_MAX && !turn_shown) {
+            y += turn_line(t, last_user, x, y, w);
+            turn_shown = true;
+        }
+        if (n->at > 0 && !about[i]) {
+            char when[96] = "";
+            if (!last_time || local_day(last_time) != local_day(n->at)) {
+                struct tm day, now;
+                local_time(n->at, &day);
+                local_time(os_wall_ms(), &now);
+                when_day(&day, &now, when, sizeof when);
+            } else if (n->at - last_time >= PAUSE_MS) {
+                when_length(n->at - last_time, when, sizeof when);
+                snprintf(when + strlen(when), sizeof when - strlen(when), " later");
+            }
+            if (when[0]) {
+                y += px(4);
+                rule_line(when, full_time(n->at), false, x, y, w);
+                y += line + px(10);
+            }
+        }
+        last_time = MAX(last_time, MAX(n->at, n->until));
+        if (n->kind == NOTE_USER && !about[i]) last_user = i, turn_shown = false;
+        if (note_is_change(n) && !about[i]) {
+            // A changed setting, between two rules; Undo while nothing was said after it.
+            bool undo = i + 1 == t->notes.len;
+            y += px(2);
+            Str shown = str_sub(said, 0, MIN(said.len, 200));
+            if (rule_line(fmt("%.*s", STR_ARG(shown)), n->at ? full_time(n->at) : NULL, undo, x, y,
+                          w))
+                act = ACT_UNDO;
+            y += line + px(10);
+            continue;
+        }
         if (about[i]) {
             // Part of the discussion of a proposal: shown with it. Only the proposals such
             // an answer makes anew have their cards here.
             if (n->kind == NOTE_ASSISTANT)
-                y += answer(said, list, count, said_list, said_count, true, x, y, w, &act, &act_id);
+                y += answer(ap, said, list, count, said_list, said_count, true, x, y, w, &act,
+                            &act_id);
             continue;
         }
         switch (n->kind) {
@@ -1647,7 +2231,8 @@ void agent_view(Page *p, RectF r) {
             break;
         }
         case NOTE_ASSISTANT:
-            y += answer(said, list, count, said_list, said_count, false, x, y, w, &act, &act_id) +
+            y += answer(ap, said, list, count, said_list, said_count, false, x, y, w, &act,
+                        &act_id) +
                  px(4);
             break;
         case NOTE_THOUGHT:
@@ -1661,6 +2246,12 @@ void agent_view(Page *p, RectF r) {
             usize nl = str_find_char(said, '\n');
             if (nl < said.len) said.len = nl;
             draw_text(F_SMALL, text_fit(F_SMALL, said, w - px(14)), x + px(14), y, c);
+            // Under the pointer: when the call began, and how long it took once it ended.
+            if (n->at > 0)
+                ui_tip((RectF){x, y, w, line}, n->status != NOTE_RUNNING && n->until > n->at
+                                                   ? fmt("%s \xc2\xb7 %s", clock_text(n->at, true),
+                                                         length_text(n->until - n->at))
+                                                   : clock_text(n->at, true));
             draw_box((RectF){x + px(2), y + px(6), px(5), px(5)}, c, px(3), 0, c);
             y += line + px(4);
             break;
@@ -1673,6 +2264,7 @@ void agent_view(Page *p, RectF r) {
             break;
         }
     }
+    if (!working && last_user != SIZE_MAX && !turn_shown) y += turn_line(t, last_user, x, y, w);
     Str waiting;
     if (ap->wait_shown && !about_of(CS(ap->wait_shown), &waiting)) {
         // Sent, and waiting for the changes to be read.
@@ -1704,9 +2296,16 @@ void agent_view(Page *p, RectF r) {
         y += line + px(8);
     }
     clip_pop();
-    if (!g.painting) ap->content_h = y - y0 + px(16);
+    // Also when painting: what came since the last event is laid out from the next frame on.
+    f32 content_h = y - y0 + px(16);
+    if (g.painting && content_h != ap->content_h) g.dirty = true;
+    ap->content_h = content_h;
     ui_scrollbar(body, ap->content_h, ap->scroll);
 
+    if (act == ACT_UNDO) {
+        undo_change(ap);
+        return;
+    }
     const AgentProposal *pr = act_id && act_id <= count ? &list[act_id - 1] : NULL;
     if (pr) switch (act) {
         case ACT_ACCEPT:
@@ -1721,6 +2320,22 @@ void agent_view(Page *p, RectF r) {
         case ACT_COPY:
             clipboard_set(pr->body);
             ui_toast("Copied");
+            break;
+        case ACT_EDIT:
+            agent_edit_begin(p, pr->id);
+            break;
+        case ACT_SAVE:
+            if (!str_trim(te_str(&ap->edit)).len) {
+                ui_toast("A comment needs some text");
+                break;
+            }
+            agent_edit(p, pr->id, te_str(&ap->edit));
+            ap->editing = 0;
+            ui_focus(0);
+            break;
+        case ACT_CANCEL:
+            ap->editing = 0;
+            ui_focus(0);
             break;
         case ACT_DISCUSS:
             ap->about_proposal = pr->id;

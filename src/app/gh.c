@@ -746,15 +746,25 @@ bool gh_parse_ref(Str text, char *owner, usize ocap, char *repo, usize rcap, u32
     *number = 0;
     *is_issue = false;
     *typed = false;
-    static const char *const prefixes[] = {"https://github.com/", "http://github.com/",
-                                           "github.com/"};
-    bool url = false;
+    static const char *const prefixes[] = {
+        "https://github.com/",    "http://github.com/", "https://www.github.com/",
+        "http://www.github.com/", "github.com/",        "www.github.com/"};
+    bool url = false, other_host = false;
     for (u32 i = 0; i < ARRAY_LEN(prefixes); i++)
         if (str_starts_with(text, str_from_cstr(prefixes[i]))) {
             text = str_sub(text, strlen(prefixes[i]), text.len);
             url = true;
             break;
         }
+    // The link of an installation of GitHub of one's own: only for a pull request or an
+    // issue, since any address names a host and two parts of a path.
+    if (!url && (str_starts_with(text, S("https://")) || str_starts_with(text, S("http://")))) {
+        text = str_sub(text, str_find_char(text, ':') + 3, text.len);
+        usize host_end = str_find_char(text, '/');
+        if (host_end == STR_NPOS) return false;
+        text = str_sub(text, host_end + 1, text.len);
+        url = other_host = true;
+    }
     usize q = str_find_char(text, '?');
     if (q != STR_NPOS) text = str_sub(text, 0, q);
     usize hash = str_find_char(text, '#');
@@ -788,6 +798,7 @@ bool gh_parse_ref(Str text, char *owner, usize ocap, char *repo, usize rcap, u32
     }
     for (usize i = 0; i < num.len && num.ptr[i] >= '0' && num.ptr[i] <= '9' && i < 9; i++)
         *number = *number * 10 + (u32)(num.ptr[i] - '0');
+    if (other_host && !*number) return false;
     copy_str(owner, ocap, o);
     copy_str(repo, rcap, r);
     return true;

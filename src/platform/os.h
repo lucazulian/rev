@@ -9,6 +9,8 @@
 
 // Monotonic clock.
 u64 os_now_ns(void);
+// Wall clock: milliseconds since 1970, as the system's clock says (it can go back).
+i64 os_wall_ms(void);
 void os_sleep_ms(u32 ms);
 u32 os_cpu_count(void);
 

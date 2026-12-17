@@ -576,6 +576,10 @@ static void read_file(AcpAgent *a, const JsonValue *id, const JsonValue *params,
     // "line" counts from 1; "limit" is a number of lines.
     i64 line = json_int(json_get(params, "line"), 1),
         limit = json_int(json_get(params, "limit"), 0);
+    char *rel = a->env->visit ? tool_relative(a->env->root, path->string, arena) : NULL;
+    if (rel)
+        a->env->visit(a->env->user, rel, (u32)CLAMP(line, 1, (i64)UINT32_MAX),
+                      (u32)CLAMP(limit, 0, (i64)UINT32_MAX), TOOL_VISIT_READ);
     usize start = 0;
     for (i64 k = 1; k < line && start < text.len; k++) {
         usize nl = str_find_char(str_sub(text, start, text.len), '\n');
@@ -908,6 +912,7 @@ static void terminal_show(AcpAgent *a, AcpTerminal *t) {
     Str detail = fenced(scratch.arena, str_sub(text, start, text.len), S(""));
     array_clear(&n->detail);
     array_append(&n->detail, (const u8 *)detail.ptr, detail.len);
+    note_touch(n);
     a->transcript.revision++;
     scratch_end(scratch);
 }
@@ -949,6 +954,7 @@ static void show_plan(AcpAgent *a, const JsonValue *entries) {
     if (n && n->kind == NOTE_INFO) {
         array_clear(&n->text);
         array_append(&n->text, (const u8 *)text.ptr, text.len);
+        note_touch(n);
         a->transcript.revision++;
     } else {
         transcript_add(&a->transcript, NOTE_INFO, text);
@@ -1251,6 +1257,58 @@ Str acp_tool_markdown(Arena *arena, const JsonValue *content, const char *image_
     return out;
 }
 
+bool acp_tool_diff_path(const JsonValue *content, Str *path) {
+    for (u32 i = content && content->type == JSON_ARRAY ? content->item_count : 0; i-- > 0;) {
+        const JsonValue *c = content->items[i], *file = json_get(c, "path");
+        if (!str_eq(json_str(json_get(c, "type"), S("")), S("diff"))) continue;
+        if (!file || file->type != JSON_STRING || !file->string.len) continue;
+        *path = file->string;
+        return true;
+    }
+    return false;
+}
+
+bool acp_tool_location(const JsonValue *locations, Str *path, u32 *line) {
+    for (u32 i = locations && locations->type == JSON_ARRAY ? locations->item_count : 0; i-- > 0;) {
+        const JsonValue *at = locations->items[i], *file = json_get(at, "path");
+        if (!file || file->type != JSON_STRING || !file->string.len) continue;
+        i64 n = json_int(json_get(at, "line"), 0);
+        *path = file->string;
+        *line = n > 0 && n <= (i64)UINT32_MAX ? (u32)n : 0; // mutate: ignore: 0 gives 0 anyway
+        return true;
+    }
+    return false;
+}
+
+ToolVisit acp_tool_visit(Str kind) {
+    if (str_eq(kind, S("read"))) return TOOL_VISIT_READ;
+    if (str_eq(kind, S("edit")) || str_eq(kind, S("delete")) || str_eq(kind, S("move")))
+        return TOOL_VISIT_WRITE;
+    return TOOL_VISIT_AT;
+}
+
+// Tells whoever follows the agent where a tool call says it is. Only while it answers: an
+// agent that loads a session tells its old calls again, and nobody is to be led through those.
+// A call that shows a diff changes that file whatever its kind says, and one with no
+// locations is at the file of its diff.
+static void visit_locations(AcpAgent *a, const JsonValue *locations, const JsonValue *content,
+                            ToolVisit how, bool done) {
+    Str path, diff;
+    u32 line = 0;
+    if (!a->env->visit || a->state != ACP_WORKING) return;
+    bool diffs = acp_tool_diff_path(content, &diff);
+    if (diffs) how = TOOL_VISIT_WRITE;
+    if (how == TOOL_VISIT_WRITE && done) how = TOOL_VISIT_WROTE;
+    if (!acp_tool_location(locations, &path, &line)) {
+        if (!diffs) return;
+        path = diff;
+    }
+    ArenaMark scratch = scratch_begin(NULL);
+    char *rel = tool_relative(a->env->root, path, scratch.arena);
+    if (rel) a->env->visit(a->env->user, rel, line, 0, how);
+    scratch_end(scratch); // mutate: ignore: only the scratch arena would grow
+}
+
 static void on_update(AcpAgent *a, const JsonValue *params) {
     const JsonValue *u = json_get(params, "update");
     Str kind = json_str(json_get(u, "sessionUpdate"), S(""));
@@ -1306,6 +1364,14 @@ static void on_update(AcpAgent *a, const JsonValue *params) {
         }
         if (str_eq(status, S("completed"))) n->status = NOTE_DONE;
         if (str_eq(status, S("failed"))) n->status = NOTE_FAILED;
+        // The kind comes with the call, and an update may leave it out.
+        const JsonValue *call_kind = json_get(u, "kind");
+        if (call_kind && call_kind->type == JSON_STRING)
+            n->visit = (u8)acp_tool_visit(call_kind->string);
+        note_touch(n);
+        if (n->status != NOTE_FAILED)
+            visit_locations(a, json_get(u, "locations"), content, (ToolVisit)n->visit,
+                            n->status == NOTE_DONE);
         // A terminal of Rev's in it: its output is shown under the call as it comes.
         for (u32 i = 0; content && content->type == JSON_ARRAY && i < content->item_count; i++) {
             if (!str_eq(json_str(json_get(content->items[i], "type"), S("")), S("terminal")))
@@ -1393,7 +1459,9 @@ static void on_response(AcpAgent *a, const JsonValue *msg) {
             open_session(a, false);
             return;
         }
-        // It told the whole conversation again: the copy kept is not needed.
+        // It told the whole conversation again: the copy kept is not needed, but for when
+        // each thing was said, which the telling does not carry.
+        transcript_take_times(&a->transcript, &a->history);
         transcript_clear(&a->history);
         copy(a->session, sizeof a->session, str_from_cstr(a->load));
         a->state = ACP_READY;
@@ -1454,8 +1522,10 @@ static void on_response(AcpAgent *a, const JsonValue *msg) {
         acp_answer(a, NULL);
         Str reason = json_str(json_get(result, "stopReason"), S(""));
         for (usize i = 0; i < a->transcript.notes.len; i++)
-            if (a->transcript.notes.items[i].status == NOTE_RUNNING)
+            if (a->transcript.notes.items[i].status == NOTE_RUNNING) {
                 a->transcript.notes.items[i].status = NOTE_DONE;
+                note_touch(&a->transcript.notes.items[i]);
+            }
         usize notes = a->transcript.notes.len;
         if (error)
             transcript_add(&a->transcript, NOTE_ERROR, str_from_cstr(why));

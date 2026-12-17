@@ -70,7 +70,7 @@ with the scopes `repo` and `read:org`.
   comments marked and walked with `N`/`P`, "New changes" since the last Done.
 - **Pull requests and issues**: Discussion / Changes / Commits (`D` / `C` / `O`), merge status
   card (checks, reviews, unresolved threads), merge with the method chosen then (`Shift M`),
-  close/reopen, mark ready.
+  close/reopen, mark ready. A bot's `<details>` sections start closed, as on GitHub.
 - **Changes**: the repository is cloned in the background; every hunk can be marked reviewed
   (it stays so across rebases, since it is keyed by its content), filters Unreviewed /
   Reviewed / All, `E` shows the unchanged lines, `Shift C` comments on a line (hold it and move
@@ -93,7 +93,9 @@ with the scopes `repo` and `read:org`.
   Claude Code sign-in, with no API key; Rev downloads it when it is not installed. It answers
   questions about the changes, explains a line, some lines or a file (`Shift X`, or the
   buttons under the field of a new comment), and proposes review comments that you accept as
-  drafts, discuss until they read right, or dismiss. With an external agent you choose its
+  drafts, edit, discuss until they read right, or dismiss. **Review PR** in the panel, or
+  Review with agent in the `⋯` menu, asks for a review; Follow keeps the page on the lines the
+  agent reads. With an external agent you choose its
   model, its mode and its other options in the row under the text; a line of figures says
   what the conversation used; the panel's left edge is dragged to resize it. It only reads;
   nothing is posted until you submit the review. The checks run it against stand-ins only: see
@@ -103,7 +105,9 @@ with the scopes `repo` and `read:org`.
   settings Rev also measures itself (input to frame, requests, git commands) and writes
   crash and hang reports; nothing leaves the computer. See
   [documentation/status-bar.md](documentation/status-bar.md).
-- **Navigation**: tabs with their own history (Cmd `[` / `]`), launcher (Cmd T), Go to menu
+- **Navigation**: tabs with their own history (Cmd `[` / `]`), launcher (Cmd T: also finds
+  pull requests and issues by link, title, author, branch or label, reviewed ones included,
+  among those seen and on GitHub), Go to menu
   (`G`, twice for a new tab), Cmd W, Cmd Shift T, Ctrl Tab, and `/` to show the shortcut of
   everything on screen.
 

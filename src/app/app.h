@@ -85,6 +85,12 @@ typedef enum Icon {
     IC_AGENT,
     IC_REFRESH,
     IC_PENCIL,
+    IC_FOLLOW, // a sight: the view keeps the agent in sight
+    IC_AGENTS, // one agent over several
+    IC_BOLT,   // quicker answers
+    IC_COPY,
+    IC_SEND, // an arrow pointing up
+    IC_STOP, // a square
     IC_COUNT
 } Icon;
 
@@ -588,6 +594,12 @@ typedef struct Page {
     // The agent's panel (agentpanel.c): kept while the page is.
     struct AgentPanel *agent;
     bool agent_open;
+    // Where the agent last was in a file while the person follows it: tinted in the diff and
+    // in Files for a while (agent_mark).
+    char agent_path[512];
+    u32 agent_first, agent_last; // lines, from 1; 0 and 0: the file, no line in particular
+    u8 agent_how;                // a ToolVisit (ai/tools.h): it read, wrote, or works there
+    u64 agent_ns;                // when; 0: nowhere
     // PG_CONFIG: the text is in `comment`
     bool config_loaded;
     f32 config_h;
@@ -796,6 +808,7 @@ extern App g;
 // ------------------------------------------------------------------------------------------
 
 void theme_set(bool dark);
+bool theme_dark(void);
 f32 px(f32 points); // points to framebuffer pixels
 FontMetrics fm(int font);
 f32 text_w(int font, Str s);
@@ -866,6 +879,13 @@ void te_code(TextEdit *t, u64 id, f32 x, f32 y, f32 w, bool readonly, const u8 *
 
 // Markdown, wrapped to w. Returns its height; draws when painting. Links can be clicked.
 f32 md_draw(Str text, f32 x, f32 y, f32 w);
+// The HTML that GitHub's comments carry, made into what the Markdown reader knows: <strong>
+// and <em> as emphasis, a <picture> as its image for the theme (its dark source when `dark`),
+// and the lines of <dl> and <dd> that only lay a <details> out left out. In the arena.
+Str md_prepare(Arena *arena, Str text, bool dark);
+// The first <details> of the text, outside code: what comes before it, its <summary>, what it
+// holds and what follows its </details>. False when there is none.
+bool md_details(Str text, Str *before, Str *summary, Str *body, Str *after);
 void md_cache_clear(void);
 // Between the two, nothing is drawn and nothing is clicked: for measuring.
 void measure_begin(void);
@@ -1033,6 +1053,8 @@ void dv_reload(DiffView *dv);
 void dv_view(DiffView *dv, RectF r, Item *item, Page *page);
 u32 dv_unreviewed(DiffView *dv, u32 *total);
 bool dv_has_line(DiffView *dv, Str path, u32 line, bool left);
+// Whether the loaded diff has a file at `path`.
+bool dv_has_file(DiffView *dv, Str path);
 
 // One line of code, colored by its language; the spans are words changed (diffview.c).
 void code_draw(Str path, Str text, const DiffSpan *spans, u32 span_count, Color mark, f32 x, f32 y);
@@ -1085,6 +1107,7 @@ typedef struct AgentProposal {
     Str body;      // as the agent last wrote it
     u32 revisions; // how many times it rewrote it
     u8 state;      // AP_*
+    bool edited;   // body is the person's version of the agent's last text
 } AgentProposal;
 // Reads the proposals out of what an agent said: <rev-comment path=".." line="N"> blocks and
 // <rev-summary>. A block with id="N" rewrites proposal N. Adds to list (at most cap), and
@@ -1101,6 +1124,7 @@ Str agent_context(Arena *arena, const Item *it, Str diff);
 RectF agent_split(Page *p, RectF r, RectF *panel);
 void agent_view(Page *p, RectF r);
 void agent_toggle(Page *p);
+void agent_review(Page *p); // opens the panel and asks for a review of the changes
 void agent_free(struct AgentPanel *ap);
 void agent_poll_all(void); // main thread: lets every agent at work go on
 // Asks about a part of the changes: `label` names it ("src/a.c:10-12"), `text` is its lines.
@@ -1112,6 +1136,9 @@ u32 agent_proposals(Page *p, AgentProposal **out);
 void agent_accept(Page *p, u32 id);
 void agent_dismiss(Page *p, u32 id);
 void agent_discuss(Page *p, u32 id, Str text);
+// The person's own text for proposal `id`, in place of the agent's, until the agent writes the
+// proposal again.
+void agent_edit(Page *p, u32 id, Str body);
 // What the person answered to a proposal, in order, in the frame's arena.
 // What was said about the proposals since they were made, in order: the person's answers
 // and the agent's. In the frame's arena.
@@ -1121,7 +1148,45 @@ typedef struct AgentSaid {
     Str text;
 } AgentSaid;
 u32 agent_said(Page *p, AgentSaid **out);
+// Where the page's followed agent was in `path`: whether line `line` (from 1) is marked, how
+// strongly it is still tinted (0 to 1), and for the first marked line the badge it carries
+// ("AGENT · reading"), else "". A line 0 asks for the file: whether the agent is there.
+bool agent_mark(Page *p, Str path, u32 line, f32 *tint, const char **badge);
+// The badge of agent_mark, at the end of a line of text drawn up to `x`.
+void agent_badge(const char *badge, f32 x, f32 y, f32 lh, f32 right);
 void app_wake(void *user); // main.c: wakes the event loop from any thread
+
+// --- history.c: the pull requests and issues Rev has seen, for the launcher to find --------------
+
+typedef struct HistoryHit {
+    char owner[64], repo[104];
+    u32 number;
+    ItemKind kind;
+    ItemState state;
+    char title[300], author[64], branch[160], base[160], labels[200];
+    i64 updated;   // on GitHub, seconds since 1970; 0 when not known
+    bool reviewed; // the person submitted a review of it, or marked it Done
+    bool remote;   // found by GitHub's search, never opened in Rev
+} HistoryHit;
+
+// After inbox_load: what the inbox knows, then cache/ of the data folder, read in the background.
+void history_start(void);
+void history_scan_done(void *arg);   // main thread: what the reading of cache/ found
+void history_remote_done(void *arg); // main thread: what GitHub's search found
+// An item's data arrived, or it was marked Done: the history learns it.
+void history_note(const Item *it);
+// Whether every word of the query names the item (its title, number, repository, author,
+// branches or labels; "#12" its number, "@ada" its author), or the query's letters are in its
+// title in order; and how well, higher being better.
+bool history_match(const HistoryHit *h, Str query, i32 *score);
+// The items that match, best first, at most cap: those Rev has seen, then those GitHub's
+// search found among the items the person reviewed or is involved in. GitHub is asked once
+// the typing has paused for a moment, once per text.
+u32 history_search(Str query, HistoryHit *out, u32 cap);
+bool history_searching(void); // cache/ is still being read, or GitHub is being asked
+const HistoryHit *history_find(const char *owner, const char *repo, u32 number);
+void history_clear(void); // for the tests
+
 // diffview.c: the lines a comment would be on, as text; false when the diff shows no such line.
 bool dv_lines(DiffView *dv, Str path, u32 line, u32 start, bool left, Str *quote);
 
@@ -1177,6 +1242,7 @@ typedef struct Image {
 // cannot be had. Only https, and http to this machine.
 const Image *image_find(Str url);
 void image_draw(const Image *im, RectF r);
+bool image_is_svg(Str data); // drawn by the system at twice its size
 // A person's avatar, round, size points wide; a circle with their initial until it arrives.
 // Returns size.
 f32 avatar_draw(Str login, f32 x, f32 y, f32 size);

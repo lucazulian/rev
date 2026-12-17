@@ -106,6 +106,7 @@ Everything outside `src/app` is a layer under the application (see "Do not edit"
 | `agentpanel.c` | The agent's panel beside a pull request or a local review: the conversation with a model or an external agent, the comments it proposes (accepted, discussed, dismissed), an external agent's model and options, the figures of the conversation, the panel's width, what is kept on disk |
 | `statusbar.c` | The status bar at the bottom: the meters of frames, processor and memory, the performance panel, the telemetry panel; what the main loop reports to `src/telemetry` |
 | `menus.c` | The menu bar of macOS: the table of items, which are grey, what choosing one does |
+| `history.c` | The pull requests and issues seen before, read from the cache, and the search of GitHub that finds them for the launcher |
 | `images.c` | Pictures from the network: the images of Markdown and the avatars; downloaded in the pool, kept in `images/` of the data folder, made into textures within a budget |
 | `cli.c` | `rev review`, `rev open`, `rev agent`, the hand-over to a running Rev, Install CLI, the icon as PNG |
 

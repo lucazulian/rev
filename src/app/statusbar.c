@@ -516,13 +516,16 @@ static f32 telemetry_item(f32 right, f32 top, f32 h) {
         snprintf(label, sizeof label, "Telemetry");
     }
     const char *count = t->unseen ? fmt("%u", MIN(t->unseen, 999u)) : "";
-    f32 pad = px(6), icon = t->unseen ? px(14) : 0;
+    // The place of the warning and its count is kept while there is none, when there can be
+    // one: the button is as wide with it as without.
+    f32 pad = px(6), icon = tel_diagnostics_on() || t->unseen ? px(14) : 0;
     // As wide as the widest reading format_ms gives under ten seconds, so the button and what
     // is left of it stay still while the number changes.
     f32 label_w = MAX(text_w(F_SMALL, CS(label)), MAX(text_w(F_SMALL, S("Input 88.88 ms")),
                                                       text_w(F_SMALL, S("Input 8888 ms"))));
     f32 w = ceilf(label_w) + 2 * pad;
-    if (t->unseen) w += icon + ceilf(text_w(F_SMALL, CS(count))) + pad;
+    if (icon > 0)
+        w += icon + pad / 2 + ceilf(MAX(text_w(F_SMALL, CS(count)), text_w(F_SMALL, S("888"))));
     RectF box = {right - w, top, w, h};
     draw_box(box, T.raised, px(5), MAX(1, px(1)), T.border);
     f32 ty = top + (h - fm(F_SMALL).line_height) / 2;

@@ -28,6 +28,14 @@ typedef enum ToolMode {
 const char *tool_mode_name(ToolMode m); // "ask", "auto", "plan"
 bool tool_mode_parse(Str name, ToolMode *out);
 
+// What an agent does at a file it is at (ToolEnv.visit).
+typedef enum ToolVisit {
+    TOOL_VISIT_AT,    // it says it works there
+    TOOL_VISIT_READ,  // it reads it
+    TOOL_VISIT_WRITE, // it is about to change it, or changes it
+    TOOL_VISIT_WROTE, // it has changed it
+} ToolVisit;
+
 typedef struct ToolEnv {
     const char *root; // the folder the files are in, absolute: a worktree
     // When set, the files are read from this commit of the repository in `root` (which may
@@ -43,6 +51,11 @@ typedef struct ToolEnv {
     // What the person is reviewing and how to answer, quoted in the system prompt of Rev's
     // own agent. May be NULL.
     const char *brief;
+    // The agent is at a file: it reads it, writes it, or says it works there (`how`). `path`
+    // is relative to `root`; `line` counts from 1, 0 is no line in particular; `lines` is how
+    // many it reads from there, 0 to the end or not known. Called on the thread that polls the
+    // agent, for whoever follows it and shows where it is. May be NULL.
+    void (*visit)(void *user, const char *path, u32 line, u32 lines, ToolVisit how);
     // Commands of an external agent.
     u8 mode;         // ToolMode
     bool commands;   // the person allowed commands in this folder
@@ -68,6 +81,9 @@ const char *tool_replace(Arena *arena, Str text, Str old, Str new_text, bool all
 // The text of a file of the folder: the person's, or the disk's. NULL, or why it is not given.
 const char *tool_file_text(const ToolEnv *env, const char *abs, Arena *arena, Str *out,
                            bool *exists);
+// The path of a file of the folder relative to `root`, from what a model or an agent names
+// (relative, or absolute inside the folder), in arena. NULL when it is not one of the folder.
+char *tool_relative(const char *root, Str path, Arena *arena);
 // Whether a path a model names can be handed to git as a path of a commit: relative, with
 // no part that is ".." or ".git", and nothing git would read as an option or a revision.
 bool tool_path_ok(Str path);

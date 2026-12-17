@@ -15,7 +15,7 @@ and the lines added and removed. On the right:
 | --- | --- |
 | Review | Opens the [review dialog](reviews.md); it shows the number of draft comments |
 | Done (Shift `D`) | Removes the item from the inbox. When it is not in the inbox the button is **Add to inbox** |
-| `⋯` (`M`) | The menu: Done, Mark for later, Add to inbox, Refresh, Copy GitHub link, Open on GitHub |
+| `⋯` (`M`) | The menu: Done, Mark for later, Add to inbox, Refresh, Review with agent (a pull request: opens the [agent's panel](agent.md) and asks it for a review; while the agent works it only says so), Copy GitHub link, Open on GitHub |
 
 ### The discussion
 
@@ -41,6 +41,26 @@ are written: as wide as the file, or as the tag's `width`, in points, and never 
 column or taller than 640 points. An image no taller than a line (a badge) sits in the text; a
 taller one has a line of its own. Clicking an image opens its link, or the image itself when it
 has none. Until an image arrives, and when it cannot be had, it is shown as a link, as before.
+An SVG is shown at the size its file gives.
+
+### HTML in comments
+
+Comments written by tools often carry HTML. Rev reads the parts that matter, as GitHub does:
+
+- `<details>` with its `<summary>`: the summary, with a chevron, stands for the section, which
+  starts closed. Clicking the summary opens it or closes it again. Sections inside sections
+  work the same way. Rev remembers the last 128 opened while it runs.
+- `<picture>`: the image of its `<source>` for `prefers-color-scheme: dark` in the dark theme,
+  its `<img>` otherwise.
+- `<strong>` and `<b>` are bold, `<em>` and `<i>` italic.
+- The `<dl>` and `<dd>` lines that only lay out a `<details>` are left out, with the `<br>`
+  right after `<dd>`.
+
+A link's underline runs under the spaces between its words.
+
+A block of code shows **Copy** at its top right while the pointer is over it: it copies the
+code, without the block's fences, and says "Copied" for two seconds. The same holds for code
+in the agent's panel and in the preview of a comment.
 
 Pictures are downloaded in the background, a few at a time, from any `https` address (and
 `http` to this machine, for the tests), and kept in `images/` of the
@@ -145,5 +165,8 @@ now. When a fetch fails, what was fetched before stays on screen.
   machine). Against github.com, the GraphQL request was run by hand on a private repository and
   its signed address downloaded without a token; Rev itself downloading from github.com and its
   avatars has not been run by a check.
+- Other HTML tags are left out, their text kept: no headings, tables or lists written in HTML,
+  no `<details open>` (every section starts closed), no `<source>` chosen by size. Which
+  sections are open is forgotten when Rev quits.
 - Up to 1000 timeline entries, 2000 review comments and 300 commits per item are read.
 - Branch protection rules are not read: "Merging is blocked" does not say by which rule.

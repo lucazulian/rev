@@ -37,7 +37,9 @@ def png(w, h, rgb):
             + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
-IMAGES = {"diagram": (320, 120, (70, 130, 220)), "badge": (60, 16, (40, 170, 90))}
+IMAGES = {"diagram": (320, 120, (70, 130, 220)), "badge": (60, 16, (40, 170, 90)),
+          "inside": (80, 40, (200, 120, 60)), "light": (120, 30, (230, 230, 230)),
+          "dark": (120, 30, (40, 40, 40))}
 ASSET = "7387a75a-4193-4150-a2d1-1c29c493db1f"
 ATTACHED = "http://127.0.0.1:%d/user-attachments/assets/%s" % (PORT, ASSET)
 SIGNED = "http://127.0.0.1:%d/private-user-images/1/2-%s.png?jwt=test&amp;v=1" % (PORT, ASSET)
@@ -64,7 +66,16 @@ state = {
         3: [{"id": 601, "user": user("linus"), "created_at": iso(2 * D),
              "body": "I can reproduce this on Linux.\n\n```\n$ ./widgets\ngear: -3\n```"},
             {"id": 602, "user": user("grace"), "created_at": iso(5 * H),
-             "body": "@tester do you know where the sign is lost?"}],
+             "body": "@tester do you know where the sign is lost?"},
+            # A bot's comment as such bots write them: a picture for each theme, sections in
+            # <details> that GitHub shows closed, the layout of <dl> and <dd> inside them.
+            {"id": 603, "user": user("rabbit"), "created_at": iso(4 * H),
+             "body": "<picture><source media=\"(prefers-color-scheme: dark)\" "
+                     "srcset=\"http://127.0.0.1:%d/images/dark.png\"><img "
+                     "src=\"http://127.0.0.1:%d/images/light.png\" alt=\"Score\"></picture>\n\n"
+                     "<details>\n<summary><strong>Walkthrough</strong></summary>\n<dl>\n<dd>\n<br>\n\n"
+                     "Inside the section <img src=\"http://127.0.0.1:%d/images/inside.png\">\n\n"
+                     "</dd>\n</dl>\n</details>\n\nAfter it." % (PORT, PORT, PORT)}],
     },
     "review_comments": [
         {"id": 701, "pull_request_review_id": 801, "user": user("linus"), "path": "src/widget.c",
@@ -210,6 +221,18 @@ class Handler(BaseHTTPRequestHandler):
                             "repository": {"full_name": "acme/widgets"}})
             return self.send(200, out)
         if p == "/search/issues":
+            # The launcher's search of what the person reviewed or is involved in: #7, which Rev
+            # knows, and #9, which it never saw. The inbox's own search finds nothing.
+            words = q.get("q", [""])[0]
+            if "reviewed-by:" in words or "involves:" in words:
+                log("GET", self.path, {})
+                if "scaling" in words:
+                    found = [dict(issue_json(7), state="closed"),
+                             {"number": 9, "title": "Scaling of the old widgets", "user": user("ada"),
+                              "state": "closed", "updated_at": iso(40 * D),
+                              "html_url": "https://github.com/acme/widgets/pull/9",
+                              "pull_request": {"url": "x", "merged_at": iso(40 * D)}}]
+                    return self.send(200, {"total_count": len(found), "items": found})
             return self.send(200, {"total_count": 0, "items": []})
         if parts[:3] == ["repos", "acme", "widgets"]:
             rest = parts[3:]

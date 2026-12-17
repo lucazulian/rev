@@ -18,10 +18,10 @@ wait 2500
 wait idle
 shot $OUT/agent-review.bmp
 # Accept, on the first proposal in the panel
-click 977 261
+click 977 291
 wait 300
 # Discuss, on the second proposal where it is in the diff
-click 460 544
+click 510 544
 wait 200
 text Ask for a test instead.
 key enter cmd
@@ -32,7 +32,7 @@ shot $OUT/agent-discussed.bmp
 click 388 647
 wait 300
 # Use as summary
-click 1005 553
+click 1005 583
 wait 300
 # Review, in the header: the summary is its text
 click 783 92
@@ -41,4 +41,23 @@ shot $OUT/agent-dialog.bmp
 key enter cmd
 wait 1500
 wait idle
+# Review with agent, in the menu of the pull request: the panel asks for a review again
+key m
+wait 200
+key v
+wait 2500
+wait idle
+shot $OUT/agent-menu-review.bmp
+# Edit, on the first proposal of that review in the panel: the text is the person's, and it is
+# the one accepted as a draft
+click 1037 409
+wait 300
+key a cmd
+text Please cover the empty name too.
+key enter cmd
+wait 300
+wait idle
+shot $OUT/agent-edited.bmp
+click 977 409
+wait 300
 quit
