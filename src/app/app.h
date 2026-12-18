@@ -27,7 +27,7 @@
 #include "text/diff.h"
 #include "workspace/review.h"
 
-#define REV_VERSION "0.6.0"
+#define REV_VERSION "0.7.0"
 #define REV_NAME "Rev"
 
 #ifdef __APPLE__
