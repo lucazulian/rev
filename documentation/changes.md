@@ -24,6 +24,13 @@ a header folds the file.
 
 Inside a changed line, the words that changed are marked. Code is colored by its language.
 
+A line wider than the view stays inside it. The wheel or the trackpad moved sideways, or `H`
+and `L` (or Left and Right), move the code of every file together under the line numbers,
+which stay; a bar at the bottom of the view shows how far, and can be dragged. The code goes
+as far as the end of the widest line painted so far, so the bar shortens when a wider line
+comes into view. Changing the filter, folding or unfolding a file, and a diff read again put
+the code back at its left edge; so does jumping to a file from the tree.
+
 `E`, or "Show unchanged lines", shows each file whole instead of three lines around each
 change; `E` again goes back.
 
@@ -54,6 +61,7 @@ The marks are kept on this computer (see [storage.md](storage.md)); they are not
 | `J`, `K` | Next, previous line, thread or file header |
 | Ctrl `K`, Ctrl `M`, Ctrl `J` | The cursor to the top, middle, bottom of the view |
 | Ctrl `D`, Ctrl `U` | Half a page |
+| `H`, `L`, Left, Right | The code to the left, to the right |
 | `N`, `P` | Next, previous thread |
 
 Contextual keys act on the line under the pointer, when the pointer moved last, else on the
@@ -104,7 +112,17 @@ In the diff of one commit, only the threads that sit exactly on its lines are sh
   The button released elsewhere comments on the line it was pressed on.
 - Dragging from the `+` is checked by `make test` in a local review, not on a pull request;
   holding Shift `C` has no check.
-- Lines longer than 600 bytes are cut.
+- Lines longer than 10000 bytes are cut there, as are those of the Files view.
+- Long lines are not wrapped. A wheel without a sideways axis needs the keys, the bar, or
+  Shift where the system turns that into a sideways scroll (macOS does); the wheel moves the
+  code sideways only with the pointer over the code, not over the line numbers. What is past
+  the 10000 bytes of a cut line cannot be reached.
+- After hunks are marked reviewed and leave the view, the code can still be moved as far as
+  the widest line that was there, until the filter changes.
+- The wheel and the bars are checked by unit tests of the scrolling itself, not in the diff:
+  that the code stays inside its file, that the numbers stay, the keys, and the return to the
+  left edge were looked at in pictures of a local review, with lines of Chinese and Japanese
+  characters and emoji. None of it was tried with a real trackpad, nor on a pull request.
 - Whitespace changes cannot be hidden.
 - Syntax colors come from a small built-in lexer (keywords, strings, comments, numbers), not a
   grammar per language.

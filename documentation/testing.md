@@ -27,7 +27,7 @@ in about 15 seconds, with no window, so it works on a machine without a display.
 | `tests/test_git.c`, `test_review.c` | Reading git's output; the store of reviewed changes |
 | `tests/test_hosting.c`, `test_tls.c` | The GitHub requests against `fake_github` (a stand-in in C, started as a child process); TLS |
 | `tests/test_properties.c` | Properties of those layers |
-| `tests/test_app.c` | The application's own logic: settings, the two themes, the keymap, the tabs of `settings.json` and `keymap.json` with their colors and their check, the inbox's groups, local threads, the outbox, diffs read from git, syntax colors, reading GitHub's answers and links of GitHub and GitHub Enterprise, the launcher's search of the pull requests seen before and of the cache, the addresses of images and avatars, the signed addresses read from rendered HTML, making pictures smaller and round, what the agent of the panel is told and the comments it proposes, reactions read from GraphQL and from REST and shown with those still in the outbox or just taken by GitHub; examples and properties |
+| `tests/test_app.c` | The application's own logic: settings, the two themes, the keymap, the tabs of `settings.json` and `keymap.json` with their colors and their check, the inbox's groups, local threads, the outbox, diffs read from git, syntax colors, reading GitHub's answers and links of GitHub and GitHub Enterprise, the launcher's search of the pull requests seen before and of the cache, the addresses of images and avatars, the signed addresses read from rendered HTML, making pictures smaller and round, what the agent of the panel is told and the comments it proposes, reactions read from GraphQL and from REST and shown with those still in the outbox or just taken by GitHub, scrolling with the wheel and by dragging the thumb of a scrollbar, down and sideways; examples and properties |
 | `tests/test_prop.c` | The property framework itself |
 
 Property tests and mutation testing have their own page:
@@ -99,7 +99,7 @@ from the top left of the window, whose size is 1400x900 in the tests (`--size`).
 | `cmdclick <x> <y>` | The same with Cmd held |
 | `move <x> <y>` | Moves the pointer |
 | `press <x> <y>`, `release <x> <y>` | Moves the pointer there and presses, or releases, the button: the two ends of a drag |
-| `scroll <x> <y> <dy>` | Scrolls at that point |
+| `scroll <x> <y> <dy> [dx]` | Scrolls at that point: a negative `dy` goes down, a negative `dx` to the right |
 | `wait <ms>` | Lets the application run for that long |
 | `wait idle` | Waits until no background work is left |
 | `menu <path>` | Chooses an item of the menu bar, as a click would: `menu File > New Tab`. Prints `menu <path>: chosen`, `disabled` or `not found` (always `not found` where there is no menu bar) |

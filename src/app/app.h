@@ -552,7 +552,9 @@ typedef struct DiffView {
     Array(DiffRow) rows;
     bool rows_dirty;
     f32 scroll, tree_scroll, content_h;
-    u32 cursor; // a row
+    f32 scroll_x; // the code moved sideways, under the line numbers that stay
+    f32 code_w;   // the widest line painted since what is shown last changed
+    u32 cursor;   // a row
     bool tree_focus;
     u32 tree_cursor;
     Array(u32) collapsed; // files folded, by hash of the path
@@ -830,6 +832,13 @@ typedef struct App {
     bool focus_req;    // the focus changes at the end of this pass
     bool swallow_text; // the text of a key that was a shortcut is not typed
     u64 te_drag;       // the field a selection is dragged in
+    // A scrollbar is dragged by its thumb. Whether the pointer is on one is known from the
+    // pass before, so that a press on it is taken before the rows under it hear it; the one
+    // dragged is known by the address of its offset, which is only ever compared.
+    bool scroll_hot;        // the pointer was on a thumb in the last pass
+    bool scroll_press;      // the button went down on it: the scrollbar there takes the drag
+    const f32 *scroll_drag; // the offset being dragged
+    f32 scroll_grab;        // from the start of the thumb to where it was pressed
     f32 clip_stack[16][4];
     u32 clip_count;
     char tooltip[300];
@@ -946,7 +955,8 @@ void logo_icon(int size, u8 *rgba);
 void draw_logo(f32 x, f32 y, f32 size);
 void clip_push(RectF r);
 void clip_pop(void);
-bool clip_visible(f32 y, f32 h); // whether a band of the current clip shows
+bool clip_visible(f32 y, f32 h);   // whether a band of the current clip shows
+bool clip_visible_x(f32 x, f32 w); // the same for a column
 
 u64 ui_id(const char *name, u64 salt);
 bool ui_hover(RectF r);
@@ -958,9 +968,17 @@ void ui_use(void);
 void ui_focus(u64 id);
 void ui_toast(const char *fmt, ...) REV_PRINTF(1, 2);
 void ui_tip(RectF r, const char *text);
-// A scroll offset moved by the wheel over r and kept within the content.
+// A scroll offset moved by the wheel over r, or by dragging the thumb of its scrollbar, and
+// kept within the content. The bar is along the right edge of r; the _x pair is for content
+// wider than r, with the bar along the bottom, and hears the wheel only when it is turned
+// more sideways than up or down, so that a trackpad scrolling down does not drift.
 void ui_scroll(RectF r, f32 content_h, f32 *scroll);
 void ui_scrollbar(RectF r, f32 content_h, f32 scroll);
+// Called at the start of a pass, once the event is known and before any view: true when the
+// event is a press on the thumb of a scrollbar, which then takes it.
+bool ui_scroll_begin(void);
+void ui_scroll_x(RectF r, f32 content_w, f32 *scroll);
+void ui_scrollbar_x(RectF r, f32 content_w, f32 scroll);
 // A key as it is written beside an action ("\xe2\x8c\x98T"), the person's own when keymap.json
 // gave the action one; "" when it has none. In the frame's arena.
 const char *ui_key_text(u32 key, u32 mods);
@@ -1222,8 +1240,9 @@ bool dv_has_line(DiffView *dv, Str path, u32 line, bool left);
 // Whether the loaded diff has a file at `path`.
 bool dv_has_file(DiffView *dv, Str path);
 
-// One line of code, colored by its language; the spans are words changed (diffview.c).
-void code_draw(Str path, Str text, const DiffSpan *spans, u32 span_count, Color mark, f32 x, f32 y);
+// One line of code, colored by its language; the spans are words changed (diffview.c). Returns
+// where the line ends.
+f32 code_draw(Str path, Str text, const DiffSpan *spans, u32 span_count, Color mark, f32 x, f32 y);
 
 // files.c
 void files_view(Page *p, RectF r, const char *dir, const char *rev, bool worktree);

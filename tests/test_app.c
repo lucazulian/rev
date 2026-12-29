@@ -3235,6 +3235,249 @@ PROP(md_prop_any_comment_is_prepared_and_split_without_harm, 400) {
     }
 }
 
+// One pass of a view that only scrolls: what main.c does with an event before the views, then
+// the view's ui_scroll and ui_scrollbar. The window is 1000 by 1000, one point a pixel.
+static bool scroll_pass(Event ev, RectF r, f32 content, f32 *scroll, bool sideways) {
+    g.scale = 1;
+    g.w = g.h = 1000;
+    g.painting = false;
+    g.clip_count = 0;
+    g.ev = ev;
+    g.ev_used = false;
+    if (ev.kind == EV_MOUSE_MOVE || ev.kind == EV_MOUSE_DOWN || ev.kind == EV_MOUSE_UP)
+        g.mx = ev.x, g.my = ev.y;
+    bool on_scrollbar = ui_scroll_begin();
+    if (sideways) {
+        ui_scroll_x(r, content, scroll);
+        ui_scrollbar_x(r, content, *scroll);
+    } else {
+        ui_scroll(r, content, scroll);
+        ui_scrollbar(r, content, *scroll);
+    }
+    return on_scrollbar;
+}
+
+static Event wheel_at(f32 x, f32 y, f32 dx, f32 dy) {
+    return (Event){.kind = EV_SCROLL, .x = x, .y = y, .scroll_x = dx, .scroll_y = dy};
+}
+
+static Event mouse_at(EventKind kind, f32 x, f32 y) {
+    return (Event){.kind = kind, .x = x, .y = y, .button = 1};
+}
+
+// Nothing of a test before is left: no thumb under the pointer, none dragged.
+static void scroll_begin_test(void) {
+    app_begin();
+    f32 none = 0;
+    scroll_pass(mouse_at(EV_MOUSE_UP, -100, -100), (RectF){0, 0, 10, 10}, 0, &none, false);
+}
+
+TEST(ui_scroll_the_wheel_moves_the_offset_within_the_content) {
+    scroll_begin_test();
+    RectF r = {100, 100, 400, 200};
+    f32 scroll = 0;
+    // A negative distance goes down, as the scripts write it.
+    scroll_pass(wheel_at(200, 200, 0, -50), r, 1000, &scroll, false);
+    CHECK_EQ((int)scroll, 50);
+    CHECK(g.ev_used);
+    scroll_pass(wheel_at(200, 200, 0, -5000), r, 1000, &scroll, false);
+    CHECK_EQ((int)scroll, 800);
+    scroll_pass(wheel_at(200, 200, 0, 5000), r, 1000, &scroll, false);
+    CHECK_EQ((int)scroll, 0);
+    // Outside the rectangle the wheel is someone else's.
+    scroll_pass(wheel_at(50, 200, 0, -50), r, 1000, &scroll, false);
+    CHECK_EQ((int)scroll, 0);
+    CHECK(!g.ev_used);
+    // Content that fits does not move, and an offset left from taller content comes back.
+    scroll = 300;
+    scroll_pass(wheel_at(200, 200, 0, -50), r, 150, &scroll, false);
+    CHECK_EQ((int)scroll, 0);
+}
+
+TEST(ui_scroll_x_hears_the_wheel_only_when_it_is_turned_more_sideways) {
+    scroll_begin_test();
+    RectF r = {100, 100, 400, 200};
+    f32 scroll = 0;
+    scroll_pass(wheel_at(200, 200, -30, -10), r, 1000, &scroll, true);
+    CHECK_EQ((int)scroll, 30);
+    CHECK(g.ev_used);
+    // Scrolling down with a little drift is left to the list.
+    scroll_pass(wheel_at(200, 200, -10, -30), r, 1000, &scroll, true);
+    CHECK_EQ((int)scroll, 30);
+    CHECK(!g.ev_used);
+    scroll_pass(wheel_at(200, 200, -10, -10), r, 1000, &scroll, true);
+    CHECK_EQ((int)scroll, 30);
+    scroll_pass(wheel_at(200, 200, -5000, 0), r, 1000, &scroll, true);
+    CHECK_EQ((int)scroll, 600);
+    scroll_pass(wheel_at(200, 200, 5000, 0), r, 1000, &scroll, true);
+    CHECK_EQ((int)scroll, 0);
+}
+
+TEST(ui_scroll_the_thumb_is_dragged) {
+    scroll_begin_test();
+    // 200 of 1000 show: the thumb is 40 long and travels 160, for 800 of offset.
+    RectF r = {100, 100, 400, 200};
+    f32 scroll = 0;
+    // The pointer over the thumb, and moving on it, drags nothing until the button is down.
+    CHECK(!scroll_pass(mouse_at(EV_MOUSE_MOVE, 495, 110), r, 1000, &scroll, false));
+    scroll_pass(mouse_at(EV_MOUSE_MOVE, 495, 130), r, 1000, &scroll, false);
+    CHECK_EQ((int)scroll, 0);
+    scroll_pass(mouse_at(EV_MOUSE_MOVE, 300, 190), r, 1000, &scroll, false);
+    CHECK_EQ((int)scroll, 0);
+    scroll_pass(mouse_at(EV_MOUSE_MOVE, 495, 110), r, 1000, &scroll, false);
+    // The press is the scrollbar's: main.c is told, and no row under it hears it.
+    CHECK(scroll_pass(mouse_at(EV_MOUSE_DOWN, 495, 110), r, 1000, &scroll, false));
+    CHECK(g.ev_used);
+    CHECK_EQ((int)scroll, 0);
+    scroll_pass(mouse_at(EV_MOUSE_MOVE, 495, 150), r, 1000, &scroll, false);
+    CHECK_EQ((int)scroll, 200);
+    // The pointer may leave the bar, and go past its ends.
+    scroll_pass(mouse_at(EV_MOUSE_MOVE, 300, 190), r, 1000, &scroll, false);
+    CHECK_EQ((int)scroll, 400);
+    scroll_pass(mouse_at(EV_MOUSE_MOVE, 300, 900), r, 1000, &scroll, false);
+    CHECK_EQ((int)scroll, 800);
+    scroll_pass(mouse_at(EV_MOUSE_MOVE, 300, -900), r, 1000, &scroll, false);
+    CHECK_EQ((int)scroll, 0);
+    scroll_pass(mouse_at(EV_MOUSE_MOVE, 300, 190), r, 1000, &scroll, false);
+    scroll_pass(mouse_at(EV_MOUSE_UP, 300, 190), r, 1000, &scroll, false);
+    // Released: the pointer moves alone.
+    scroll_pass(mouse_at(EV_MOUSE_MOVE, 300, 110), r, 1000, &scroll, false);
+    CHECK_EQ((int)scroll, 400);
+}
+
+TEST(ui_scroll_x_the_thumb_is_dragged_along_the_bottom) {
+    scroll_begin_test();
+    // 400 of 1000 show: the thumb is 160 long and travels 240, for 600 of offset.
+    RectF r = {100, 100, 400, 200};
+    f32 scroll = 0;
+    scroll_pass(mouse_at(EV_MOUSE_MOVE, 110, 295), r, 1000, &scroll, true);
+    scroll_pass(mouse_at(EV_MOUSE_DOWN, 110, 295), r, 1000, &scroll, true);
+    CHECK(g.ev_used);
+    scroll_pass(mouse_at(EV_MOUSE_MOVE, 230, 200), r, 1000, &scroll, true);
+    CHECK_EQ((int)scroll, 300);
+    scroll_pass(mouse_at(EV_MOUSE_MOVE, 900, 200), r, 1000, &scroll, true);
+    CHECK_EQ((int)scroll, 600);
+    scroll_pass(mouse_at(EV_MOUSE_UP, 900, 200), r, 1000, &scroll, true);
+}
+
+TEST(ui_scroll_a_press_off_the_thumb_is_not_the_scrollbars) {
+    scroll_begin_test();
+    RectF r = {100, 100, 400, 200};
+    f32 scroll = 0;
+    // On the track under the thumb, on a row, and where content that fits has no bar.
+    scroll_pass(mouse_at(EV_MOUSE_MOVE, 495, 250), r, 1000, &scroll, false);
+    scroll_pass(mouse_at(EV_MOUSE_DOWN, 495, 250), r, 1000, &scroll, false);
+    CHECK(!g.ev_used);
+    scroll_pass(mouse_at(EV_MOUSE_MOVE, 495, 280), r, 1000, &scroll, false);
+    CHECK_EQ((int)scroll, 0);
+    scroll_pass(mouse_at(EV_MOUSE_UP, 495, 280), r, 1000, &scroll, false);
+    // The pointer was on the thumb, and left it before the press.
+    scroll_pass(mouse_at(EV_MOUSE_MOVE, 495, 110), r, 1000, &scroll, false);
+    scroll_pass(mouse_at(EV_MOUSE_MOVE, 300, 110), r, 1000, &scroll, false);
+    CHECK(!scroll_pass(mouse_at(EV_MOUSE_DOWN, 300, 110), r, 1000, &scroll, false));
+    CHECK(!g.ev_used);
+    scroll_pass(mouse_at(EV_MOUSE_UP, 300, 110), r, 1000, &scroll, false);
+    scroll_pass(mouse_at(EV_MOUSE_MOVE, 495, 110), r, 150, &scroll, false);
+    scroll_pass(mouse_at(EV_MOUSE_DOWN, 495, 110), r, 150, &scroll, false);
+    CHECK(!g.ev_used);
+    scroll_pass(mouse_at(EV_MOUSE_UP, 495, 110), r, 150, &scroll, false);
+}
+
+// Whether a press at a point takes the scrollbar of content scrolled that far.
+static bool scroll_grabs(RectF r, f32 content, f32 scroll, bool sideways, f32 x, f32 y) {
+    scroll_pass(mouse_at(EV_MOUSE_MOVE, x, y), r, content, &scroll, sideways);
+    bool grabbed = scroll_pass(mouse_at(EV_MOUSE_DOWN, x, y), r, content, &scroll, sideways);
+    scroll_pass(mouse_at(EV_MOUSE_UP, x, y), r, content, &scroll, sideways);
+    return grabbed;
+}
+
+TEST(ui_scroll_the_thumb_is_where_the_offset_says) {
+    scroll_begin_test();
+    RectF r = {100, 100, 400, 200};
+    // Scrolled halfway, the thumb of 40 is in the middle of the right edge: from 180 to 220,
+    // and taken from the edge to 12 points inside.
+    CHECK(!scroll_grabs(r, 1000, 400, false, 495, 179.5f));
+    CHECK(scroll_grabs(r, 1000, 400, false, 495, 180.5f));
+    CHECK(scroll_grabs(r, 1000, 400, false, 495, 219.5f));
+    CHECK(!scroll_grabs(r, 1000, 400, false, 495, 220.5f));
+    CHECK(!scroll_grabs(r, 1000, 400, false, 487.5f, 200));
+    CHECK(scroll_grabs(r, 1000, 400, false, 488.5f, 200));
+    CHECK(scroll_grabs(r, 1000, 400, false, 499.5f, 200));
+    CHECK(!scroll_grabs(r, 1000, 400, false, 500.5f, 200));
+    // At the end it touches the bottom.
+    CHECK(scroll_grabs(r, 1000, 800, false, 495, 299.5f));
+    CHECK(!scroll_grabs(r, 1000, 800, false, 495, 259.5f));
+    // Along the bottom: 160 long, from 220 to 380 when scrolled halfway.
+    CHECK(!scroll_grabs(r, 1000, 300, true, 219.5f, 295));
+    CHECK(scroll_grabs(r, 1000, 300, true, 220.5f, 295));
+    CHECK(scroll_grabs(r, 1000, 300, true, 379.5f, 295));
+    CHECK(!scroll_grabs(r, 1000, 300, true, 380.5f, 295));
+    CHECK(!scroll_grabs(r, 1000, 300, true, 300, 287.5f));
+    CHECK(scroll_grabs(r, 1000, 300, true, 300, 288.5f));
+    CHECK(scroll_grabs(r, 1000, 300, true, 300, 299.5f));
+    CHECK(!scroll_grabs(r, 1000, 300, true, 300, 300.5f));
+    // However long the content, the thumb is never shorter than 24.
+    CHECK(scroll_grabs(r, 100000, 0, false, 495, 123.5f));
+    CHECK(!scroll_grabs(r, 100000, 0, false, 495, 124.5f));
+    // Content a point taller than its place has no bar; two points, it has.
+    CHECK(!scroll_grabs(r, 201, 0, false, 495, 110));
+    CHECK(scroll_grabs(r, 202, 0, false, 495, 110));
+}
+
+TEST(ui_scroll_only_the_scrollbar_pressed_is_dragged) {
+    scroll_begin_test();
+    // A tree and a list side by side, each with its bar, as in a diff.
+    RectF tree = {0, 100, 200, 200}, list = {200, 100, 400, 200};
+    f32 tree_scroll = 0, list_scroll = 0;
+    Event steps[] = {mouse_at(EV_MOUSE_MOVE, 595, 110), mouse_at(EV_MOUSE_DOWN, 595, 110),
+                     mouse_at(EV_MOUSE_MOVE, 595, 150)};
+    for (usize i = 0; i < ARRAY_LEN(steps); i++) {
+        g.scale = 1, g.w = g.h = 1000, g.painting = false, g.clip_count = 0;
+        g.ev = steps[i], g.ev_used = false, g.mx = steps[i].x, g.my = steps[i].y;
+        ui_scroll_begin();
+        ui_scroll(tree, 1000, &tree_scroll);
+        ui_scrollbar(tree, 1000, tree_scroll);
+        ui_scroll(list, 1000, &list_scroll);
+        ui_scrollbar(list, 1000, list_scroll);
+    }
+    CHECK_EQ((int)tree_scroll, 0);
+    CHECK_EQ((int)list_scroll, 200);
+    scroll_pass(mouse_at(EV_MOUSE_UP, 595, 150), list, 1000, &list_scroll, false);
+}
+
+PROP(ui_scroll_prop_any_events_keep_the_offset_within_the_content, 300) {
+    scroll_begin_test();
+    RectF r = {(f32)prop_u32(p, 300), (f32)prop_u32(p, 300), (f32)prop_range_u32(p, 1, 600),
+               (f32)prop_range_u32(p, 1, 600)};
+    bool sideways = prop_bool(p);
+    f32 room = sideways ? r.w : r.h;
+    f32 scroll = (f32)prop_i64(p, -5000, 5000);
+    u32 count = 0;
+    while (prop_more(p, &count, 12, 60)) {
+        // The content changes under the pointer too: a filter, a file folded.
+        f32 content = (f32)prop_u32(p, 5000);
+        f32 x = (f32)prop_i64(p, -100, 1100), y = (f32)prop_i64(p, -100, 1100);
+        Event ev;
+        switch (prop_pick(p, 4)) {
+        case 0:
+            ev = mouse_at(EV_MOUSE_MOVE, x, y);
+            break;
+        case 1:
+            ev = mouse_at(EV_MOUSE_DOWN, x, y);
+            break;
+        case 2:
+            ev = mouse_at(EV_MOUSE_UP, x, y);
+            break;
+        default:
+            ev = wheel_at(x, y, (f32)prop_i64(p, -3000, 3000), (f32)prop_i64(p, -3000, 3000));
+            break;
+        }
+        scroll_pass(ev, r, content, &scroll, sideways);
+        PROP_CHECK(scroll >= 0 && scroll <= MAX(0, content - room));
+    }
+    scroll_pass(mouse_at(EV_MOUSE_UP, -100, -100), r, 0, &scroll, sideways);
+}
+
 TEST(image_is_svg_knows_an_svg_by_its_start) {
     CHECK(image_is_svg(S("<svg width=\"16\" height=\"16\"></svg>")));
     CHECK(image_is_svg(S("\n  <?xml version=\"1.0\"?>\n<svg></svg>")));

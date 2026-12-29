@@ -78,6 +78,13 @@ typedef struct LoadJob {
     Diff *diff;
 } LoadJob;
 
+// What is shown changed: the code is back at its left edge, and its width is learned again as
+// the lines are painted.
+static void code_scroll_reset(DiffView *dv) {
+    dv->scroll_x = 0;
+    dv->code_w = 0;
+}
+
 static bool diff_same(const Diff *a, const Diff *b) {
     if (!a || !b || a->file_count != b->file_count || a->added != b->added ||
         a->removed != b->removed || a->error.len || b->error.len)
@@ -117,6 +124,7 @@ static void load_done(void *arg) {
         dv->error[0] = 0;
         diff_free(dv->diff);
         dv->diff = j->diff;
+        code_scroll_reset(dv);
         g.dirty = true;
     }
     free(j);
@@ -242,9 +250,11 @@ static void toggle_collapsed(DiffView *dv, const DFile *f) {
     for (usize i = 0; i < dv->collapsed.len; i++)
         if (dv->collapsed.items[i] == h) {
             array_remove(&dv->collapsed, i);
+            code_scroll_reset(dv);
             return;
         }
     array_push(&dv->collapsed, h);
+    code_scroll_reset(dv);
 }
 
 static bool line_on_side(const DLine *l, u32 line, bool left) {
@@ -854,10 +864,19 @@ Color syn_color(u8 s) {
     }
 }
 
-void code_draw(Str path, Str text, const DiffSpan *spans, u32 span_count, Color mark, f32 x,
-               f32 y) {
-    if (!g.painting) return;
-    if (text.len > 600) text = str_sub(text, 0, 600);
+// A line is shown up to this many bytes. Every line in sight is colored and measured whole at
+// each pass, so the cut bounds what a page of minified code costs: about 3 ms more a frame
+// for forty lines this long, measured on the optimised build.
+#define CODE_MAX_BYTES 10000
+
+f32 code_draw(Str path, Str text, const DiffSpan *spans, u32 span_count, Color mark, f32 x, f32 y) {
+    if (!g.painting) return x;
+    if (text.len > CODE_MAX_BYTES) {
+        // Never in the middle of a character.
+        usize cut = CODE_MAX_BYTES;
+        while (cut > 0 && ((u8)text.ptr[cut] & 0xc0) == 0x80) cut--;
+        text = str_sub(text, 0, cut);
+    }
     u8 *syn = arena_push(g.frame, text.len + 1, 1);
     syntax_line(path, text, syn);
     // Tabs become four blanks; the styles follow.
@@ -887,11 +906,15 @@ void code_draw(Str path, Str text, const DiffSpan *spans, u32 span_count, Color 
         while (e < n && ((u8)buf[e] & 0xc0) == 0x80) e++;
         Str run = {buf + i, e - i};
         f32 w = text_w(F_MONO, run);
-        if (marked[i]) draw_box((RectF){x, y + px(1), w, lh - px(2)}, mark, px(2), 0, mark);
-        draw_text(F_MONO, run, x, y, syn_color(style[i]));
+        // A long line is mostly out of sight: only what shows is drawn.
+        if (clip_visible_x(x, w)) {
+            if (marked[i]) draw_box((RectF){x, y + px(1), w, lh - px(2)}, mark, px(2), 0, mark);
+            draw_text(F_MONO, run, x, y, syn_color(style[i]));
+        }
         x += w;
         i = e;
     }
+    return x;
 }
 
 static void file_header(Pass *ps, u32 f, f32 x, f32 y, f32 w, bool target) {
@@ -965,10 +988,15 @@ static void line_draw(Pass *ps, const struct DiffRow *row, f32 y, bool target, b
     char sign[2] = {l->kind == ' ' ? 0 : l->kind, 0};
     if (sign[0])
         draw_text(F_MONO, CS(sign), ps->code_x - px(14), y, l->kind == '+' ? T.green : T.red);
-    code_draw(file->path, l->text, l->spans, l->span_count,
-              l->kind == '+' ? T.add_word : T.del_word, ps->code_x, y);
-    if (marked && badge[0])
-        agent_badge(badge, ps->code_x + text_w(F_MONO, l->text), y, lh, r.x + r.w - px(6));
+    // The code stays inside the card, to the right of the numbers, however far it is moved.
+    f32 code_x = ps->code_x - dv->scroll_x;
+    clip_push((RectF){ps->code_x, y, r.x + r.w - ps->code_x, lh});
+    f32 end = code_draw(file->path, l->text, l->spans, l->span_count,
+                        l->kind == '+' ? T.add_word : T.del_word, code_x, y);
+    if (marked && badge[0]) agent_badge(badge, end, y, lh, r.x + r.w - px(6));
+    clip_pop();
+    // How far the code can be moved is what was drawn, so the two cannot disagree.
+    dv->code_w = MAX(dv->code_w, end - code_x);
 }
 
 static f32 tree_view(Pass *ps, RectF r) {
@@ -1071,6 +1099,7 @@ static f32 tree_view(Pass *ps, RectF r) {
         for (usize i = 0; i < dv->rows.len; i++)
             if (dv->rows.items[i].kind == ROW_FILE && dv->rows.items[i].file == (u32)jump) {
                 dv->scroll = dv->rows.items[i].y;
+                dv->scroll_x = 0;
                 dv->cursor = (u32)i;
                 dv->use_hover = false;
             }
@@ -1120,6 +1149,12 @@ static void edit_view(Pass *ps, RectF r) {
     clip_pop();
 }
 
+static void filter_set(DiffView *dv, u8 filter) {
+    dv->filter = filter;
+    dv->scroll = 0;
+    code_scroll_reset(dv);
+}
+
 void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
     Pass ps = {.dv = dv, .item = item, .page = page};
     ps.local = page && page->kind == PG_LOCAL;
@@ -1142,11 +1177,11 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
     u32 total, left_n = dv_unreviewed(dv, &total);
     f32 tx = bar.x + px(14), ty = bar.y + px(7);
     if (ui_tab(&tx, ty, "Unreviewed", dv->filter == FILTER_UNREVIEWED, '1', 0, (int)left_n))
-        dv->filter = FILTER_UNREVIEWED, dv->scroll = 0;
+        filter_set(dv, FILTER_UNREVIEWED);
     if (ui_tab(&tx, ty, "Reviewed", dv->filter == FILTER_REVIEWED, '2', 0, (int)(total - left_n)))
-        dv->filter = FILTER_REVIEWED, dv->scroll = 0;
+        filter_set(dv, FILTER_REVIEWED);
     if (ui_tab(&tx, ty, "All", dv->filter == FILTER_ALL, '3', 0, (int)total))
-        dv->filter = FILTER_ALL, dv->scroll = 0;
+        filter_set(dv, FILTER_ALL);
     {
         f32 rx = bar.x + bar.w - px(16);
         const char *lbl = dv->spec.full ? "Hide unchanged lines" : "Show unchanged lines";
@@ -1396,6 +1431,14 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
         }
     }
 
+    // As wide as the widest line, with room after its end.
+    RectF code = {ps.code_x, view.y, ps.x + ps.w - ps.code_x, view.h};
+    f32 content_w = dv->code_w + px(24);
+    if (!dv->tree_focus) {
+        if (ui_key('h', 0) || ui_key(KEY_LEFT, 0)) dv->scroll_x -= px(120);
+        if (ui_key('l', 0) || ui_key(KEY_RIGHT, 0)) dv->scroll_x += px(120);
+    }
+    ui_scroll_x(code, content_w, &dv->scroll_x);
     ui_scroll(view, dv->content_h, &dv->scroll);
     clip_push(view);
     if (!dv->rows.len) {
@@ -1713,5 +1756,6 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
         draw_text(F_UI, msg, mr.x + px(12), mr.y + px(6), color_rgb(0x1a1300));
     }
     ui_scrollbar(view, dv->content_h, dv->scroll);
+    ui_scrollbar_x(code, content_w, dv->scroll_x);
     clip_pop();
 }

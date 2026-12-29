@@ -92,9 +92,19 @@ section, or click it.
 `G` a second time switches the menu to "in a new tab": `G` `F` shows the files here, `G` `G`
 `F` in a new tab. Cmd Click on a row does the same.
 
+### Scrolling
+
+A list or a page longer than its place scrolls with the wheel or the trackpad, and shows a bar
+along its right edge. The bar's thumb can be dragged: it lights under the pointer, and a press
+on it is the bar's, not the row's under it. The diff has a second bar along its bottom, for
+lines wider than the view (see [changes.md](changes.md)).
+
 ## Limits
 
 - Tabs cannot be reordered or pinned.
+- A click on a scrollbar outside its thumb does nothing: it does not jump there, nor move by a
+  page. Dragging a thumb is checked by unit tests of the scrolling itself; in the application it
+  was looked at in pictures of the two bars of a local review's diff, and on no other list.
 - The open tabs are not restored when Rev starts again: it starts on the inbox. Recent
   repositories are in the launcher.
 - Only the last 12 repositories are remembered as recent.

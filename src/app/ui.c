@@ -216,6 +216,11 @@ bool clip_visible(f32 y, f32 h) {
     return y + h >= c.y && y <= c.y + c.h;
 }
 
+bool clip_visible_x(f32 x, f32 w) {
+    RectF c = clip_now();
+    return x + w >= c.x && x <= c.x + c.w;
+}
+
 // --- icons ----------------------------------------------------------------------------------
 
 #define SVG_OPEN                                                                                   \
@@ -534,22 +539,95 @@ void ui_tip(RectF r, const char *text) {
     g.tip_x = g.mx, g.tip_y = r.y + r.h + px(6);
 }
 
-void ui_scroll(RectF r, f32 content_h, f32 *scroll) {
-    if (g.ev.kind == EV_SCROLL && !g.ev_used && rect_contains(r, g.ev.x, g.ev.y) &&
-        in_clip(g.ev.x, g.ev.y)) {
-        *scroll -= g.ev.scroll_y;
-        g.ev_used = true;
+// A scrollbar lies along the right edge of r, or along its bottom when the content is wider
+// than r instead of taller. `room` is the side of r the content scrolls along.
+static bool scroll_has_bar(f32 room, f32 content) {
+    return content > room + 1;
+}
+
+static f32 scroll_thumb_len(f32 room, f32 content) {
+    return MIN(room, MAX(px(24), room * room / content));
+}
+
+static RectF scroll_thumb(RectF r, f32 content, f32 scroll, bool sideways) {
+    f32 room = sideways ? r.w : r.h;
+    f32 thick = px(6), len = scroll_thumb_len(room, content);
+    f32 at = (room - len) * scroll / (content - room);
+    return sideways ? (RectF){r.x + at, r.y + r.h - thick - px(2), len, thick}
+                    : (RectF){r.x + r.w - thick - px(2), r.y + at, thick, len};
+}
+
+// Where the thumb is taken: wider than what is drawn, out to the edge.
+static RectF scroll_grip(RectF thumb, bool sideways) {
+    return sideways ? (RectF){thumb.x, thumb.y - px(4), thumb.w, px(12)}
+                    : (RectF){thumb.x - px(4), thumb.y, px(12), thumb.h};
+}
+
+// The thumb follows the pointer while it is dragged, and the offset stays within the content.
+static void scroll_drag(RectF r, f32 content, f32 *scroll, bool sideways) {
+    f32 room = sideways ? r.w : r.h;
+    f32 max = MAX(0, content - room);
+    if (scroll_has_bar(room, content)) {
+        RectF thumb = scroll_thumb(r, content, CLAMP(*scroll, 0, max), sideways);
+        if (g.scroll_press && g.ev.kind == EV_MOUSE_DOWN &&
+            rect_contains(scroll_grip(thumb, sideways), g.ev.x, g.ev.y)) {
+            g.scroll_drag = scroll;
+            g.scroll_grab = sideways ? g.ev.x - thumb.x : g.ev.y - thumb.y;
+        }
+        f32 travel = room - scroll_thumb_len(room, content);
+        if (g.scroll_drag == scroll && g.ev.kind == EV_MOUSE_MOVE && travel > 0) {
+            f32 at = (sideways ? g.ev.x - r.x : g.ev.y - r.y) - g.scroll_grab;
+            *scroll = at / travel * max;
+        }
     }
-    f32 max = MAX(0, content_h - r.h);
     *scroll = CLAMP(*scroll, 0, max);
 }
 
+static void scroll_draw(RectF r, f32 content, f32 scroll, bool sideways) {
+    if (!scroll_has_bar(sideways ? r.w : r.h, content)) return;
+    RectF thumb = scroll_thumb(r, content, scroll, sideways);
+    bool hover = ui_hover(scroll_grip(thumb, sideways));
+    if (hover) g.scroll_hot = true;
+    draw_box(thumb, color_alpha(T.dim, hover ? 0.6f : 0.35f), px(3), 0, T.dim);
+}
+
+bool ui_scroll_begin(void) {
+    bool left = g.ev.button == 1;
+    g.scroll_press = g.ev.kind == EV_MOUSE_DOWN && left && g.scroll_hot;
+    if (g.scroll_press) g.ev_used = true;
+    if (g.ev.kind == EV_MOUSE_UP && left) g.scroll_drag = NULL;
+    // The scrollbars of this pass say again whether the pointer is on one.
+    g.scroll_hot = false;
+    return g.scroll_press;
+}
+
+static bool scroll_wheel(RectF r) {
+    return g.ev.kind == EV_SCROLL && !g.ev_used && rect_contains(r, g.ev.x, g.ev.y) &&
+           in_clip(g.ev.x, g.ev.y);
+}
+
+void ui_scroll(RectF r, f32 content_h, f32 *scroll) {
+    if (scroll_wheel(r)) {
+        *scroll -= g.ev.scroll_y;
+        g.ev_used = true;
+    }
+    scroll_drag(r, content_h, scroll, false);
+}
+
 void ui_scrollbar(RectF r, f32 content_h, f32 scroll) {
-    if (content_h <= r.h + 1) return;
-    f32 w = px(6);
-    f32 h = MAX(px(24), r.h * r.h / content_h);
-    f32 y = r.y + (r.h - h) * scroll / (content_h - r.h);
-    draw_box((RectF){r.x + r.w - w - px(2), y, w, h}, color_alpha(T.dim, 0.35f), w / 2, 0, T.dim);
+    scroll_draw(r, content_h, scroll, false);
+}
+
+void ui_scroll_x(RectF r, f32 content_w, f32 *scroll) {
+    if (scroll_wheel(r) && fabsf(g.ev.scroll_x) > fabsf(g.ev.scroll_y)) {
+        *scroll -= g.ev.scroll_x;
+        g.ev_used = true;
+    }
+    scroll_drag(r, content_w, scroll, true);
+}
+
+void ui_scrollbar_x(RectF r, f32 content_w, f32 scroll) {
+    scroll_draw(r, content_w, scroll, true);
 }
 
 // --- hints and buttons ---------------------------------------------------------------------------

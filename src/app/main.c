@@ -617,13 +617,17 @@ static void pass(const Event *ev, bool paint) {
     g.focus_req = false;
     g.tooltip[0] = 0;
     u64 focus_before = g.focus;
+    bool on_scrollbar = ui_scroll_begin();
     if (ev) {
         if (ev->kind == EV_MOUSE_MOVE || ev->kind == EV_MOUSE_DOWN || ev->kind == EV_MOUSE_UP)
             g.mx = ev->x, g.my = ev->y;
         if (ev->kind == EV_MOUSE_DOWN && ev->button == 1) {
             g.mouse_down = true;
-            g.focus_req = true;
-            g.focus_next = 0;
+            // A press on a scrollbar leaves the keys with the field that has them.
+            if (!on_scrollbar) {
+                g.focus_req = true;
+                g.focus_next = 0;
+            }
         }
         if (ev->kind == EV_MOUSE_UP && ev->button == 1) {
             g.mouse_down = false;
@@ -847,10 +851,13 @@ static void run_script(const char *path) {
             handle(&mv);
             settle(30);
         } else if (strcmp(cmd, "scroll") == 0) {
-            float x = 0, y = 0, dy = 0;
-            sscanf(rest, "%f %f %f", &x, &y, &dy);
-            Event ev = {
-                .kind = EV_SCROLL, .x = x * g.scale, .y = y * g.scale, .scroll_y = dy * g.scale};
+            float x = 0, y = 0, dy = 0, dx = 0;
+            sscanf(rest, "%f %f %f %f", &x, &y, &dy, &dx);
+            Event ev = {.kind = EV_SCROLL,
+                        .x = x * g.scale,
+                        .y = y * g.scale,
+                        .scroll_x = dx * g.scale,
+                        .scroll_y = dy * g.scale};
             g.mx = ev.x, g.my = ev.y;
             handle(&ev);
             settle(30);

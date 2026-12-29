@@ -25,6 +25,7 @@ moved last, the row under the pointer is the target of contextual keys instead; 
 | `K`, Up | Previous row |
 | Ctrl `K` / Ctrl `M` / Ctrl `J` | Cursor to the top, the middle, the bottom of the view |
 | Ctrl `D` / Ctrl `U` | Half a page down, up |
+| `H`, `L`, Left, Right | In a diff: the code to the left, to the right |
 | `W` | Switch between the two panes (list and preview, tree and diff, tree and file) |
 | Enter | Open the row; with Cmd, in a new tab |
 
