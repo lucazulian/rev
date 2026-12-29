@@ -1,0 +1,46 @@
+# What a local review writes: a deleted file and a staged new file reverted, a file saved from
+# the editor after it changed outside, and the marks of another branch once it is checked out.
+wait idle
+wait 1500
+wait idle
+# docs/notes.md, deleted: Revert, then Click again to revert
+click 1188 244
+wait 200
+click 1150 244
+wait 2500
+wait idle
+# src/extra.h, new and staged, is now the first
+click 1188 244
+wait 200
+click 1150 244
+wait 2500
+wait idle
+# src/main.c in the editor; the test writes the file once this picture is there
+move 700 321
+key e shift
+wait 300
+shot $OUT/revert-editing.bmp
+wait 1500
+text // typed before
+key s cmd
+wait 300
+shot $OUT/revert-conflict.bmp
+# Reload from disk, then a save that is taken
+key r
+wait 300
+text // after reload
+key enter
+key s cmd
+wait 2500
+wait idle
+# its hunk marked reviewed; the test checks out another branch once this picture is there
+move 700 303
+key r shift
+wait 300
+shot $OUT/revert-branch.bmp
+wait 3000
+wait idle
+move 700 303
+key r shift
+wait 300
+quit

@@ -320,13 +320,15 @@ The keys can be changed: `toggle-agent`, `explain-with-agent` and `ask-agent` in
 - The diff comes from the copy of the repository Rev keeps: before Changes has been opened
   once there may be none, and the agent is told that the diff is not available. An external
   agent then cannot be started on a pull request: the panel says to open Changes first.
-- A local review gives the agent `git diff` against the base: files git does not track yet are
+- A local review gives the agent `git diff` against what the review itself compares with: the
+  point where the branch left the base, or the last commit. Files git does not track yet are
   not in it.
 - A model can name a line that is not in the diff, most of all a small local one. Such a
   proposal stays in the panel and cannot be accepted as a comment on a line.
-- A proposal accepted before Changes was opened is not checked against the diff: if its line
-  is not there, the draft shows as detached and must be repositioned or deleted before the
-  review is submitted.
+- A proposal accepted before Changes was opened is not checked against the diff when it is
+  accepted. The review dialog checks every draft against the pull request's diff before it
+  submits: if the line is not there, the draft is listed as detached and must be repositioned
+  or deleted first (see [reviews.md](reviews.md)).
 - Proposals are numbered in the order the agent made them, by reading its answers. An answer
   that was cut, or a block the agent did not close, gives no proposal.
 - An external agent is a program on your computer with your permissions and its own tools.

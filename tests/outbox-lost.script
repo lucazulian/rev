@@ -1,0 +1,16 @@
+# A comment GitHub took and answered with a server error, on #7 with FAKE_OUTBOX=1: it is not
+# sent a second time by itself.
+wait idle
+wait 1200
+wait idle
+key enter
+wait 300
+wait idle
+key r
+wait 100
+text Lost answer
+key enter cmd
+wait 6500
+wait idle
+shot $OUT/outbox-lost.bmp
+quit

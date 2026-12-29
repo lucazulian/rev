@@ -1,0 +1,24 @@
+# The review dialog from the discussion, with seven drafts of which one is on a file the diff
+# does not have: the review is held back, the draft deleted from the dialog, the review sent.
+wait idle
+wait 1200
+wait idle
+key enter
+wait idle
+wait 300
+wait idle
+click 1259 92
+wait 300
+wait idle
+text Six of seven.
+key enter cmd
+wait 1500
+wait idle
+shot $OUT/drafts-held.bmp
+# Delete, on the draft that holds the review back: the first of the list
+click 951 219
+wait 200
+key enter cmd
+wait 1500
+wait idle
+quit

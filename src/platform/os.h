@@ -34,6 +34,11 @@ bool os_read_file_chunked(Arena *arena, const char *path, Str *out, usize chunk,
 // so readers never see a half-written file. Keeps the target's permissions.
 bool os_write_file(const char *path, Str data);
 bool os_remove_file(const char *path);
+// Takes the lock that `path` names, a file made when missing, and waits while another process
+// or another thread holds it. The system gives the lock back when its holder ends, however it
+// ends. Returns what os_unlock takes, or -1 (see errno).
+int os_lock(const char *path);
+void os_unlock(int lock);
 // Whether Alt with a key types a character of its own (Option on macOS), so that it cannot
 // also be a terminal's Meta.
 bool os_alt_types_text(void);

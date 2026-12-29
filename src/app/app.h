@@ -378,11 +378,12 @@ typedef struct OutEntry {
     OutKind kind;
     char owner[64], repo[104];
     u32 number;
-    char *body;    // comment, reply, review summary; merge: the method
-    u64 target;    // reply: the comment answered
-    char *node_id; // resolve: the thread's; ready: the pull request's
-    char *commit;  // review: the head
-    u8 event;      // review: HostReviewEvent
+    char login[64]; // whose it is: only sent as them. Empty, from an older file: anyone's
+    char *body;     // comment, reply, review summary; merge: the method
+    u64 target;     // reply: the comment answered
+    char *node_id;  // resolve: the thread's; ready: the pull request's
+    char *commit;   // review: the head
+    u8 event;       // review: HostReviewEvent
     OutDraft *drafts;
     u32 draft_count;
     char thread_id[32];        // done: the notification's
@@ -418,6 +419,8 @@ typedef struct DLine {
     DiffSpan *spans; // the words changed, when it was paired
     u32 span_count;
     bool words_done;
+    bool cr;     // a carriage return ended it, which the text leaves out
+    bool no_eol; // the last line of its file, which does not end with a line break
 } DLine;
 
 typedef struct DHunk {
@@ -435,6 +438,7 @@ typedef struct DFile {
     u32 added, removed;
     DHunk *hunks;
     u32 hunk_count;
+    char key[33]; // of a file without hunks: what changed, by git's blob ids and modes
 } DFile;
 
 typedef struct Diff {
@@ -442,7 +446,10 @@ typedef struct Diff {
     DFile *files;
     u32 file_count;
     u32 added, removed;
+    u32 untracked_left_out; // files git does not track, past DIFF_UNTRACKED_MAX
     Str error;
+    // The commit the old side was read from: the merge base when the spec asked for one.
+    const char *old_rev;
 } Diff;
 
 // What is compared: two revisions of a repository, or a revision and the working tree.
@@ -454,8 +461,18 @@ typedef struct DiffSpec {
     bool full; // with the unchanged lines
 } DiffSpec;
 
+// The untracked files a worktree's diff lists as added; the rest are counted.
+#define DIFF_UNTRACKED_MAX 500
+
 // Blocks: runs git. The result is in an arena of its own (diff_free).
 Diff *diff_load(const DiffSpec *spec);
+// The revision the old side of a diff really is: where the two sides parted with merge_base,
+// the empty tree for a worktree without a commit. NULL, and a sentence in error, when old_rev
+// is not a revision. Runs git.
+const char *diff_old_rev(Arena *arena, const DiffSpec *spec, Str *error);
+// What `git diff` printed, read into files, hunks and lines. Never fails: what it cannot read
+// is left out.
+Diff *diff_parse(Str text);
 void diff_free(Diff *d);
 // The words changed in the paired lines of a hunk; cached in the diff's arena.
 void diff_hunk_words(Diff *d, DHunk *h);
@@ -510,11 +527,20 @@ typedef struct LocalThreads {
     char path[1024];
     bool review_requested;
     char request_note[400];
+    int lock; // held between local_threads_begin and local_threads_commit
 } LocalThreads;
 
 void local_threads_path(const char *top, char *out, usize cap);
+// Reads the file when it changed since the last look; true when it was read.
 bool local_threads_load(LocalThreads *t, const char *top);
-void local_threads_save(LocalThreads *t);
+// Rev and `rev agent` both write the file, so a change to it is made between these two: begin
+// takes the lock the two programs share and reads the file as it now is, the caller changes
+// `t` (threads found again by id: what it pointed to before is gone), and commit writes it
+// and lets the lock go. False when the lock could not be taken, and then nothing is to be
+// changed or committed; or when the file could not be written, and then `t` is read again
+// from the file at the next load. The person is told with a toast; errno says why.
+bool local_threads_begin(LocalThreads *t, const char *top);
+bool local_threads_commit(LocalThreads *t);
 void local_threads_free(LocalThreads *t);
 LocalThread *local_thread_find(LocalThreads *t, u64 id);
 LocalThread *local_thread_add(LocalThreads *t, const char *path, u32 line, u32 start, bool left,
@@ -577,6 +603,9 @@ typedef struct DiffView {
     bool editing;
     char edit_path[1024];
     TextEdit edit;
+    u64 edit_hash; // of the file as it was read: Save writes over nothing else
+    usize edit_len;
+    bool edit_conflict; // Save found another content on disk, and waits for the person
     u64 seen_generation;
     i64 loaded_at;
     f32 compose_h;
@@ -1043,19 +1072,23 @@ void copy_str(char *out, usize cap, Str s);
 void store_init(void);
 const char *store_path(const char *name);  // <data>/name, in the frame's arena
 const char *config_path(const char *name); // <configuration folder>/name, likewise
+// Writes a file Rev keeps, whole or not at all. False when it could not (see errno): the
+// person is told with a toast, once for a file until a write of it works again. Every save
+// below returns what this did.
+bool store_write(const char *path, Str data);
 // What settings.json would say with every key at its default.
 void settings_default_text(ByteBuf *out);
 // Writes settings.json as the settings now are, even when nothing changed.
-void settings_write_file(void);
+bool settings_write_file(void);
 void settings_load(void);
-void settings_save(void);
+bool settings_save(void);
 void settings_add_recent(const char *what);
 void inbox_load(void);
-void inbox_save(void);
+bool inbox_save(void);
 void outbox_load(void);
-void outbox_save(void);
+bool outbox_save(void);
 bool token_load(void);
-void token_save(void);
+bool token_save(void); // the file is the person's alone, mode 0600
 Item *item_find(const char *owner, const char *repo, u32 number);
 Item *item_get(const char *owner, const char *repo, u32 number, ItemKind kind);
 // The group an item belongs to: the first whose rules match, else the last.
@@ -1078,7 +1111,7 @@ typedef struct Draft {
 } Draft;
 typedef Array(Draft) Drafts;
 Drafts *drafts_of(const Item *it);
-void drafts_save(const Item *it);
+bool drafts_save(const Item *it);
 Draft *draft_add(const Item *it, const char *path, u32 line, u32 start, bool left, const char *body,
                  const char *quote);
 void draft_remove(const Item *it, u64 id);
@@ -1094,6 +1127,9 @@ HostClient gh_client(Arena *arena, const char *owner, const char *repo);
 // outside 2xx is false too, with the service's message.
 bool gh_call(Arena *arena, const char *method, Str url, Str body, Str *out, int *status,
              Str *error);
+// The same with a given token, for what must be sent as the account that asked for it.
+bool gh_call_as(Arena *arena, const char *token, const char *method, Str url, Str body, Str *out,
+                int *status, Str *error);
 // Every page of a list, as a JSON array of the pages: "[<page>,<page>]".
 bool gh_pages(Arena *arena, Str url, u32 max_pages, ByteBuf *out, Str *error);
 // Everything about an item in one document, as cached on disk.
@@ -1132,9 +1168,20 @@ const char *sync_clone_error(const char *owner, const char *repo);
 bool sync_fetch_pull_refs(Arena *arena, const char *owner, const char *repo, u32 number,
                           const char *base_ref, Str *error);
 OutEntry *outbox_add(OutKind kind, const Item *it);
-void outbox_push(OutEntry *e); // after its fields are set
+// Queues an entry whose fields are set. False when the outbox could not be saved: the entry is
+// then freed, not queued, and the person told, so that the caller keeps what it would send.
+bool outbox_push(OutEntry *e);
 void outbox_retry(OutEntry *e);
 void outbox_discard(OutEntry *e);
+// Whether the account connected is the one that made it.
+bool out_is_mine(const OutEntry *e);
+// The entry made before it for the same pull request or issue that still waits, or NULL: an
+// item's entries are sent in the order they were made.
+const OutEntry *out_held_by(const OutEntry *e);
+// Whether a sending that failed is tried again by itself. status: GitHub's, 0 without an answer.
+bool out_tries_again(OutKind kind, int status, Str error);
+// At quit: waits for the entry being sent and records what became of it.
+void sync_shutdown(void);
 void item_done(Item *it);
 void item_later(Item *it);
 void item_add_to_inbox(Item *it);
@@ -1196,7 +1243,7 @@ enum {
 };
 f32 thread_draw(const ThreadView *tv, f32 x, f32 y, f32 w, int *action);
 void item_send_resolve(Item *it, const Thread *t);
-void item_send_reply(Item *it, u64 thread, Str body);
+bool item_send_reply(Item *it, u64 thread, Str body); // false: see outbox_push
 // Reactions as they are to be shown: those of the item's data, then those GitHub took since and
 // those still in the outbox.
 Reactions react_effective(const Item *it, Str subject, const Reactions *base);
@@ -1226,17 +1273,26 @@ void assignees_menu(void);
 f32 page_crumbs(RectF r, const char *root, const char *section, const char *leaf, int *clicked);
 void merge_menu(void);
 void review_dialog(void);
+// Where a draft of a review stands against the pull request's diff; d is NULL until the diff
+// was read. Only a draft on a line the diff shows can be sent.
+typedef enum DraftCheck { DRAFT_VALID, DRAFT_DETACHED, DRAFT_UNCHECKED } DraftCheck;
+DraftCheck draft_check(const Diff *d, const Draft *dr);
 void item_menu(void);
 
 // diffview.c
 DiffView *dv_new(void);
 void dv_free(DiffView *dv);
 void dv_set_spec(DiffView *dv, const DiffSpec *spec, const char *store_key);
+// Whose marks of what was reviewed the view reads and writes; nothing is read again when the
+// key is the one it has.
+void dv_set_store(DiffView *dv, const char *store_key);
 void dv_reload(DiffView *dv);
 // item: the pull request the diff is of, or NULL; lt: a local review's threads, or NULL.
 void dv_view(DiffView *dv, RectF r, Item *item, Page *page);
 u32 dv_unreviewed(DiffView *dv, u32 *total);
 bool dv_has_line(DiffView *dv, Str path, u32 line, bool left);
+// Whether a diff shows that line of that side of a file.
+bool diff_has_line(const Diff *d, Str path, u32 line, bool left);
 // Whether the loaded diff has a file at `path`.
 bool dv_has_file(DiffView *dv, Str path);
 

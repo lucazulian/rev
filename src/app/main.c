@@ -975,6 +975,7 @@ int rev_main(int argc, char **argv) {
             if (g.dirty) paint();
         }
     }
+    sync_shutdown();
     inbox_save();
     settings_save();
     status_shutdown();

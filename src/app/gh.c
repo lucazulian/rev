@@ -17,7 +17,13 @@ HostClient gh_client(Arena *arena, const char *owner, const char *repo) {
 
 bool gh_call(Arena *arena, const char *method, Str url, Str body, Str *out, int *status,
              Str *error) {
+    return gh_call_as(arena, g.token, method, url, body, out, status, error);
+}
+
+bool gh_call_as(Arena *arena, const char *token, const char *method, Str url, Str body, Str *out,
+                int *status, Str *error) {
     HostClient c = gh_client(arena, "", "");
+    c.token = str_dup(arena, str_from_cstr(token));
     if (url.len && url.ptr[0] == '/') url = str_concat(arena, c.api_base, url);
     HostRequest req = {.method = method, .url = url, .body = body};
     HostResponse res;

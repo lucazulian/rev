@@ -1,0 +1,30 @@
+# The outbox when a request goes wrong, on #7 with FAKE_OUTBOX=1: a title refused once holds
+# back the title given after it; a comment whose answer is still on its way at Quit.
+wait idle
+wait 1200
+wait idle
+key enter
+wait 300
+wait idle
+click 1367 92
+wait 100
+key e
+wait 100
+key a cmd
+text First title
+key enter
+wait 100
+click 1367 92
+wait 100
+key e
+wait 100
+key a cmd
+text Second title
+key enter
+wait 6500
+wait idle
+key r
+wait 100
+text Slow answer
+key enter cmd
+quit

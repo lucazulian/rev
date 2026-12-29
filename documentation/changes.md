@@ -51,6 +51,16 @@ What is reviewed is remembered by the content of the change, not by its position
 after a rebase or a force-push, the changes you read are still marked, and only what is really
 new shows as unreviewed. A hunk that was edited counts as new.
 
+Two hunks of a file that make the same change are two changes: each has its own mark. They are
+told apart by their order in the file, the first, the second and so on, not by their lines.
+
+A file with no lines to show (a binary file, a file whose mode alone changed, a rename, an
+empty file) is marked as a whole. Its mark is of what changed: the two versions git names, the
+modes, the name it had. A binary file changed again is unreviewed again.
+
+A last line that does not end with a line break says so after its text ("No line break at the
+end"), so that a change of that alone can be read.
+
 The marks are kept on this computer (see [storage.md](storage.md)); they are not GitHub's
 "Viewed" checkboxes.
 
@@ -117,8 +127,20 @@ In the diff of one commit, only the threads that sit exactly on its lines are sh
   Shift where the system turns that into a sideways scroll (macOS does); the wheel moves the
   code sideways only with the pointer over the code, not over the line numbers. What is past
   the 10000 bytes of a cut line cannot be reached.
-- After hunks are marked reviewed and leave the view, the code can still be moved as far as
-  the widest line that was there, until the filter changes.
+- Marking something reviewed while a filter is on brings the code back to its left edge:
+  what is shown changed, and its width is learned again. No check covers it, and it was not
+  looked at in a picture.
+- When one of several equal hunks of a file goes away, those after it take the marks of those
+  before: with the first of two marked and then removed, the one that is left shows as
+  reviewed.
+- A mark of a binary file that git does not track yet is of its size and the time it was
+  written: writing it again with the same bytes makes it unreviewed. Once git tracks the
+  file, it is a new mark.
+- Marks made by an earlier version on files with no lines to show (binary, mode only, renamed,
+  empty) are not found again: those files show as unreviewed once.
+- A carriage return at the end of a line is not shown. A change that only turns the line
+  endings of a file from one kind to the other shows pairs of equal lines.
+- A copy is not looked for: a copied file shows as added.
 - The wheel and the bars are checked by unit tests of the scrolling itself, not in the diff:
   that the code stays inside its file, that the numbers stay, the keys, and the return to the
   left edge were looked at in pictures of a local review, with lines of Chinese and Japanese

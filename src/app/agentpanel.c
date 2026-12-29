@@ -471,7 +471,7 @@ static void panel_save(AgentPanel *ap) {
     json_end_array(&w);
     json_end_object(&w);
     os_make_dir(store_path("agent"));
-    os_write_file(ap->file, (Str){(char *)out.items, out.len});
+    store_write(ap->file, (Str){(char *)out.items, out.len});
     array_free(&out);
 }
 
@@ -615,8 +615,14 @@ static void prep_run(void *arg) {
     Prep *j = arg;
     Str out, err;
     if (j->local) {
-        if (repo_git(j->arena, j->dir, &out, &err,
-                     (const char *[]){"diff", "--no-color", j->base, NULL}))
+        // What the review shows: the worktree against where the branch left the base. For
+        // HEAD, the base it left is HEAD itself.
+        DiffSpec spec = {.merge_base = true};
+        snprintf(spec.dir, sizeof spec.dir, "%s", j->dir);
+        snprintf(spec.old_rev, sizeof spec.old_rev, "%s", j->base);
+        const char *rev = diff_old_rev(j->arena, &spec, &err);
+        if (rev && repo_git(j->arena, j->dir, &out, &err,
+                            (const char *[]){"diff", "--no-color", rev, NULL}))
             j->diff = out;
     } else if (j->cloned && j->head[0]) {
         const char *range = str_cstr(j->arena, str_fmt(j->arena, "%s...%s", j->base, j->head));
@@ -1260,10 +1266,12 @@ void agent_accept(Page *p, u32 id) {
     }
     const char *path = str_cstr(g.frame, pr->path);
     if (p->kind == PG_LOCAL) {
+        // Not saved: the proposal stays, to be accepted again.
+        if (!local_threads_begin(&p->threads, p->path)) return;
         LocalThread *th = local_thread_add(&p->threads, path, pr->line, pr->start, pr->left, "",
                                            str_cstr(g.frame, quote));
         local_thread_reply(&p->threads, th, "you", body);
-        local_threads_save(&p->threads);
+        if (!local_threads_commit(&p->threads)) return;
         ui_toast("Added to the comments of this review");
     } else {
         if (!item) return;

@@ -92,15 +92,21 @@ static bool diff_same(const Diff *a, const Diff *b) {
     for (u32 i = 0; i < a->file_count; i++) {
         const DFile *fa = &a->files[i], *fb = &b->files[i];
         if (!str_eq(fa->path, fb->path) || fa->hunk_count != fb->hunk_count ||
-            fa->status != fb->status)
+            fa->status != fb->status || memcmp(fa->key, fb->key, 33) != 0)
             return false;
         for (u32 h = 0; h < fa->hunk_count; h++)
             if (memcmp(fa->hunks[h].key, fb->hunks[h].key, 33) != 0 ||
                 fa->hunks[h].new_start != fb->hunks[h].new_start ||
                 fa->hunks[h].line_count != fb->hunks[h].line_count)
                 return false;
+        // A key does not say how the lines end, and a patch made of them must.
+        for (u32 h = 0; h < fa->hunk_count; h++)
+            for (u32 l = 0; l < fa->hunks[h].line_count; l++)
+                if (fa->hunks[h].lines[l].cr != fb->hunks[h].lines[l].cr ||
+                    fa->hunks[h].lines[l].no_eol != fb->hunks[h].lines[l].no_eol)
+                    return false;
     }
-    return true;
+    return a->untracked_left_out == b->untracked_left_out;
 }
 
 static void load_done(void *arg) {
@@ -148,8 +154,7 @@ void dv_reload(DiffView *dv) {
     pool_submit_named(g.pool, "Diff", load_run, j);
 }
 
-void dv_set_spec(DiffView *dv, const DiffSpec *spec, const char *store_key) {
-    dv->spec = *spec;
+void dv_set_store(DiffView *dv, const char *store_key) {
     char path[1024];
     snprintf(path, sizeof path, "%s/review/%016llx.json", g.data_dir,
              (unsigned long long)hash_cstr(store_key));
@@ -161,22 +166,30 @@ void dv_set_spec(DiffView *dv, const DiffSpec *spec, const char *store_key) {
         review_store_init(&dv->store);
         if (os_read_file(a, path, &text)) review_store_load(&dv->store, text);
         arena_free(a);
+        g.dirty = true;
     }
+}
+
+void dv_set_spec(DiffView *dv, const DiffSpec *spec, const char *store_key) {
+    dv->spec = *spec;
+    dv_set_store(dv, store_key);
     dv_reload(dv);
 }
 
 static void store_save(DiffView *dv) {
     ByteBuf out = {0};
     review_store_write(&dv->store, &out);
-    os_write_file(dv->store_path, (Str){(char *)out.items, out.len});
+    store_write(dv->store_path, (Str){(char *)out.items, out.len});
     array_free(&out);
 }
 
 // --- what is reviewed
 // -------------------------------------------------------------------------------------
 
-static void file_key(const DFile *f, char out[33]) {
-    review_hunk_key(f->path, S(""), f->binary ? S("binary") : S("no lines"), out);
+// The marks changed. With a filter on, that changes what is shown.
+static void marks_save(DiffView *dv) {
+    store_save(dv);
+    if (dv->filter != FILTER_ALL) code_scroll_reset(dv);
 }
 
 static bool hunk_reviewed(DiffView *dv, const DHunk *h) {
@@ -185,11 +198,7 @@ static bool hunk_reviewed(DiffView *dv, const DHunk *h) {
 
 // 0: nothing reviewed, 1: all of it, 2: part of it.
 static int file_reviewed(DiffView *dv, const DFile *f) {
-    if (!f->hunk_count) {
-        char key[33];
-        file_key(f, key);
-        return review_is_reviewed(&dv->store, key);
-    }
+    if (!f->hunk_count) return review_is_reviewed(&dv->store, f->key);
     u32 n = 0;
     for (u32 i = 0; i < f->hunk_count; i++)
         if (hunk_reviewed(dv, &f->hunks[i])) n++;
@@ -197,14 +206,10 @@ static int file_reviewed(DiffView *dv, const DFile *f) {
 }
 
 static void file_set_reviewed(DiffView *dv, const DFile *f, bool on) {
-    if (!f->hunk_count) {
-        char key[33];
-        file_key(f, key);
-        review_set_reviewed(&dv->store, key, on);
-    }
+    if (!f->hunk_count) review_set_reviewed(&dv->store, f->key, on);
     for (u32 i = 0; i < f->hunk_count; i++) review_set_reviewed(&dv->store, f->hunks[i].key, on);
     review_mark_path(&dv->store, f->path, on);
-    store_save(dv);
+    marks_save(dv);
 }
 
 u32 dv_unreviewed(DiffView *dv, u32 *total) {
@@ -291,14 +296,17 @@ static bool find_quote(const DFile *f, Str quote, bool left, u32 *hunk, u32 *idx
     return false;
 }
 
-bool dv_has_line(DiffView *dv, Str path, u32 line, bool left) {
-    if (!dv->diff) return true;
-    for (u32 i = 0; i < dv->diff->file_count; i++) {
-        if (!str_eq(dv->diff->files[i].path, path)) continue;
+bool diff_has_line(const Diff *d, Str path, u32 line, bool left) {
+    for (u32 i = 0; i < d->file_count; i++) {
+        if (!str_eq(d->files[i].path, path)) continue;
         u32 h, k;
-        return find_line(&dv->diff->files[i], line, left, &h, &k);
+        return find_line(&d->files[i], line, left, &h, &k);
     }
     return false;
+}
+
+bool dv_has_line(DiffView *dv, Str path, u32 line, bool left) {
+    return !dv->diff || diff_has_line(dv->diff, path, line, left);
 }
 
 bool dv_has_file(DiffView *dv, Str path) {
@@ -429,12 +437,13 @@ static void collect_threads(Pass *ps) {
             for (usize k = 0; k < g.outbox.len; k++) {
                 const OutEntry *e = g.outbox.items[k];
                 if (e->kind == OUT_REPLY && e->target == t->id)
-                    v.comments[v.count++] = (TComment){.author = CS(g.login),
-                                                       .body = CS(e->body),
-                                                       .time = e->created,
-                                                       .is_new = false,
-                                                       .sending = true,
-                                                       .github = true};
+                    v.comments[v.count++] =
+                        (TComment){.author = CS(e->login[0] ? e->login : g.login),
+                                   .body = CS(e->body),
+                                   .time = e->created,
+                                   .is_new = false,
+                                   .sending = true,
+                                   .github = true};
             }
             ps->threads[n++] = v;
         }
@@ -724,6 +733,8 @@ static void compose_submit(Pass *ps) {
     Str body = str_trim(te_str(&dv->compose));
     if (!body.len) return;
     const char *text = str_cstr(g.frame, body);
+    // What could not be saved or queued stays in the composer.
+    bool kept = true;
     if (dv->compose_edit > AGENT_THREAD_ID) {
         // The person's own text for the agent's proposal.
         agent_edit(ps->page, (u32)(dv->compose_edit - AGENT_THREAD_ID), body);
@@ -741,14 +752,17 @@ static void compose_submit(Pass *ps) {
     } else if (dv->compose_reply) {
         if (ps->local) {
             LocalThreads *lt = &ps->page->threads;
-            LocalThread *th = local_thread_find(lt, dv->compose_reply);
-            if (th) {
-                local_thread_reply(lt, th, "you", text);
-                th->resolved = false;
-                local_threads_save(lt);
+            kept = local_threads_begin(lt, ps->page->path);
+            if (kept) {
+                LocalThread *th = local_thread_find(lt, dv->compose_reply);
+                if (th) {
+                    local_thread_reply(lt, th, "you", text);
+                    th->resolved = false;
+                }
+                kept = local_threads_commit(lt);
             }
         } else if (ps->item) {
-            item_send_reply(ps->item, dv->compose_reply, body);
+            kept = item_send_reply(ps->item, dv->compose_reply, body);
         }
     } else {
         const DFile *f = &dv->diff->files[dv->compose_file];
@@ -756,35 +770,71 @@ static void compose_submit(Pass *ps) {
         const char *quote = compose_quote(dv, f);
         if (ps->local) {
             LocalThreads *lt = &ps->page->threads;
-            LocalThread *th =
-                local_thread_add(lt, path, dv->compose_line, dv->compose_start, dv->compose_left,
-                                 ps->range ? ps->page->range_new : "", quote);
-            local_thread_reply(lt, th, "you", text);
-            local_threads_save(lt);
+            kept = local_threads_begin(lt, ps->page->path);
+            if (kept) {
+                LocalThread *th =
+                    local_thread_add(lt, path, dv->compose_line, dv->compose_start,
+                                     dv->compose_left, ps->range ? ps->page->range_new : "", quote);
+                local_thread_reply(lt, th, "you", text);
+                kept = local_threads_commit(lt);
+            }
         } else if (ps->item) {
             // A review comment: a draft until the review is submitted.
             draft_add(ps->item, path, dv->compose_line, dv->compose_start, dv->compose_left, text,
                       quote);
         }
     }
-    compose_close(dv);
+    if (kept) compose_close(dv);
 }
 
+// Takes a change back out of the worktree: the files in the folder become what the diff shows
+// as the old side. The index is never written, so what was staged stays staged. Nothing is
+// written either when the folder no longer holds what the diff shows: it is read again first,
+// and a diff that differs is shown instead.
 static void revert_hunk(Pass *ps, const DFile *f, const DHunk *h) {
     DiffView *dv = ps->dv;
+    Diff *now = diff_load(&dv->spec);
+    if (now->error.len || !diff_same(dv->diff, now)) {
+        if (now->error.len) {
+            copy_str(dv->error, sizeof dv->error, now->error);
+            diff_free(now);
+        } else {
+            // A load on its way holds an older reading than this one.
+            dv->request++;
+            dv->loading = false;
+            dv->error[0] = 0;
+            diff_free(dv->diff);
+            dv->diff = now;
+            code_scroll_reset(dv);
+        }
+        ui_toast("Not reverted: the files changed since this diff was read");
+        return;
+    }
     Arena *a = arena_new(KB(256));
     Str out, err = S("");
     bool ok;
     const char *path = str_cstr(a, f->path);
+    const char *full = str_fmt(a, "%s/%s", dv->spec.dir, path).ptr;
+    const char *done = "Reverted";
     if (f->status == 'A' && f->hunk_count == 1) {
-        // Reverting all of a new file is removing it.
-        ok = os_remove_file(str_fmt(a, "%s/%s", dv->spec.dir, path).ptr);
-        const char *args[] = {"rm", "--cached", "--quiet", "--ignore-unmatch", "--", path, NULL};
-        repo_git(a, dv->spec.dir, &out, &err, args);
+        // Reverting all of a new file is removing it from the folder.
+        ok = os_remove_file(full);
+        if (!ok) err = S("the file could not be removed");
     } else if (f->status == 'D') {
-        const char *args[] = {"checkout", dv->spec.old_rev[0] ? dv->spec.old_rev : "HEAD", "--",
-                              path, NULL};
-        ok = repo_git(a, dv->spec.dir, &out, &err, args);
+        // A deletion that is staged leaves the file out of the index: once restored it is in
+        // the folder, and git still shows it deleted.
+        const char *source = str_fmt(a, "--source=%s", now->old_rev).ptr;
+        const char *args[] = {"restore", source, "--worktree", "--", path, NULL};
+        const char *known[] = {"ls-files", "--error-unmatch", "--", path, NULL};
+        if (os_file_info(full).exists) {
+            ok = false;
+            err = S("the file is in the folder again");
+        } else {
+            ok = repo_git(a, dv->spec.dir, &out, &err, args);
+            Str ignored;
+            if (ok && !repo_git(a, dv->spec.dir, &out, &ignored, known))
+                done = "Restored in the folder; its deletion is still staged";
+        }
     } else {
         char tmp[] = "/tmp/rev-patch-XXXXXX";
         int fd = mkstemp(tmp);
@@ -798,27 +848,64 @@ static void revert_hunk(Pass *ps, const DFile *f, const DHunk *h) {
         os_remove_file(tmp);
     }
     if (ok)
-        ui_toast("Reverted");
+        ui_toast("%s", done);
     else
         ui_toast("Could not revert: %.*s", (int)MIN(err.len, 160), err.ptr);
     arena_free(a);
+    diff_free(now);
     dv_reload(dv);
 }
 
-static void edit_open(DiffView *dv, const DFile *f) {
+// Reads the file being edited into the field, and remembers what was read.
+static bool edit_read(DiffView *dv) {
     Arena *a = arena_new(KB(64));
     Str text;
-    snprintf(dv->edit_path, sizeof dv->edit_path, "%s/%.*s", dv->spec.dir, STR_ARG(f->path));
-    if (os_read_file(a, dv->edit_path, &text) && text.len < KB(512) &&
-        !memchr(text.ptr, 0, text.len)) {
+    bool ok = os_read_file(a, dv->edit_path, &text) && text.len < KB(512) &&
+              !memchr(text.ptr, 0, text.len);
+    if (ok) {
         te_set(&dv->edit, text);
         dv->edit.cur = dv->edit.anchor = 0;
-        dv->editing = true;
+        dv->edit_hash = str_hash(text);
+        dv->edit_len = text.len;
+        dv->edit_conflict = false;
         ui_focus(ui_id("dv-edit", (u64)(usize)dv));
-    } else {
-        ui_toast("This file cannot be edited here");
     }
     arena_free(a);
+    return ok;
+}
+
+// Whether the file on disk is still the one that was read: an agent, an editor or git may have
+// written it while it was open here.
+static bool edit_disk_unchanged(DiffView *dv) {
+    Arena *a = arena_new(KB(64));
+    Str text;
+    bool same = os_read_file(a, dv->edit_path, &text) && text.len == dv->edit_len &&
+                str_hash(text) == dv->edit_hash;
+    arena_free(a);
+    return same;
+}
+
+static void edit_open(DiffView *dv, const DFile *f) {
+    snprintf(dv->edit_path, sizeof dv->edit_path, "%s/%.*s", dv->spec.dir, STR_ARG(f->path));
+    if (edit_read(dv))
+        dv->editing = true;
+    else
+        ui_toast("This file cannot be edited here");
+}
+
+static void edit_close(DiffView *dv) {
+    dv->editing = dv->edit_conflict = false;
+    g.focus = 0;
+}
+
+static void edit_write(DiffView *dv) {
+    if (!os_write_file(dv->edit_path, te_str(&dv->edit))) {
+        ui_toast("Could not write the file");
+        return;
+    }
+    ui_toast("Saved");
+    edit_close(dv);
+    dv_reload(dv);
 }
 
 static void open_file_at(Pass *ps, const DFile *f, u32 line, bool new_tab) {
@@ -993,6 +1080,9 @@ static void line_draw(Pass *ps, const struct DiffRow *row, f32 y, bool target, b
     clip_push((RectF){ps->code_x, y, r.x + r.w - ps->code_x, lh});
     f32 end = code_draw(file->path, l->text, l->spans, l->span_count,
                         l->kind == '+' ? T.add_word : T.del_word, code_x, y);
+    // Said where it is, or a change of the last line break alone would show two equal lines.
+    if (l->no_eol)
+        end = draw_text(F_SMALL, S("No line break at the end"), end + px(12), y, T.faint);
     if (marked && badge[0]) agent_badge(badge, end, y, lh, r.x + r.w - px(6));
     clip_pop();
     // How far the code can be moved is what was drawn, so the two cannot disagree.
@@ -1119,24 +1209,50 @@ static void edit_view(Pass *ps, RectF r) {
              px(30);
     draw_text(F_MONO, text_fit(F_MONO, CS(rel), bx - r.x - px(60)), r.x + px(42), r.y + px(11),
               T.text);
-    bool save = ui_button(&bx, r.y + px(9), "Save", 's', MOD_CMD, BTN_PRIMARY);
-    bool discard = ui_button(&bx, r.y + px(9), "Discard", 0, 0, BTN_PLAIN);
-    if (g.focus != id && ui_key_any_focus(KEY_ESCAPE, 0)) discard = true;
-    if (save) {
-        if (os_write_file(dv->edit_path, te_str(&dv->edit))) {
-            ui_toast("Saved");
-            dv->editing = false;
-            g.focus = 0;
-            dv_reload(dv);
-        } else {
-            ui_toast("Could not write the file");
+    if (dv->edit_conflict) {
+        // The file is not what was opened: nothing is written until the person says which of
+        // the two texts stays. The field gives up the keys, so that the buttons hear theirs.
+        RectF nr = {r.x, r.y + head, r.w, px(44)};
+        head += nr.h;
+        draw_rect(nr, color_alpha(T.red, 0.14f));
+        f32 nx = nr.x + nr.w - px(8) - ui_button_w("Reload from disk", 'r', 0) -
+                 ui_button_w("Overwrite", 'o', 0) - ui_button_w("Cancel", KEY_ESCAPE, 0) - px(24);
+        Str msg = S("This file changed on disk after it was opened here. Not saved.");
+        draw_text(F_UI, text_fit(F_UI, msg, nx - nr.x - px(32)), nr.x + px(16), nr.y + px(12),
+                  T.text);
+        bool reload = ui_button(&nx, nr.y + px(7), "Reload from disk", 'r', 0, BTN_PLAIN);
+        bool overwrite = ui_button(&nx, nr.y + px(7), "Overwrite", 'o', 0, BTN_DANGER);
+        bool cancel = ui_button(&nx, nr.y + px(7), "Cancel", KEY_ESCAPE, 0, BTN_GHOST);
+        if (reload) {
+            if (!edit_read(dv)) ui_toast("The file can no longer be read here");
+            return;
         }
-        return;
-    }
-    if (discard) {
-        dv->editing = false;
-        g.focus = 0;
-        return;
+        if (overwrite) {
+            edit_write(dv);
+            return;
+        }
+        if (cancel) {
+            dv->edit_conflict = false;
+            ui_focus(id);
+            return;
+        }
+    } else {
+        bool save = ui_button(&bx, r.y + px(9), "Save", 's', MOD_CMD, BTN_PRIMARY);
+        bool discard = ui_button(&bx, r.y + px(9), "Discard", 0, 0, BTN_PLAIN);
+        if (g.focus != id && ui_key_any_focus(KEY_ESCAPE, 0)) discard = true;
+        if (save) {
+            if (edit_disk_unchanged(dv)) {
+                edit_write(dv);
+            } else {
+                dv->edit_conflict = true;
+                g.focus = 0;
+            }
+            return;
+        }
+        if (discard) {
+            edit_close(dv);
+            return;
+        }
     }
     RectF body = {r.x, r.y + head, r.w, r.h - head};
     clip_push(body);
@@ -1169,6 +1285,21 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
     if (dv->editing) {
         edit_view(&ps, r);
         return;
+    }
+    // A reload that failed leaves the diff read before it. It is said, and nothing is written
+    // on the word of a diff that may no longer be true.
+    bool stale = dv->error[0] != 0;
+    if (stale) {
+        RectF nr = {r.x, r.y, r.w, px(34)};
+        Str why = CS(dv->error);
+        why = str_trim(str_sub(why, 0, MIN(why.len, str_find_char(why, '\n'))));
+        const char *msg = fmt("These changes could not be read again and may be out of date: "
+                              "%.*s",
+                              STR_ARG(why));
+        draw_rect(nr, color_alpha(T.red, 0.14f));
+        draw_text(F_UI, text_fit(F_UI, CS(msg), nr.w - px(32)), nr.x + px(16), nr.y + px(8), T.red);
+        r.y += nr.h;
+        r.h -= nr.h;
     }
 
     // The bar: what is shown, and how far the review is.
@@ -1373,7 +1504,10 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
             }
             if (ui_key('e', MOD_SHIFT)) {
                 if (ps.local && worktree) {
-                    edit_open(dv, file);
+                    if (stale)
+                        ui_toast("Not opened: the changes could not be read again");
+                    else
+                        edit_open(dv, file);
                     return;
                 } else if (item && l->kind != '-') {
                     compose_open_line(dv, trow->file, l, 0);
@@ -1441,10 +1575,17 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
     ui_scroll_x(code, content_w, &dv->scroll_x);
     ui_scroll(view, dv->content_h, &dv->scroll);
     clip_push(view);
+    // Files left out were not read by anyone: with them, the review is never said to be done.
+    Str left_out = S("");
+    if (d->untracked_left_out)
+        left_out = CS(fmt("%u more untracked file%s not shown", d->untracked_left_out,
+                          d->untracked_left_out == 1 ? " is" : "s are"));
     if (!dv->rows.len) {
         f32 cy = view.y + view.h * 0.3f;
-        bool done = dv->filter == FILTER_UNREVIEWED && total > 0;
+        bool all = dv->filter == FILTER_UNREVIEWED && total > 0;
+        bool done = all && !left_out.len;
         Str msg = done                            ? S("All changes reviewed")
+                  : all                           ? left_out
                   : dv->filter == FILTER_REVIEWED ? S("Nothing reviewed yet")
                                                   : S("No changes");
         if (done) draw_icon(IC_CHECK, view.x + view.w / 2 - px(16), cy, px(32), T.green);
@@ -1519,7 +1660,7 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
             draw_text(F_SMALL, rev ? S("Reviewed") : S("Mark as reviewed"), rx + px(22),
                       hr.y + px(6), rev ? T.text : T.dim);
             if (!toggle && ui_click(box)) toggle = true;
-            if (ps.local && worktree) {
+            if (ps.local && worktree && !stale) {
                 u64 key = str_hash(CS(hunk->key)) ^ (u64)row->file;
                 bool armed = dv->revert_arm == key && g.now_ns - dv->revert_arm_ns < 4000000000ull;
                 const char *lbl = armed ? "Click again to revert" : "Revert";
@@ -1555,7 +1696,7 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
                       hr.y + px(4), T.dim);
             if (toggle) {
                 review_set_reviewed(&dv->store, hunk->key, !rev);
-                store_save(dv);
+                marks_save(dv);
                 clip_pop();
                 return;
             }
@@ -1651,10 +1792,18 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
                 if (v->src == 0 && item) {
                     item_send_resolve(item, v->gh);
                 } else if (v->src == 2) {
-                    v->local->resolved = !v->local->resolved;
-                    v->local->resolved_at = g.now;
-                    local_threads_save(&page->threads);
-                    ui_toast("Resolved");
+                    bool resolved = !v->local->resolved;
+                    if (local_threads_begin(&page->threads, page->path)) {
+                        LocalThread *th = local_thread_find(&page->threads, v->id);
+                        if (th) {
+                            th->resolved = resolved;
+                            th->resolved_at = g.now;
+                        }
+                        if (local_threads_commit(&page->threads)) ui_toast("Resolved");
+                    }
+                    // The threads were read again: the rows built from them are gone.
+                    clip_pop();
+                    return;
                 }
             } else if (action == TA_DELETE && item) {
                 draft_remove(item, v->id);
@@ -1744,6 +1893,9 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
         }
         }
     }
+    if (dv->rows.len && left_out.len)
+        draw_text(F_UI, left_out, ps.x + px(10), view.y + dv->content_h - px(72) - dv->scroll,
+                  T.dim);
     if (g.painting && sticky >= 0) {
         draw_rect((RectF){view.x, sticky_y, view.w, px(37)}, T.bg);
         file_header(&ps, dv->rows.items[sticky].file, ps.x, sticky_y + px(2), ps.w, sticky_target);

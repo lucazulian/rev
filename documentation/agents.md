@@ -96,13 +96,24 @@ Rev and `rev agent` share one file per worktree in the [data folder](storage.md)
 threads. The command line reads and writes it; the application watches it. No network and no
 server are involved, and the agent sees only the comments, not your GitHub account.
 
+Each of the two changes the file the same way: it takes a lock on a file beside it
+(`<id>.json.lock`), reads the threads as they are then, makes its change, gives a new thread or
+comment its number, writes the file and lets the lock go. A comment of yours and a reply of the
+agent made at the same moment are both kept. The system releases the lock of a program that
+ends while it holds it.
+
+`reply`, `resolve`, `request-review` and `wait` print `rev: the comments could not be saved:`
+with the reason and exit with 1 when the lock cannot be taken or the file cannot be written.
+
 ## Limits
 
 - The agent is whatever you run: Rev does not start one, and does not check what it does.
 - Comments on pull requests from GitHub are not given to the agent, only local comments.
 - An agent that stops without `rev agent stop` after receiving comments is still shown as
   listening for up to 15 minutes.
-- Two writers of the threads file at the same instant (you and the agent) can lose one of the
-  two changes; in practice comments are seconds apart.
+- The lock is one the system keeps for programs on the same machine; on a data folder that is
+  on a network disk it may not hold.
+- When `wait` cannot save that the comments were given, it has already printed them, and
+  prints them again the next time.
 - "Connect agent" copies the prompt; it does not show whether an agent ever picked it up until
   the agent runs `rev agent wait`.

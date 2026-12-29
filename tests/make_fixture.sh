@@ -10,6 +10,9 @@ git init -q -b main "$W"
 cd "$W"
 git config user.name "Ada Lovelace"
 git config user.email ada@example.com
+# The person's own git settings must not reach the fixture's commits.
+git config commit.gpgsign false
+git config core.hooksPath /dev/null
 mkdir -p src docs
 cat > README.md <<'T'
 # Widgets

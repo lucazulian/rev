@@ -6,6 +6,7 @@
 #include "platform/os.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -540,7 +541,11 @@ static void poll_done(void *arg) {
                 sync_item(it);
                 continue;
             }
-            if (n->updated <= it->notif_time && it->thread_id[0]) continue;
+            if (n->updated <= it->notif_time && it->thread_id[0]) {
+                // Its fetch failed: what is shown is older than the notification.
+                if (it->error[0]) sync_item(it);
+                continue;
+            }
             snprintf(it->thread_id, sizeof it->thread_id, "%s", n->thread_id);
             snprintf(it->reason, sizeof it->reason, "%s", n->reason);
             if (!it->d) snprintf(it->title, sizeof it->title, "%s", n->title);
@@ -600,6 +605,7 @@ OutEntry *outbox_add(OutKind kind, const Item *it) {
     snprintf(e->owner, sizeof e->owner, "%s", it->owner);
     snprintf(e->repo, sizeof e->repo, "%s", it->repo);
     e->number = it->number;
+    snprintf(e->login, sizeof e->login, "%s", g.login);
     e->created = (i64)time(NULL);
     e->body = strdup("");
     e->node_id = strdup("");
@@ -608,11 +614,23 @@ OutEntry *outbox_add(OutKind kind, const Item *it) {
     return e;
 }
 
-void outbox_push(OutEntry *e) {
+static void out_free(OutEntry *e);
+
+bool outbox_push(OutEntry *e) {
     array_push(&g.outbox, e);
-    outbox_save();
-    sync_tick();
     g.dirty = true;
+    if (!outbox_save()) {
+        // Sent now and forgotten at the next start is worse than not sent: the caller still
+        // has what the person wrote, and an entry left here would send it a second time.
+        int why = errno;
+        g.outbox.len--;
+        ui_toast("%s not queued: the outbox could not be saved (%s). What you wrote is kept.",
+                 e->kind == OUT_REVIEW ? "The review was" : "This was", strerror(why));
+        out_free(e);
+        return false;
+    }
+    sync_tick();
+    return true;
 }
 
 // Whether a change stays shown over the item's data after GitHub took it, until it is fetched.
@@ -701,8 +719,51 @@ void outbox_discard(OutEntry *e) {
     out_remove(e);
 }
 
+bool out_is_mine(const OutEntry *e) {
+    return !e->login[0] || strcasecmp(e->login, g.login) == 0;
+}
+
+const OutEntry *out_held_by(const OutEntry *e) {
+    if (!e->number) return NULL; // a pull request to create: it is no item yet
+    for (usize i = 0; i < g.outbox.len && g.outbox.items[i] != e; i++) {
+        const OutEntry *o = g.outbox.items[i];
+        if (out_is_mine(o) && o->number == e->number && strcasecmp(o->owner, e->owner) == 0 &&
+            strcasecmp(o->repo, e->repo) == 0)
+            return o;
+    }
+    return NULL;
+}
+
+// Whether sending it twice makes two of something. The others set a state, or are refused
+// the second time.
+static bool out_creates(OutKind kind) {
+    return kind == OUT_COMMENT || kind == OUT_REPLY || kind == OUT_REVIEW ||
+           kind == OUT_CREATE_PULL;
+}
+
+// Whether a request without an answer never reached the service, from what the network layer
+// says of it (net/http.c, and curl for https): the host was not found or did not take the
+// connection.
+static bool never_left(Str error) {
+    static const char *const k_before[] = {"cannot find ", "cannot connect to ", "cannot run curl",
+                                           "curl: (6)", "curl: (7)"};
+    for (usize i = 0; i < ARRAY_LEN(k_before); i++)
+        if (str_starts_with(error, str_from_cstr(k_before[i]))) return true;
+    return false;
+}
+
+bool out_tries_again(OutKind kind, int status, Str error) {
+    if (status == 429) return true; // a rate limit: nothing was done
+    if (status != 0 && status < 500) return false;
+    if (status == 0 && never_left(error)) return true;
+    // No answer, or a server error: whether it was done is not known.
+    return !out_creates(kind);
+}
+
 typedef struct OutJob {
     OutEntry *e; // not touched by the main thread while sending
+    // Of the account it is sent as: disconnecting meanwhile does not change who sends it.
+    char token[HOST_MAX_TOKEN + 1];
     bool ok, temporary;
     char error[240];
     u32 created; // create pull: the number GitHub gave it
@@ -844,16 +905,18 @@ static void out_run(void *arg) {
     int status = 0;
     bool ok = false;
     HostClient c = gh_client(a, e->owner, e->repo);
+    c.token = str_from_cstr(j->token);
     switch (e->kind) {
     case OUT_COMMENT:
-        ok = gh_call(a, "POST", str_fmt(a, "%.*s/issues/%u/comments", STR_ARG(base), e->number),
-                     json_body1(a, "body", e->body), &body, &status, &error);
+        ok = gh_call_as(a, j->token, "POST",
+                        str_fmt(a, "%.*s/issues/%u/comments", STR_ARG(base), e->number),
+                        json_body1(a, "body", e->body), &body, &status, &error);
         break;
     case OUT_REPLY:
-        ok = gh_call(a, "POST",
-                     str_fmt(a, "%.*s/pulls/%u/comments/%llu/replies", STR_ARG(base), e->number,
-                             (unsigned long long)e->target),
-                     json_body1(a, "body", e->body), &body, &status, &error);
+        ok = gh_call_as(a, j->token, "POST",
+                        str_fmt(a, "%.*s/pulls/%u/comments/%llu/replies", STR_ARG(base), e->number,
+                                (unsigned long long)e->target),
+                        json_body1(a, "body", e->body), &body, &status, &error);
         break;
     case OUT_REVIEW: {
         HostDraftComment *drafts = arena_alloc_n(a, HostDraftComment, e->draft_count + 1);
@@ -881,14 +944,16 @@ static void out_run(void *arg) {
         break;
     }
     case OUT_MERGE:
-        ok = gh_call(a, "PUT", str_fmt(a, "%.*s/pulls/%u/merge", STR_ARG(base), e->number),
-                     json_body1(a, "merge_method", e->body), &body, &status, &error);
+        ok = gh_call_as(a, j->token, "PUT",
+                        str_fmt(a, "%.*s/pulls/%u/merge", STR_ARG(base), e->number),
+                        json_body1(a, "merge_method", e->body), &body, &status, &error);
         break;
     case OUT_CLOSE:
     case OUT_REOPEN:
-        ok = gh_call(a, "PATCH", str_fmt(a, "%.*s/issues/%u", STR_ARG(base), e->number),
-                     json_body1(a, "state", e->kind == OUT_CLOSE ? "closed" : "open"), &body,
-                     &status, &error);
+        ok =
+            gh_call_as(a, j->token, "PATCH", str_fmt(a, "%.*s/issues/%u", STR_ARG(base), e->number),
+                       json_body1(a, "state", e->kind == OUT_CLOSE ? "closed" : "open"), &body,
+                       &status, &error);
         break;
     case OUT_RESOLVE:
     case OUT_UNRESOLVE: {
@@ -906,8 +971,9 @@ static void out_run(void *arg) {
         break;
     }
     case OUT_DONE:
-        ok = gh_call(a, "DELETE", str_fmt(a, "/notifications/threads/%s", e->thread_id), S(""),
-                     &body, &status, &error);
+        ok =
+            gh_call_as(a, j->token, "DELETE", str_fmt(a, "/notifications/threads/%s", e->thread_id),
+                       S(""), &body, &status, &error);
         if (status == 404) ok = true; // already gone
         break;
     case OUT_READY: {
@@ -915,8 +981,8 @@ static void out_run(void *arg) {
                             "mutation{markPullRequestReadyForReview(input:{pullRequestId:\"%s\"})"
                             "{clientMutationId}}",
                             e->node_id);
-        ok = gh_call(a, "POST", S("/graphql"), json_body1(a, "query", query.ptr), &body, &status,
-                     &error);
+        ok = gh_call_as(a, j->token, "POST", S("/graphql"), json_body1(a, "query", query.ptr),
+                        &body, &status, &error);
         if (ok && str_find(body, S("\"errors\"")) != STR_NPOS) {
             ok = false;
             status = 422;
@@ -932,7 +998,8 @@ static void out_run(void *arg) {
             error = S("not a reaction GitHub takes");
             break;
         }
-        ok = gh_call(a, "POST", S("/graphql"), react_body(a, e), &body, &status, &error);
+        ok = gh_call_as(a, j->token, "POST", S("/graphql"), react_body(a, e), &body, &status,
+                        &error);
         if (ok && str_find(body, S("\"errors\"")) != STR_NPOS) {
             ok = false;
             status = 422;
@@ -945,10 +1012,10 @@ static void out_run(void *arg) {
         bool del = e->kind == OUT_DELETE_COMMENT;
         if (e->event == CM_REVIEW && !del) {
             // A review's summary is changed through its review; a review cannot be deleted.
-            ok = gh_call(a, "PUT",
-                         str_fmt(a, "%.*s/pulls/%u/reviews/%llu", STR_ARG(base), e->number,
-                                 (unsigned long long)e->target),
-                         json_body1(a, "body", e->body), &body, &status, &error);
+            ok = gh_call_as(a, j->token, "PUT",
+                            str_fmt(a, "%.*s/pulls/%u/reviews/%llu", STR_ARG(base), e->number,
+                                    (unsigned long long)e->target),
+                            json_body1(a, "body", e->body), &body, &status, &error);
             break;
         }
         if (e->event != CM_ISSUE && e->event != CM_LINE) {
@@ -958,33 +1025,35 @@ static void out_run(void *arg) {
         }
         Str url = str_fmt(a, "%.*s/%s/comments/%llu", STR_ARG(base),
                           e->event == CM_ISSUE ? "issues" : "pulls", (unsigned long long)e->target);
-        ok = gh_call(a, del ? "DELETE" : "PATCH", url, del ? S("") : json_body1(a, "body", e->body),
-                     &body, &status, &error);
+        ok = gh_call_as(a, j->token, del ? "DELETE" : "PATCH", url,
+                        del ? S("") : json_body1(a, "body", e->body), &body, &status, &error);
         if (del && status == 404) ok = true; // already gone
         break;
     }
     case OUT_EDIT_TITLE:
     case OUT_EDIT_BODY:
-        ok = gh_call(a, "PATCH", str_fmt(a, "%.*s/issues/%u", STR_ARG(base), e->number),
-                     json_body1(a, e->kind == OUT_EDIT_TITLE ? "title" : "body", e->body), &body,
-                     &status, &error);
+        ok =
+            gh_call_as(a, j->token, "PATCH", str_fmt(a, "%.*s/issues/%u", STR_ARG(base), e->number),
+                       json_body1(a, e->kind == OUT_EDIT_TITLE ? "title" : "body", e->body), &body,
+                       &status, &error);
         break;
     case OUT_LABEL:
-        ok = gh_call(a, "POST", str_fmt(a, "%.*s/issues/%u/labels", STR_ARG(base), e->number),
-                     json_body_list(a, "labels", e->body), &body, &status, &error);
+        ok = gh_call_as(a, j->token, "POST",
+                        str_fmt(a, "%.*s/issues/%u/labels", STR_ARG(base), e->number),
+                        json_body_list(a, "labels", e->body), &body, &status, &error);
         break;
     case OUT_UNLABEL:
-        ok = gh_call(a, "DELETE",
-                     str_fmt(a, "%.*s/issues/%u/labels/%.*s", STR_ARG(base), e->number,
-                             STR_ARG(path_segment(a, e->body))),
-                     S(""), &body, &status, &error);
+        ok = gh_call_as(a, j->token, "DELETE",
+                        str_fmt(a, "%.*s/issues/%u/labels/%.*s", STR_ARG(base), e->number,
+                                STR_ARG(path_segment(a, e->body))),
+                        S(""), &body, &status, &error);
         if (status == 404) ok = true; // it was not there
         break;
     case OUT_ASSIGN:
     case OUT_UNASSIGN:
-        ok = gh_call(a, e->kind == OUT_ASSIGN ? "POST" : "DELETE",
-                     str_fmt(a, "%.*s/issues/%u/assignees", STR_ARG(base), e->number),
-                     json_body_list(a, "assignees", e->body), &body, &status, &error);
+        ok = gh_call_as(a, j->token, e->kind == OUT_ASSIGN ? "POST" : "DELETE",
+                        str_fmt(a, "%.*s/issues/%u/assignees", STR_ARG(base), e->number),
+                        json_body_list(a, "assignees", e->body), &body, &status, &error);
         break;
     case OUT_AUTO_MERGE:
     case OUT_NO_AUTO_MERGE: {
@@ -1004,7 +1073,7 @@ static void out_run(void *arg) {
                                      "mutation($p:ID!){disablePullRequestAutoMerge(input:{"
                                      "pullRequestId:$p}){clientMutationId}}",
                                      e->node_id, NULL);
-        ok = gh_call(a, "POST", S("/graphql"), req, &body, &status, &error) &&
+        ok = gh_call_as(a, j->token, "POST", S("/graphql"), req, &body, &status, &error) &&
              graphql_ok(body, &status, &error,
                         on ? "GitHub refused to turn auto-merge on: the repository may not "
                              "allow it, or the pull request can already be merged"
@@ -1012,13 +1081,14 @@ static void out_run(void *arg) {
         break;
     }
     case OUT_UPDATE_BRANCH:
-        ok = gh_call(a, "PUT", str_fmt(a, "%.*s/pulls/%u/update-branch", STR_ARG(base), e->number),
-                     e->commit[0] ? json_body1(a, "expected_head_sha", e->commit) : S("{}"), &body,
-                     &status, &error);
+        ok = gh_call_as(a, j->token, "PUT",
+                        str_fmt(a, "%.*s/pulls/%u/update-branch", STR_ARG(base), e->number),
+                        e->commit[0] ? json_body1(a, "expected_head_sha", e->commit) : S("{}"),
+                        &body, &status, &error);
         break;
     case OUT_CREATE_PULL:
-        ok = gh_call(a, "POST", str_fmt(a, "%.*s/pulls", STR_ARG(base)), create_pull_body(a, e),
-                     &body, &status, &error);
+        ok = gh_call_as(a, j->token, "POST", str_fmt(a, "%.*s/pulls", STR_ARG(base)),
+                        create_pull_body(a, e), &body, &status, &error);
         if (ok) {
             i64 n = json_int(json_get(json_parse(a, body, NULL), "number"), 0);
             j->created = n > 0 && n <= UINT32_MAX ? (u32)n : 0;
@@ -1026,8 +1096,15 @@ static void out_run(void *arg) {
         break;
     }
     j->ok = ok;
-    j->temporary = !ok && (status == 0 || status >= 500 || status == 429);
-    if (!ok) copy_str(j->error, sizeof j->error, error.len ? error : S("failed"));
+    if (!ok) {
+        if (!error.len) error = S("failed");
+        j->temporary = out_tries_again(e->kind, status, error);
+        // Without an answer that says so, GitHub may have made what was asked: the person looks.
+        bool unknown = !j->temporary && (status == 0 || status >= 500);
+        snprintf(j->error, sizeof j->error,
+                 unknown ? "GitHub may have taken it (%.*s): check there before retrying" : "%.*s",
+                 STR_ARG(error));
+    }
     arena_free(a);
 }
 
@@ -1103,13 +1180,25 @@ static void outbox_tick(void) {
     for (usize i = 0; i < g.outbox.len; i++) {
         OutEntry *e = g.outbox.items[i];
         if (e->failed || e->sending || e->retry_at_ns > now) continue;
+        if (!out_is_mine(e) || out_held_by(e)) continue;
         OutJob *j = calloc(1, sizeof *j);
         ASSERT(j);
         j->e = e;
+        snprintf(j->token, sizeof j->token, "%s", g.token);
         e->sending = true;
         g.out_busy = true;
         run_job("Outbox", out_job, j);
         return;
+    }
+}
+
+void sync_shutdown(void) {
+    g.connected = false; // nothing more is asked of GitHub
+    // pool_free waits for the jobs but drops what they hand back: an entry GitHub took would
+    // stay in the outbox and be sent again at the next start. One exchange has a time limit.
+    while (g.out_busy) {
+        pool_run_main(g.pool);
+        if (g.out_busy) os_sleep_ms(5);
     }
 }
 

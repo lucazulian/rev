@@ -177,6 +177,26 @@ static void thread_print(const LocalThread *t, bool only_new) {
     printf("\n");
 }
 
+static bool comment_is_fresh(const LocalComment *c) {
+    return strcmp(c->author, "you") == 0 && !c->delivered;
+}
+
+// The comments of the person no agent was given yet, in the threads still open.
+static u32 fresh_comments(const LocalThreads *lt) {
+    u32 fresh = 0;
+    for (usize i = 0; i < lt->threads.len; i++) {
+        const LocalThread *t = &lt->threads.items[i];
+        for (usize k = 0; !t->resolved && k < t->comments.len; k++)
+            if (comment_is_fresh(&t->comments.items[k])) fresh++;
+    }
+    return fresh;
+}
+
+static int threads_unsaved(void) {
+    fprintf(stderr, "rev: the comments could not be saved: %s\n", strerror(errno));
+    return 1;
+}
+
 static int agent_wait(const char *top) {
     char beat[1200], flag[1200];
     agent_files(top, beat, flag, sizeof beat);
@@ -206,32 +226,24 @@ static int agent_wait(const char *top) {
         }
         beat_write(beat, 0);
         local_threads_load(&lt, top);
-        u32 fresh = 0;
-        for (usize i = 0; i < lt.threads.len; i++) {
-            LocalThread *t = &lt.threads.items[i];
-            if (t->resolved) continue;
-            for (usize k = 0; k < t->comments.len; k++)
-                if (strcmp(t->comments.items[k].author, "you") == 0 &&
-                    !t->comments.items[k].delivered)
-                    fresh++;
-        }
-        if (fresh) {
+        if (fresh_comments(&lt)) {
+            // Counted again under the lock: what is given is what the file then says.
+            if (!local_threads_begin(&lt, top)) return threads_unsaved();
+            u32 fresh = fresh_comments(&lt);
             printf("%u new comment%s from the person:\n\n", fresh, fresh == 1 ? "" : "s");
             for (usize i = 0; i < lt.threads.len; i++) {
                 LocalThread *t = &lt.threads.items[i];
                 if (t->resolved) continue;
                 bool has = false;
                 for (usize k = 0; k < t->comments.len; k++)
-                    if (strcmp(t->comments.items[k].author, "you") == 0 &&
-                        !t->comments.items[k].delivered)
-                        has = true;
+                    if (comment_is_fresh(&t->comments.items[k])) has = true;
                 if (!has) continue;
                 thread_print(t, true);
                 for (usize k = 0; k < t->comments.len; k++) t->comments.items[k].delivered = true;
             }
             printf("Deal with each, answer with `rev agent reply <thread> \"<text>\"` (add "
                    "--resolve when done), then run `rev agent wait` again.\n");
-            local_threads_save(&lt);
+            if (!local_threads_commit(&lt)) return threads_unsaved();
             beat_write(beat, 900);
             return 0;
         }
@@ -284,8 +296,16 @@ static int agent_main(int argc, char **argv) {
                                   : "usage: rev agent resolve <thread>\n");
             return 1;
         }
-        LocalThread *t = local_thread_find(&lt, strtoull(id_arg, NULL, 10));
+        u64 id = strtoull(id_arg, NULL, 10);
+        if (!local_thread_find(&lt, id)) {
+            fprintf(stderr, "rev: no thread %s\n", id_arg);
+            return 1;
+        }
+        if (!local_threads_begin(&lt, top)) return threads_unsaved();
+        LocalThread *t = local_thread_find(&lt, id);
         if (!t) {
+            // Gone between the look and the lock: nothing is changed.
+            local_threads_commit(&lt);
             fprintf(stderr, "rev: no thread %s\n", id_arg);
             return 1;
         }
@@ -297,15 +317,15 @@ static int agent_main(int argc, char **argv) {
             t->resolved = true;
             t->resolved_at = (i64)time(NULL);
         }
-        local_threads_save(&lt);
+        if (!local_threads_commit(&lt)) return threads_unsaved();
         printf(resolve ? "Thread %s resolved.\n" : "Replied to thread %s.\n", id_arg);
         return 0;
     }
     if (strcmp(cmd, "request-review") == 0) {
+        if (!local_threads_begin(&lt, top)) return threads_unsaved();
         lt.review_requested = true;
         snprintf(lt.request_note, sizeof lt.request_note, "%s", argc > 1 ? argv[1] : "");
-        if (!lt.path[0]) local_threads_path(top, lt.path, sizeof lt.path);
-        local_threads_save(&lt);
+        if (!local_threads_commit(&lt)) return threads_unsaved();
         if (app_running()) {
             ipc_send("review", top);
             printf("Review requested: Rev shows it to the person.\n");

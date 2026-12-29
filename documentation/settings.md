@@ -214,6 +214,9 @@ setting: it is in `state.json` in the [data folder](storage.md).
 
 A `settings.json` of an earlier version, in the data folder, is moved to the configuration
 folder at the first start, and its numbers for `theme` (0 system, 1 dark, 2 light) are read.
+The old file is removed only once it was read as JSON and `settings.json` and `state.json`
+were written: one that cannot be read, or cannot be moved, stays where it is and is tried
+again at the next start.
 
 ## Limits
 

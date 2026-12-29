@@ -76,8 +76,14 @@ static Str next_line(Str *s) {
         line = str_sub(*s, 0, n);
         *s = str_sub(*s, n + 1, s->len);
     }
-    if (line.len && line.ptr[line.len - 1] == '\r') line.len--;
     return line;
+}
+
+// The text keeps no carriage return: the line remembers that it had one.
+static bool strip_cr(Str *line) {
+    bool cr = line->len && line->ptr[line->len - 1] == '\r';
+    if (cr) line->len--;
+    return cr;
 }
 
 static u32 parse_u32(Str s, usize *i) {
@@ -96,7 +102,77 @@ typedef struct Parse {
     DFile file;
     DHunk hunk;
     u32 old_no, new_no;
+    ByteBuf change; // of the file being read: its blob ids, modes and old name
 } Parse;
+
+// A name git printed in double quotes, with the escapes of C: s begins at the quote, and *end
+// is past the closing one. False when the quote is not closed, or an escape is not one git
+// writes.
+static bool unquote_name(Arena *a, Str s, Str *name, usize *end) {
+    static const char k_escaped[] = "abfnrtv\"\\", k_bytes[] = "\a\b\f\n\r\t\v\"\\";
+    char *out = arena_alloc_n(a, char, s.len + 1);
+    usize n = 0, i = 1;
+    while (i < s.len && s.ptr[i] != '"') {
+        char c = s.ptr[i++];
+        if (c == '\\') {
+            if (i >= s.len) return false;
+            c = s.ptr[i++];
+            const char *known = c ? strchr(k_escaped, c) : NULL;
+            if (known) {
+                c = k_bytes[known - k_escaped];
+            } else {
+                // Three octal digits, of a byte that is not the end of a string.
+                if (c < '0' || c > '3' || i + 2 > s.len) return false;
+                u32 byte = (u32)(c - '0');
+                for (u32 k = 0; k < 2; k++, i++) {
+                    if (s.ptr[i] < '0' || s.ptr[i] > '7') return false;
+                    byte = byte * 8 + (u32)(s.ptr[i] - '0');
+                }
+                if (!byte) return false;
+                c = (char)byte;
+            }
+        }
+        out[n++] = c;
+    }
+    if (i >= s.len) return false;
+    *name = (Str){out, n};
+    *end = i + 1;
+    return true;
+}
+
+// The name a header line ends with: quoted, or as it is. A name with a blank is followed by
+// a tab, and no name that is not quoted holds one.
+static Str line_name(Arena *a, Str s) {
+    Str name;
+    usize end;
+    if (s.len && s.ptr[0] == '"') return unquote_name(a, s, &name, &end) ? name : S("");
+    usize tab = str_find_char(s, '\t');
+    return str_dup(a, tab == STR_NPOS ? s : str_sub(s, 0, tab));
+}
+
+// A name without the "a/" or "b/" before it; empty when it has another beginning.
+static Str without_prefix(Str name, char side) {
+    if (name.len < 3 || name.ptr[0] != side || name.ptr[1] != '/') return S("");
+    return str_sub(name, 2, name.len);
+}
+
+// The name of "diff --git a/X b/X". Blanks do not tell where the first name ends, so it is
+// found as git does: the two are the same. When they differ, as in a rename, the lines that
+// follow say them.
+static Str git_line_name(Arena *a, Str rest) {
+    if (rest.len && rest.ptr[0] == '"') {
+        Str old_name;
+        usize end;
+        if (!unquote_name(a, rest, &old_name, &end)) return S("");
+        Str new_name = line_name(a, str_sub(rest, MIN(end + 1, rest.len), rest.len));
+        Str name = without_prefix(new_name, 'b');
+        return str_eq(without_prefix(old_name, 'a'), name) ? name : S("");
+    }
+    usize half = rest.len / 2;
+    if (rest.len % 2 == 0 || rest.ptr[half] != ' ') return S("");
+    Str name = without_prefix(str_sub(rest, half + 1, rest.len), 'b');
+    return str_eq(without_prefix(str_sub(rest, 0, half), 'a'), name) ? str_dup(a, name) : S("");
+}
 
 static void end_hunk(Parse *p) {
     if (!p->in_hunk) return;
@@ -121,6 +197,37 @@ static void end_hunk(Parse *p) {
     p->in_hunk = false;
 }
 
+typedef struct KeyAt {
+    const char *key;
+    u32 at;
+} KeyAt;
+
+static int key_at_cmp(const void *x, const void *y) {
+    const KeyAt *a = x, *b = y;
+    int c = memcmp(a->key, b->key, 32);
+    return c ? c : (a->at > b->at) - (a->at < b->at);
+}
+
+// Two hunks of a file that change the same lines in the same way would share a key, and so a
+// mark. From the second on, the key also says which of them it is. The first keeps the key of
+// its content alone, which is the one the marks made before this hold.
+static void key_repeated_hunks(Arena *a, DFile *f) {
+    if (f->hunk_count < 2) return;
+    KeyAt *order = arena_alloc_n(a, KeyAt, f->hunk_count);
+    for (u32 i = 0; i < f->hunk_count; i++) order[i] = (KeyAt){f->hunks[i].key, i};
+    qsort(order, f->hunk_count, sizeof *order, key_at_cmp);
+    char first[33];
+    u32 nth = 0;
+    for (u32 i = 0; i < f->hunk_count; i++) {
+        char *key = f->hunks[order[i].at].key;
+        nth = i && memcmp(key, first, 33) == 0 ? nth + 1 : 0;
+        if (!nth)
+            memcpy(first, key, 33);
+        else
+            review_hunk_key(f->path, CS(first), str_fmt(a, "repeated %u", nth), key);
+    }
+}
+
 static void end_file(Parse *p) {
     end_hunk(p);
     if (!p->in_file) return;
@@ -134,28 +241,37 @@ static void end_file(Parse *p) {
             if (f.hunks[i].lines[k].kind == '-') f.removed++;
         }
     if (!f.status) f.status = 'M';
+    key_repeated_hunks(p->a, &f);
+    // Without lines, what tells one change of the file from the next is what git said of it.
+    if (!f.hunk_count)
+        review_hunk_key(f.path, (Str){(char *)p->change.items, p->change.len},
+                        f.binary ? S("binary") : S("no lines"), f.key);
     if (f.path.len) array_push(&p->files, f);
     array_clear(&p->hunks);
+    array_clear(&p->change);
     p->in_file = false;
+}
+
+static void note_change(Parse *p, Str line) {
+    array_append(&p->change, (const u8 *)line.ptr, line.len);
+    array_push(&p->change, '\n');
 }
 
 static void parse_diff(Parse *p, Str text) {
     while (text.len) {
         Str line = next_line(&text);
+        bool cr = strip_cr(&line);
         if (str_starts_with(line, S("diff --git "))) {
             end_file(p);
             p->in_file = true;
-            p->file = (DFile){0};
-            // "a/X b/Y": right when the two names are the same, and replaced below otherwise.
-            Str rest = str_sub(line, 11, line.len);
-            usize mid = str_find(rest, S(" b/"));
-            if (mid != STR_NPOS) p->file.path = str_dup(p->a, str_sub(rest, mid + 3, rest.len));
+            p->file = (DFile){.path = git_line_name(p->a, str_sub(line, 11, line.len))};
             continue;
         }
         if (!p->in_file) continue;
         if (p->in_hunk && line.len &&
             (line.ptr[0] == ' ' || line.ptr[0] == '+' || line.ptr[0] == '-')) {
-            DLine l = {.kind = line.ptr[0], .text = str_dup(p->a, str_sub(line, 1, line.len))};
+            DLine l = {
+                .kind = line.ptr[0], .text = str_dup(p->a, str_sub(line, 1, line.len)), .cr = cr};
             if (l.kind != '+') l.old_no = p->old_no++;
             if (l.kind != '-') l.new_no = p->new_no++;
             array_push(&p->lines, l);
@@ -167,7 +283,11 @@ static void parse_diff(Parse *p, Str text) {
             array_push(&p->lines, l);
             continue;
         }
-        if (line.len && line.ptr[0] == '\\') continue; // "\ No newline at end of file"
+        if (line.len && line.ptr[0] == '\\') {
+            // "\ No newline at end of file", of the line before it.
+            if (p->in_hunk && p->lines.len) p->lines.items[p->lines.len - 1].no_eol = true;
+            continue;
+        }
         if (str_starts_with(line, S("@@ "))) {
             end_hunk(p);
             usize i = 4;
@@ -198,20 +318,30 @@ static void parse_diff(Parse *p, Str text) {
         end_hunk(p);
         if (str_starts_with(line, S("new file mode"))) {
             p->file.status = 'A';
+            note_change(p, line);
         } else if (str_starts_with(line, S("deleted file mode"))) {
             p->file.status = 'D';
-        } else if (str_starts_with(line, S("rename from "))) {
-            p->file.from = str_dup(p->a, str_sub(line, 12, line.len));
-            p->file.status = 'R';
+            note_change(p, line);
+        } else if (str_starts_with(line, S("index ")) || str_starts_with(line, S("old mode ")) ||
+                   str_starts_with(line, S("new mode "))) {
+            note_change(p, line);
+        } else if (str_starts_with(line, S("rename from ")) ||
+                   str_starts_with(line, S("copy from "))) {
+            bool rename = line.ptr[0] == 'r';
+            p->file.from = line_name(p->a, str_sub(line, rename ? 12 : 10, line.len));
+            if (rename) p->file.status = 'R';
+            note_change(p, line);
         } else if (str_starts_with(line, S("rename to "))) {
-            p->file.path = str_dup(p->a, str_sub(line, 10, line.len));
+            p->file.path = line_name(p->a, str_sub(line, 10, line.len));
+        } else if (str_starts_with(line, S("copy to "))) {
+            p->file.path = line_name(p->a, str_sub(line, 8, line.len));
         } else if (str_starts_with(line, S("Binary files ")) ||
                    str_starts_with(line, S("GIT binary patch"))) {
             p->file.binary = true;
-        } else if (str_starts_with(line, S("+++ b/"))) {
-            p->file.path = str_dup(p->a, str_sub(line, 6, line.len));
-        } else if (str_starts_with(line, S("--- a/")) && p->file.status == 'D') {
-            p->file.path = str_dup(p->a, str_sub(line, 6, line.len));
+        } else if (str_starts_with(line, S("+++ "))) {
+            // Of a deleted file it is /dev/null, which is no name: the first line gave it.
+            Str name = without_prefix(line_name(p->a, str_sub(line, 4, line.len)), 'b');
+            if (name.len) p->file.path = name;
         }
     }
     end_file(p);
@@ -229,28 +359,78 @@ static void add_untracked(Parse *p, const char *dir, Str path) {
         if (!os_read_file(p->a, full, &text)) return;
         binary = memchr(text.ptr, 0, text.len) != NULL;
     }
-    if (binary) {
-        f.binary = true;
-        array_push(&p->files, f);
-        return;
-    }
     p->in_file = true;
     p->file = f;
-    p->in_hunk = true;
+    if (binary) {
+        // Not read, or not text: its size and the time it was written stand for its content.
+        p->file.binary = true;
+        note_change(p, str_fmt(p->a, "untracked %llu %lld", (unsigned long long)info.size,
+                               (long long)info.mtime_ns));
+        end_file(p);
+        return;
+    }
+    p->in_hunk = text.len > 0;
     p->hunk = (DHunk){.old_start = 0, .old_count = 0, .new_start = 1};
+    bool no_eol = text.len && text.ptr[text.len - 1] != '\n';
     u32 no = 1;
     while (text.len) {
         Str line = next_line(&text);
-        DLine l = {.kind = '+', .text = line, .new_no = no++};
+        DLine l = {.kind = '+', .new_no = no++, .cr = strip_cr(&line)};
+        l.text = line;
         array_push(&p->lines, l);
     }
+    if (no_eol) p->lines.items[p->lines.len - 1].no_eol = true;
     p->hunk.new_count = no - 1;
-    if (no == 1) p->in_hunk = false;
     end_file(p);
 }
 
 static int file_cmp(const void *x, const void *y) {
     return str_cmp(((const DFile *)x)->path, ((const DFile *)y)->path);
+}
+
+// The files, hunks and lines read so far become the diff.
+static void parse_finish(Parse *p, Diff *d) {
+    d->file_count = (u32)p->files.len;
+    d->files = arena_alloc_n(p->a, DFile, d->file_count + 1);
+    if (d->file_count) memcpy(d->files, p->files.items, d->file_count * sizeof(DFile));
+    for (u32 i = 0; i < d->file_count; i++) {
+        d->added += d->files[i].added;
+        d->removed += d->files[i].removed;
+    }
+    array_free(&p->files);
+    array_free(&p->hunks);
+    array_free(&p->lines);
+    array_free(&p->change);
+}
+
+Diff *diff_parse(Str text) {
+    Arena *a = arena_new(MB(1));
+    Diff *d = arena_alloc(a, Diff);
+    d->arena = a;
+    Parse p = {.a = a};
+    parse_diff(&p, text);
+    parse_finish(&p, d);
+    return d;
+}
+
+const char *diff_old_rev(Arena *a, const DiffSpec *spec, Str *error) {
+    Str out, err;
+    bool worktree = !spec->new_rev[0];
+    const char *old_rev = spec->old_rev[0] ? spec->old_rev : "HEAD";
+    const char *args[] = {"rev-parse", "--verify", "--quiet",
+                          str_fmt(a, "%s^{commit}", old_rev).ptr, NULL};
+    if (!repo_git(a, spec->dir, &out, &err, args)) {
+        // A repository without a commit compares with the empty tree.
+        if (worktree && strcmp(old_rev, "HEAD") == 0) return EMPTY_TREE;
+        *error = str_fmt(a, "%s is not a revision of this repository", old_rev);
+        return NULL;
+    }
+    if (spec->merge_base) {
+        const char *base[] = {"merge-base", old_rev, worktree ? "HEAD" : spec->new_rev, NULL};
+        if (repo_git(a, spec->dir, &out, &err, base) && str_trim(out).len)
+            old_rev = str_cstr(a, str_trim(out));
+    }
+    return old_rev;
 }
 
 Diff *diff_load(const DiffSpec *spec) {
@@ -259,30 +439,19 @@ Diff *diff_load(const DiffSpec *spec) {
     d->arena = a;
     Str out, err;
     bool worktree = !spec->new_rev[0];
-    const char *old_rev = spec->old_rev[0] ? spec->old_rev : "HEAD";
-    // A repository without a commit compares with the empty tree.
-    {
-        const char *args[] = {"rev-parse", "--verify", "--quiet",
-                              str_fmt(a, "%s^{commit}", old_rev).ptr, NULL};
-        if (!repo_git(a, spec->dir, &out, &err, args)) {
-            if (worktree && strcmp(old_rev, "HEAD") == 0) {
-                old_rev = EMPTY_TREE;
-            } else {
-                d->error = str_fmt(a, "%s is not a revision of this repository", old_rev);
-                return d;
-            }
-        }
-    }
-    if (spec->merge_base && strcmp(old_rev, EMPTY_TREE) != 0) {
-        const char *args[] = {"merge-base", old_rev, worktree ? "HEAD" : spec->new_rev, NULL};
-        if (repo_git(a, spec->dir, &out, &err, args) && str_trim(out).len)
-            old_rev = str_cstr(a, str_trim(out));
-    }
-    const char *args[12];
+    const char *old_rev = diff_old_rev(a, spec, &d->error);
+    if (!old_rev) return d;
+    d->old_rev = old_rev;
+    // The names are read by their "a/" and "b/", and a file without lines is told from its
+    // next change by its whole blob ids, whatever the person's git is set to print.
+    const char *args[16];
     u32 n = 0;
     args[n++] = "diff";
     args[n++] = "--no-color";
     args[n++] = "--no-ext-diff";
+    args[n++] = "--src-prefix=a/";
+    args[n++] = "--dst-prefix=b/";
+    args[n++] = "--full-index";
     args[n++] = "-M";
     args[n++] = spec->full ? "-U1000000" : "-U3";
     args[n++] = old_rev;
@@ -299,26 +468,21 @@ Diff *diff_load(const DiffSpec *spec) {
         const char *ls[] = {"ls-files", "--others", "--exclude-standard", "-z", NULL};
         if (repo_git(a, spec->dir, &out, &err, ls)) {
             u32 added = 0;
-            while (out.len && added < 500) {
+            while (out.len) {
                 usize z = str_find_char(out, '\0');
                 if (z == STR_NPOS) z = out.len;
                 Str path = str_sub(out, 0, z);
                 out = str_sub(out, MIN(z + 1, out.len), out.len);
-                if (path.len) add_untracked(&p, spec->dir, path), added++;
+                if (!path.len) continue;
+                if (added < DIFF_UNTRACKED_MAX)
+                    add_untracked(&p, spec->dir, path), added++;
+                else
+                    d->untracked_left_out++;
             }
             qsort(p.files.items, p.files.len, sizeof(DFile), file_cmp);
         }
     }
-    d->file_count = (u32)p.files.len;
-    d->files = arena_alloc_n(a, DFile, d->file_count + 1);
-    if (d->file_count) memcpy(d->files, p.files.items, d->file_count * sizeof(DFile));
-    for (u32 i = 0; i < d->file_count; i++) {
-        d->added += d->files[i].added;
-        d->removed += d->files[i].removed;
-    }
-    array_free(&p.files);
-    array_free(&p.hunks);
-    array_free(&p.lines);
+    parse_finish(&p, d);
     return d;
 }
 
@@ -359,16 +523,50 @@ void diff_hunk_words(Diff *d, DHunk *h) {
     for (u32 k = 0; k < h->line_count; k++) h->lines[k].words_done = true;
 }
 
+static void put(ByteBuf *out, Str s) {
+    array_append(out, (const u8 *)s.ptr, s.len);
+}
+
+// One of the two lines that name the file of a patch, as git writes them: the name in quotes
+// when it holds a quote, a backslash or a control character, and a tab after it when it holds
+// a blank.
+static void patch_name(Arena *arena, ByteBuf *out, const char *sign, const char *side, Str name) {
+    bool quoted = false, blank = false;
+    for (usize i = 0; i < name.len; i++) {
+        u8 c = (u8)name.ptr[i];
+        quoted |= c < 0x20 || c == 0x7f || c == '"' || c == '\\';
+        blank |= c == ' ';
+    }
+    put(out, CS(sign));
+    if (quoted) array_push(out, '"');
+    put(out, CS(side));
+    for (usize i = 0; i < name.len; i++) {
+        u8 c = (u8)name.ptr[i];
+        if (c == '"' || c == '\\')
+            put(out, str_fmt(arena, "\\%c", c));
+        else if (c < 0x20 || c == 0x7f)
+            put(out, str_fmt(arena, "\\%03o", c));
+        else
+            array_push(out, c);
+    }
+    if (quoted) array_push(out, '"');
+    if (blank) array_push(out, '\t');
+    array_push(out, '\n');
+}
+
 Str diff_hunk_patch(Arena *arena, const DFile *f, const DHunk *h) {
     ByteBuf out = {0};
-    Str head = str_fmt(arena, "--- a/%.*s\n+++ b/%.*s\n@@ -%u,%u +%u,%u @@\n",
-                       STR_ARG(f->from.len ? f->from : f->path), STR_ARG(f->path), h->old_start,
-                       h->old_count, h->new_start, h->new_count);
-    array_append(&out, (const u8 *)head.ptr, head.len);
+    patch_name(arena, &out, "--- ", "a/", f->from.len ? f->from : f->path);
+    patch_name(arena, &out, "+++ ", "b/", f->path);
+    put(&out, str_fmt(arena, "@@ -%u,%u +%u,%u @@\n", h->old_start, h->old_count, h->new_start,
+                      h->new_count));
     for (u32 i = 0; i < h->line_count; i++) {
-        array_push(&out, (u8)h->lines[i].kind);
-        array_append(&out, (const u8 *)h->lines[i].text.ptr, h->lines[i].text.len);
+        const DLine *l = &h->lines[i];
+        array_push(&out, (u8)l->kind);
+        put(&out, l->text);
+        if (l->cr) array_push(&out, '\r');
         array_push(&out, '\n');
+        if (l->no_eol) put(&out, S("\\ No newline at end of file\n"));
     }
     Str s = str_dup(arena, (Str){(char *)out.items, out.len});
     array_free(&out);

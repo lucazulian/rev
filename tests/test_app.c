@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 // The application's globals, as rev_main leaves them before the window: the frame arena and a
@@ -1237,7 +1238,7 @@ PROP(threads_prop_saved_threads_load_back, 200) {
     local_threads_path(top, path, sizeof path);
     os_remove_file(path);
     LocalThreads t = {0};
-    local_threads_load(&t, top);
+    PROP_CHECK(local_threads_begin(&t, top));
     u32 n = 0;
     while (prop_more(p, &n, 3, 8)) {
         LocalThread *th =
@@ -1253,7 +1254,7 @@ PROP(threads_prop_saved_threads_load_back, 200) {
     }
     t.review_requested = prop_bool(p);
     gen_field(p, t.request_note, sizeof t.request_note, 40);
-    local_threads_save(&t);
+    PROP_CHECK(local_threads_commit(&t));
 
     LocalThreads back = {0};
     PROP_CHECK(local_threads_load(&back, top));
@@ -1296,20 +1297,253 @@ PROP(threads_prop_any_file_is_read_without_harm, 400) {
     prop_note(p, "threads file: %.*s", STR_ARG(text));
     PROP_CHECK(os_write_file(path, text));
     LocalThreads t = {0};
-    PROP_CHECK(local_threads_load(&t, top));
+    PROP_CHECK(local_threads_begin(&t, top));
     for (usize i = 0; i < t.threads.len; i++) {
         const LocalThread *th = &t.threads.items[i];
         PROP_CHECK(th->path && th->commit && th->quote);
         for (usize k = 0; k < th->comments.len; k++)
             PROP_CHECK(th->comments.items[k].author && th->comments.items[k].body);
     }
-    local_threads_save(&t);
+    PROP_CHECK(local_threads_commit(&t));
     LocalThreads back = {0};
     PROP_CHECK(local_threads_load(&back, top));
     check_threads_equal(p, &t, &back);
     local_threads_free(&t);
     local_threads_free(&back);
     os_remove_file(path);
+}
+
+// Rev and `rev agent` each hold their own copy of the threads. A comment one of them writes
+// is kept by a change the other then makes from a copy read before it, and the two comments
+// get different numbers.
+PROP(threads_prop_two_writers_keep_each_other_s_comments, 100) {
+    app_begin();
+    const char *top = "/tmp/rev-tests-two-writers";
+    char path[1024];
+    local_threads_path(top, path, sizeof path);
+    os_remove_file(path);
+    LocalThreads writers[2] = {{0}, {0}};
+    local_threads_load(&writers[0], top);
+    local_threads_load(&writers[1], top);
+    u32 written = 0, turns = 2 + prop_pick(p, 6);
+    for (u32 i = 0; i < turns; i++) {
+        // Whoever writes holds what it read at its own last turn, or at the start.
+        LocalThreads *t = &writers[prop_pick(p, 2)];
+        PROP_CHECK(local_threads_begin(t, top));
+        PROP_CHECK_EQ(t->threads.len, written);
+        if (written && prop_bool(p)) {
+            LocalThread *th = &t->threads.items[prop_pick(p, written)];
+            local_thread_reply(t, th, "agent", fmt("reply %u", i));
+        } else {
+            LocalThread *th = local_thread_add(t, "a.c", i + 1, 0, false, "", "");
+            local_thread_reply(t, th, "you", fmt("comment %u", i));
+            written++;
+        }
+        PROP_CHECK(local_threads_commit(t));
+    }
+    LocalThreads back = {0};
+    PROP_CHECK(local_threads_load(&back, top));
+    u64 seen[64];
+    u32 seen_count = 0, comments = 0;
+    for (usize i = 0; i < back.threads.len; i++) {
+        const LocalThread *th = &back.threads.items[i];
+        seen[seen_count++] = th->id;
+        for (usize k = 0; k < th->comments.len; k++) seen[seen_count++] = th->comments.items[k].id;
+        comments += (u32)th->comments.len;
+    }
+    PROP_CHECK_EQ(comments, turns);
+    PROP_CHECK_EQ(back.threads.len, written);
+    for (u32 i = 0; i < seen_count; i++)
+        for (u32 k = i + 1; k < seen_count; k++) PROP_CHECK(seen[i] != seen[k]);
+    local_threads_free(&writers[0]);
+    local_threads_free(&writers[1]);
+    local_threads_free(&back);
+    os_remove_file(path);
+}
+
+// The data and configuration folders as ones nothing can be written in, for as long as the
+// test says: what a full disk or a folder taken away does to a save.
+static char g_real_data_dir[sizeof g.data_dir], g_real_config_dir[sizeof g.config_dir];
+
+static void folders_unwritable(bool on) {
+    if (on) {
+        memcpy(g_real_data_dir, g.data_dir, sizeof g.data_dir);
+        memcpy(g_real_config_dir, g.config_dir, sizeof g.config_dir);
+        snprintf(g.data_dir, sizeof g.data_dir, "%s/not-a-folder", g_real_data_dir);
+        snprintf(g.config_dir, sizeof g.config_dir, "%s/not-a-folder", g_real_data_dir);
+    } else {
+        memcpy(g.data_dir, g_real_data_dir, sizeof g.data_dir);
+        memcpy(g.config_dir, g_real_config_dir, sizeof g.config_dir);
+    }
+}
+
+// A comment that could not be written is not shown as if it were kept: the save says so, and
+// the next look reads the file as it is.
+TEST(threads_unsaved_change_is_reported_and_read_again) {
+    app_begin();
+    const char *top = "/tmp/rev-tests-unsaved";
+    char path[1024];
+    local_threads_path(top, path, sizeof path);
+    os_remove_file(path);
+    LocalThreads t = {0};
+    CHECK(local_threads_begin(&t, top));
+    local_thread_reply(&t, local_thread_add(&t, "a.c", 1, 0, false, "", ""), "you", "kept");
+    CHECK(local_threads_commit(&t));
+
+    CHECK(local_threads_begin(&t, top));
+    local_thread_reply(&t, local_thread_add(&t, "a.c", 2, 0, false, "", ""), "you", "lost");
+    // The file's folder goes away between the lock and the write.
+    snprintf(t.path, sizeof t.path, "%s/not-a-folder/threads.json", g.data_dir);
+    g.toast[0] = 0;
+    CHECK(!local_threads_commit(&t));
+    CHECK(strstr(g.toast, "could not be saved") != NULL);
+    CHECK(local_threads_load(&t, top));
+    CHECK_EQ(t.threads.len, 1);
+    if (t.threads.len == 1 && t.threads.items[0].comments.len == 1)
+        CHECK_STR(CS(t.threads.items[0].comments.items[0].body), S("kept"));
+
+    folders_unwritable(true);
+    g.toast[0] = 0;
+    bool locked = local_threads_begin(&t, top);
+    folders_unwritable(false);
+    CHECK(!locked);
+    CHECK(strstr(g.toast, "could not be saved") != NULL);
+    local_threads_free(&t);
+    os_remove_file(path);
+    g.toast[0] = 0;
+}
+
+// --- saving -------------------------------------------------------------------------------------
+
+// Every save says whether its file was written.
+TEST(store_saves_report_what_was_not_written) {
+    app_begin();
+    settings_load();
+    Item it = {.owner = "acme", .repo = "unsaved", .number = 4};
+    Draft *d = draft_add(&it, "a.c", 1, 0, false, "kept in memory", "");
+    u64 draft = d->id;
+    CHECK(inbox_save() && outbox_save() && settings_write_file() && drafts_save(&it));
+
+    folders_unwritable(true);
+    CHECK(!inbox_save());
+    CHECK(!outbox_save());
+    CHECK(!settings_save());
+    CHECK(!settings_write_file());
+    CHECK(!drafts_save(&it));
+    snprintf(g.token, sizeof g.token, "ghp_testtoken");
+    g.toast[0] = 0;
+    CHECK(!token_save());
+    CHECK(strstr(g.toast, "token") != NULL && strstr(g.toast, "ghp_") == NULL);
+    folders_unwritable(false);
+
+    // What failed is written by the next save that can.
+    os_remove_file(config_path("settings.json"));
+    CHECK(settings_save());
+    CHECK(os_file_info(config_path("settings.json")).exists);
+    CHECK(inbox_save() && outbox_save() && drafts_save(&it));
+    draft_remove(&it, draft);
+    os_remove_file(config_path("settings.json"));
+    g.token[0] = 0;
+    g.toast[0] = 0;
+}
+
+// The person is told of a file that was not written: once, however often it is saved, and
+// again after a save of it that worked.
+TEST(store_write_tells_of_a_failure_once_per_file) {
+    app_begin();
+    // A folder in the file's place: nothing can be renamed over it, whoever runs the test.
+    const char *path = store_path("unsaved.json");
+    CHECK(mkdir(path, 0700) == 0);
+    g.toast[0] = 0;
+    CHECK(!store_write(path, S("{}")));
+    CHECK(strstr(g.toast, "Could not save unsaved.json: ") != NULL);
+    g.toast[0] = 0;
+    CHECK(!store_write(path, S("{}")));
+    CHECK_STR(CS(g.toast), S(""));
+    // Another file is told of on its own.
+    const char *other = store_path("unsaved-too.json");
+    CHECK(mkdir(other, 0700) == 0);
+    CHECK(!store_write(other, S("{}")));
+    CHECK(strstr(g.toast, "Could not save unsaved-too.json: ") != NULL);
+    CHECK(rmdir(other) == 0);
+
+    CHECK(rmdir(path) == 0);
+    g.toast[0] = 0;
+    CHECK(store_write(path, S("{}")));
+    CHECK_STR(CS(g.toast), S(""));
+    Str text;
+    CHECK(os_read_file(g.frame, path, &text));
+    CHECK_STR(text, S("{}"));
+    CHECK(os_remove_file(path));
+    CHECK(mkdir(path, 0700) == 0);
+    CHECK(!store_write(path, S("{}")));
+    CHECK(strstr(g.toast, "Could not save unsaved.json: ") != NULL);
+    CHECK(rmdir(path) == 0);
+    g.toast[0] = 0;
+}
+
+// Settings an earlier version kept in the data folder move to the configuration folder; the
+// old file goes only once the new one holds what it said.
+TEST(settings_old_file_is_kept_until_it_has_moved) {
+    app_begin();
+    const char *old = store_path("settings.json");
+    os_remove_file(config_path("settings.json"));
+    os_remove_file(store_path("state.json"));
+
+    // Not understood: nothing is written in its place, and it stays to be mended.
+    Str broken = S("{\"theme\": \"rev-light\", ");
+    CHECK(os_write_file(old, broken));
+    settings_load();
+    Str now;
+    CHECK(os_read_file(g.frame, old, &now));
+    CHECK_STR(now, broken);
+    CHECK(!os_file_info(config_path("settings.json")).exists);
+
+    // Understood, with nowhere to write it: it stays, and is read again at the next start.
+    Str mine = S("{\"theme\": \"rev-light\", \"recent\": [\"acme/widgets\"]}");
+    CHECK(os_write_file(old, mine));
+    snprintf(g_real_config_dir, sizeof g_real_config_dir, "%s", g.config_dir);
+    snprintf(g.config_dir, sizeof g.config_dir, "%s/not-a-folder", g.data_dir);
+    settings_load();
+    snprintf(g.config_dir, sizeof g.config_dir, "%s", g_real_config_dir);
+    CHECK_EQ(g.settings.theme, THEME_LIGHT);
+    CHECK(os_read_file(g.frame, old, &now));
+    CHECK_STR(now, mine);
+    CHECK(!os_file_info(config_path("settings.json")).exists);
+
+    // Moved: the new files say what the old one did, and the old one is gone.
+    settings_load();
+    CHECK(!os_file_info(old).exists);
+    CHECK(os_file_info(config_path("settings.json")).exists);
+    settings_load();
+    CHECK_EQ(g.settings.theme, THEME_LIGHT);
+    CHECK_STR(CS(g.settings.recent[0]), S("acme/widgets"));
+    os_remove_file(config_path("settings.json"));
+    os_remove_file(store_path("state.json"));
+    settings_load();
+    g.toast[0] = 0;
+}
+
+// The token is for the person alone from the first moment it is on disk, and stays so when
+// it is replaced.
+TEST(token_file_is_closed_to_the_others) {
+    app_begin();
+    const char *path = store_path("token");
+    os_remove_file(path);
+    snprintf(g.token, sizeof g.token, "ghp_testtoken");
+    CHECK(token_save());
+    struct stat st;
+    CHECK(stat(path, &st) == 0);
+    CHECK_EQ(st.st_mode & 0777, 0600);
+    // Left open by an older version: closed again by the next save.
+    CHECK(chmod(path, 0644) == 0);
+    CHECK(token_save());
+    CHECK(stat(path, &st) == 0);
+    CHECK_EQ(st.st_mode & 0777, 0600);
+    g.token[0] = 0;
+    CHECK(token_save());
+    CHECK(!os_file_info(path).exists);
+    CHECK(token_save());
 }
 
 // --- the outbox --------------------------------------------------------------------------------
@@ -1430,6 +1664,7 @@ PROP(outbox_prop_saved_entries_load_back, 150) {
         e->node_id = strdup(gen_cstr(p, 12));
         e->commit = strdup(gen_cstr(p, 12));
         e->event = (u8)prop_u32(p, 3);
+        gen_name(p, e->login, sizeof e->login);
         gen_field(p, e->thread_id, sizeof e->thread_id, 10);
         e->failed = prop_bool(p);
         gen_field(p, e->error, sizeof e->error, 30);
@@ -1468,6 +1703,7 @@ PROP(outbox_prop_saved_entries_load_back, 150) {
         PROP_CHECK_STR(CS(x->owner), CS(y->owner));
         PROP_CHECK_STR(CS(x->repo), CS(y->repo));
         PROP_CHECK_EQ(x->number, y->number);
+        PROP_CHECK_STR(CS(x->login), CS(y->login));
         PROP_CHECK_STR(CS(x->body), CS(y->body));
         PROP_CHECK_EQ(x->target, y->target);
         PROP_CHECK_STR(CS(x->node_id), CS(y->node_id));
@@ -1497,10 +1733,11 @@ PROP(outbox_prop_saved_entries_load_back, 150) {
 PROP(outbox_prop_any_file_is_read_without_harm, 400) {
     app_begin();
     outbox_empty();
-    static const char *const k_keys[] = {
-        "entries", "drafts",  "id",         "kind",  "owner",   "repo",      "number", "body",
-        "target",  "node_id", "commit",     "event", "failed",  "thread_id", "error",  "created",
-        "path",    "line",    "start_line", "left",  "next_id", "title",     "head",   "base"};
+    static const char *const k_keys[] = {"entries", "drafts", "id",     "kind",       "owner",
+                                         "repo",    "number", "body",   "target",     "node_id",
+                                         "commit",  "event",  "failed", "thread_id",  "error",
+                                         "created", "path",   "line",   "start_line", "left",
+                                         "next_id", "title",  "head",   "base",       "login"};
     Str text = gen_hostile(p, k_keys, ARRAY_LEN(k_keys));
     prop_note(p, "outbox.json: %.*s", STR_ARG(text));
     PROP_CHECK(os_write_file(store_path("outbox.json"), text));
@@ -1511,6 +1748,7 @@ PROP(outbox_prop_any_file_is_read_without_harm, 400) {
         PROP_CHECK(e->body && e->node_id && e->commit && e->title);
         PROP_CHECK(memchr(e->owner, 0, sizeof e->owner) && memchr(e->repo, 0, sizeof e->repo));
         PROP_CHECK(memchr(e->head, 0, sizeof e->head) && memchr(e->base, 0, sizeof e->base));
+        PROP_CHECK(memchr(e->login, 0, sizeof e->login) != NULL);
         PROP_CHECK(!e->draft_count || e->drafts);
         for (u32 k = 0; k < e->draft_count; k++) PROP_CHECK(e->drafts[k].path && e->drafts[k].body);
     }
@@ -1525,6 +1763,140 @@ static void out_wait(OutKind kind, const Item *it, const char *body, u64 target,
     e->event = event;
     // Straight into the list: outbox_push would also start sending.
     array_push(&g.outbox, e);
+}
+
+// A review whose entry cannot be saved is not queued: nothing of it is left in the outbox to
+// be sent beside the review the person submits again from the drafts they still have.
+TEST(outbox_push_queues_nothing_it_could_not_save) {
+    app_begin();
+    outbox_empty();
+    Item it = item_of("acme", "widgets", IT_PULL);
+    out_wait(OUT_COMMENT, &it, "already waiting", 0, 0);
+    CHECK(outbox_save());
+    OutEntry *e = outbox_add(OUT_REVIEW, &it);
+    e->draft_count = 1;
+    e->drafts = calloc(1, sizeof *e->drafts);
+    e->drafts[0] = (OutDraft){.path = strdup("a.c"), .body = strdup("a draft"), .line = 3};
+    // Safe here, where nothing is connected: what fails to be saved never starts sending.
+    folders_unwritable(true);
+    g.toast[0] = 0;
+    bool queued = outbox_push(e);
+    folders_unwritable(false);
+    CHECK(!queued);
+    CHECK(strstr(g.toast, "The review was not queued") != NULL);
+    CHECK_EQ(g.outbox.len, 1);
+    CHECK_STR(CS(g.outbox.items[0]->body), S("already waiting"));
+    // The file still says what it said before.
+    Str saved;
+    CHECK(os_read_file(g.frame, store_path("outbox.json"), &saved));
+    CHECK(str_find(saved, S("already waiting")) != STR_NPOS);
+    CHECK(str_find(saved, S("a draft")) == STR_NPOS);
+    outbox_empty();
+    g.toast[0] = 0;
+}
+
+// An entry is its maker's: made as the account connected, kept in the file, and not another
+// account's to send. One of a file older than that is whoever's is connected.
+TEST(outbox_entry_belongs_to_the_account_that_made_it) {
+    app_begin();
+    outbox_empty();
+    char was[sizeof g.login];
+    snprintf(was, sizeof was, "%s", g.login);
+    Item it = item_of("acme", "widgets", IT_PULL);
+    snprintf(g.login, sizeof g.login, "grace");
+    out_wait(OUT_COMMENT, &it, "Hello", 0, 0);
+    outbox_save();
+    Str saved;
+    CHECK(os_read_file(g.frame, store_path("outbox.json"), &saved));
+    outbox_empty(); // which saves the outbox empty
+    CHECK(os_write_file(store_path("outbox.json"), saved));
+    outbox_load();
+    CHECK_EQ(g.outbox.len, 1);
+    if (g.outbox.len == 1) {
+        const OutEntry *e = g.outbox.items[0];
+        CHECK_STR(CS(e->login), S("grace"));
+        CHECK(out_is_mine(e));
+        snprintf(g.login, sizeof g.login, "Grace");
+        CHECK(out_is_mine(e));
+        snprintf(g.login, sizeof g.login, "linus");
+        CHECK(!out_is_mine(e));
+        g.login[0] = 0;
+        CHECK(!out_is_mine(e));
+    }
+    outbox_empty();
+    CHECK(os_write_file(store_path("outbox.json"),
+                        S("{\"entries\":[{\"id\":1,\"kind\":0,\"owner\":\"acme\","
+                          "\"repo\":\"widgets\",\"number\":7,\"body\":\"Old\"}]}")));
+    outbox_load();
+    CHECK_EQ(g.outbox.len, 1);
+    snprintf(g.login, sizeof g.login, "linus");
+    if (g.outbox.len == 1) CHECK(out_is_mine(g.outbox.items[0]));
+    outbox_empty();
+    snprintf(g.login, sizeof g.login, "%s", was);
+}
+
+// An item's entries leave in the order they were made: one waits for any before it, failed
+// ones too. Other items, pull requests to create and another account's entries hold nothing.
+TEST(outbox_entry_waits_for_the_one_before_it_on_the_same_item) {
+    app_begin();
+    outbox_empty();
+    char was[sizeof g.login];
+    snprintf(was, sizeof was, "%s", g.login);
+    snprintf(g.login, sizeof g.login, "grace");
+    Item it = item_of("acme", "widgets", IT_PULL), other = item_of("acme", "gadgets", IT_PULL);
+    Item same = item_of("Acme", "Widgets", IT_PULL), none = item_of("acme", "widgets", IT_PULL);
+    other.number = it.number;
+    same.number = it.number;
+    none.number = 0;
+    out_wait(OUT_EDIT_TITLE, &it, "First", 0, 0);
+    out_wait(OUT_EDIT_TITLE, &other, "Elsewhere", 0, 0);
+    out_wait(OUT_EDIT_TITLE, &same, "Second", 0, 0);
+    out_wait(OUT_CREATE_PULL, &none, "", 0, 0);
+    out_wait(OUT_CREATE_PULL, &none, "", 0, 0);
+    OutEntry **e = g.outbox.items;
+    CHECK(out_held_by(e[0]) == NULL);
+    CHECK(out_held_by(e[1]) == NULL);
+    CHECK(out_held_by(e[2]) == e[0]);
+    CHECK(out_held_by(e[4]) == NULL);
+    e[0]->retry_at_ns = os_now_ns() + 60ull * 1000000000ull;
+    CHECK(out_held_by(e[2]) == e[0]);
+    e[0]->failed = true;
+    CHECK(out_held_by(e[2]) == e[0]);
+    // Another account's is not sent, and holds nothing back.
+    snprintf(e[0]->login, sizeof e[0]->login, "linus");
+    CHECK(out_held_by(e[2]) == NULL);
+    outbox_empty();
+    snprintf(g.login, sizeof g.login, "%s", was);
+}
+
+// What makes something new is not sent twice when nobody knows whether GitHub took it; what
+// sets a state is. A refusal is never tried again; a rate limit and a request that never
+// left always are.
+TEST(outbox_unknown_outcome_is_retried_only_when_harmless) {
+    for (int k = 0; k <= OUT_CREATE_PULL; k++) {
+        OutKind kind = (OutKind)k;
+        bool creates = kind == OUT_COMMENT || kind == OUT_REPLY || kind == OUT_REVIEW ||
+                       kind == OUT_CREATE_PULL;
+        CHECK_EQ(out_tries_again(kind, 0, S("the service did not answer in time")), !creates);
+        CHECK_EQ(out_tries_again(kind, 0, S("the connection was lost")), !creates);
+        CHECK_EQ(out_tries_again(kind, 0, S("")), !creates);
+        CHECK_EQ(out_tries_again(kind, 500, S("500")), !creates);
+        CHECK_EQ(out_tries_again(kind, 502, S("502: Bad Gateway")), !creates);
+        CHECK(out_tries_again(kind, 429, S("429")));
+        CHECK(out_tries_again(kind, 0, S("cannot find api.github.com: unknown host")));
+        CHECK(out_tries_again(kind, 0, S("cannot connect to 127.0.0.1:1: refused")));
+        CHECK(out_tries_again(kind, 0, S("curl: (6) Could not resolve host: api.github.com")));
+        CHECK(out_tries_again(kind, 0, S("curl: (7) Failed to connect to api.github.com")));
+        CHECK(out_tries_again(kind, 0, S("cannot run curl: No such file")));
+        CHECK(!out_tries_again(kind, 401, S("401")));
+        CHECK(!out_tries_again(kind, 404, S("404")));
+        CHECK(!out_tries_again(kind, 422, S("422")));
+        CHECK(!out_tries_again(kind, 499, S("cannot connect to")));
+        // Said by GitHub, not by the network: the words alone do not make it safe.
+        CHECK_EQ(out_tries_again(kind, 503, S("cannot connect to the database")), !creates);
+        CHECK_EQ(out_tries_again(kind, 0, S("curl: (28) Operation timed out")), !creates);
+        CHECK_EQ(out_tries_again(kind, 0, S("it cannot find x")), !creates);
+    }
 }
 
 // What waits in the outbox is shown over the item's data, in order; what failed is not.
@@ -1597,6 +1969,8 @@ TEST(outbox_changes_are_shown_over_the_data) {
 
 typedef Array(Str) LineList;
 
+// The lines of a text, as they are between the line breaks: the last one too when no break
+// ends it.
 static void lines_of(Str text, LineList *out) {
     usize start = 0;
     for (usize i = 0; i < text.len; i++)
@@ -1604,6 +1978,20 @@ static void lines_of(Str text, LineList *out) {
             array_push(out, str_sub(text, start, i));
             start = i + 1;
         }
+    if (start < text.len) array_push(out, str_sub(text, start, text.len));
+}
+
+static bool ends_open(Str text) {
+    return text.len && text.ptr[text.len - 1] != '\n';
+}
+
+// A line of the diff is the line of the file: its text without the carriage return that ended
+// it, which it remembers, and whether it is the last line of a file with no line break after it.
+static void check_line(Prop *p, const DLine *l, Str line, bool no_eol) {
+    bool cr = line.len && line.ptr[line.len - 1] == '\r';
+    PROP_CHECK_STR(l->text, str_sub(line, 0, line.len - cr));
+    PROP_CHECK_EQ(l->cr, cr);
+    PROP_CHECK_EQ(l->no_eol, no_eol);
 }
 
 static bool git_ok(const char *dir, const char *const *args) {
@@ -1611,30 +1999,72 @@ static bool git_ok(const char *dir, const char *const *args) {
     return repo_git(g.frame, dir, &out, &err, args);
 }
 
-// A repository with one commit, made once and committed to again by each case.
-static const char *diff_repo(void) {
-    static char dir[] = "/tmp/rev-tests-repo-XXXXXX";
-    static bool made;
-    if (made) return dir;
-    made = true;
-    if (!mkdtemp(dir)) return NULL;
+// A new repository in a folder of its own: dir is a template for mkdtemp.
+static bool repo_make(char *dir) {
+    if (!mkdtemp(dir)) return false;
     const char *init[] = {"init", "-q", "-b", "main", NULL};
     const char *name[] = {"config", "user.name", "Ada Lovelace", NULL};
     const char *mail[] = {"config", "user.email", "ada@example.com", NULL};
     const char *sign[] = {"config", "commit.gpgsign", "false", NULL};
-    if (!git_ok(dir, init) || !git_ok(dir, name) || !git_ok(dir, mail) || !git_ok(dir, sign))
-        return NULL;
-    return dir;
+    return git_ok(dir, init) && git_ok(dir, name) && git_ok(dir, mail) && git_ok(dir, sign);
 }
 
-// Lines that end with a line break and hold no carriage return, which git may treat apart.
+// A repository made once and committed to again by each case.
+static const char *diff_repo(void) {
+    static char dir[] = "/tmp/rev-tests-repo-XXXXXX";
+    static bool made, ok;
+    if (!made) ok = repo_make(dir);
+    made = true;
+    return ok ? dir : NULL;
+}
+
+// The worktree of diff_repo as a commit, with nothing left over from the case before.
+static bool diff_repo_commit(const char *dir) {
+    const char *add[] = {"add", "-A", NULL};
+    const char *commit[] = {"commit", "-q", "--allow-empty", "-m", "case", NULL};
+    return git_ok(dir, add) && git_ok(dir, commit);
+}
+
+static Diff *diff_of_worktree(const char *dir) {
+    DiffSpec spec = {0};
+    snprintf(spec.dir, sizeof spec.dir, "%s", dir);
+    snprintf(spec.old_rev, sizeof spec.old_rev, "HEAD");
+    return diff_load(&spec);
+}
+
+static const DFile *diff_file(const Diff *d, Str path) {
+    for (u32 i = 0; d && i < d->file_count; i++)
+        if (str_eq(d->files[i].path, path)) return &d->files[i];
+    return NULL;
+}
+
+// A hunk alone is a patch that takes its change back out of the worktree, as Revert does.
+static bool hunk_reverts(const char *dir, const DFile *f, const DHunk *h) {
+    char tmp[] = "/tmp/rev-tests-patch-XXXXXX";
+    int fd = mkstemp(tmp);
+    if (fd < 0) return false;
+    close(fd);
+    const char *check[] = {"apply", "-R", "--check", "--whitespace=nowarn", tmp, NULL};
+    bool ok = os_write_file(tmp, diff_hunk_patch(g.frame, f, h)) && git_ok(dir, check);
+    os_remove_file(tmp);
+    return ok;
+}
+
+// Lines with no carriage return inside them, which git may treat apart. Their ends vary: a
+// line break, a carriage return before it in all or in some, and a last line with none.
 static Str gen_text(Prop *p, u32 max_lines) {
     Str s = prop_lines(p, max_lines, 12);
-    char *out = arena_alloc_n(prop_arena(p), char, s.len + 2);
+    u32 cr_percent = prop_chance(p, 70) ? 0 : prop_bool(p) ? 100 : 50;
+    char *out = arena_alloc_n(prop_arena(p), char, 2 * s.len + 3);
     usize n = 0;
-    for (usize i = 0; i < s.len; i++)
-        if (s.ptr[i] != '\r') out[n++] = s.ptr[i];
-    if (n && out[n - 1] != '\n') out[n++] = '\n';
+    for (usize i = 0; i <= s.len; i++) {
+        // The text ends with a line break, unless it is taken away below.
+        char c = i < s.len ? s.ptr[i] : '\n';
+        if (c == '\r' || (i == s.len && (!n || out[n - 1] == '\n'))) continue;
+        if (c == '\n' && cr_percent && prop_chance(p, cr_percent)) out[n++] = '\r';
+        out[n++] = c;
+    }
+    if (n && prop_chance(p, 25)) n--;
     return (Str){out, n};
 }
 
@@ -1651,10 +2081,8 @@ PROP(diff_prop_hunks_turn_the_old_text_into_the_new, 40) {
     prop_note(p, "old:\n%.*snew:\n%.*s%s", STR_ARG(old_text), STR_ARG(new_text),
               full ? "with the unchanged lines" : "");
     const char *file = fmt("%s/f.txt", dir);
-    const char *add[] = {"add", "-A", NULL};
-    const char *commit[] = {"commit", "-q", "--allow-empty", "-m", "case", NULL};
     PROP_CHECK(os_write_file(file, old_text));
-    PROP_CHECK(git_ok(dir, add) && git_ok(dir, commit));
+    PROP_CHECK(diff_repo_commit(dir));
     PROP_CHECK(os_write_file(file, new_text));
     if (prop_failed(p)) return;
 
@@ -1703,7 +2131,12 @@ PROP(diff_prop_hunks_turn_the_old_text_into_the_new, 40) {
             if (l->kind != '+') {
                 PROP_CHECK(at_old < olds.len);
                 if (prop_failed(p)) break;
-                PROP_CHECK_STR(l->text, olds.items[at_old]);
+                // An unchanged line is checked once, below, as a line of the new text.
+                if (l->kind == '-')
+                    check_line(p, l, olds.items[at_old],
+                               at_old + 1 == olds.len && ends_open(old_text));
+                else if (at_new < news.len)
+                    PROP_CHECK_STR(olds.items[at_old], news.items[at_new]);
                 PROP_CHECK_EQ(l->old_no, at_old + 1);
                 at_old++, hunk_old++;
             } else {
@@ -1712,7 +2145,7 @@ PROP(diff_prop_hunks_turn_the_old_text_into_the_new, 40) {
             if (l->kind != '-') {
                 PROP_CHECK(at_new < news.len);
                 if (prop_failed(p)) break;
-                PROP_CHECK_STR(l->text, news.items[at_new]);
+                check_line(p, l, news.items[at_new], at_new + 1 == news.len && ends_open(new_text));
                 PROP_CHECK_EQ(l->new_no, at_new + 1);
                 at_new++, hunk_new++;
             } else {
@@ -1725,15 +2158,7 @@ PROP(diff_prop_hunks_turn_the_old_text_into_the_new, 40) {
         PROP_CHECK_EQ(hunk_old, hk->old_count);
         PROP_CHECK_EQ(hunk_new, hk->new_count);
 
-        // The hunk alone is a patch that takes its change back, as Revert does.
-        char tmp[] = "/tmp/rev-tests-patch-XXXXXX";
-        int fd = mkstemp(tmp);
-        PROP_CHECK(fd >= 0);
-        if (fd >= 0) close(fd);
-        PROP_CHECK(os_write_file(tmp, diff_hunk_patch(g.frame, f, hk)));
-        const char *check[] = {"apply", "-R", "--check", "--whitespace=nowarn", tmp, NULL};
-        PROP_CHECK(git_ok(dir, check));
-        os_remove_file(tmp);
+        PROP_CHECK(hunk_reverts(dir, f, hk));
     }
     if (!prop_failed(p)) {
         for (; at_old < olds.len; at_old++, at_new++) {
@@ -1757,6 +2182,610 @@ PROP(diff_prop_hunks_turn_the_old_text_into_the_new, 40) {
     array_free(&olds);
     array_free(&news);
     diff_free(d);
+}
+
+// --- names ---------------------------------------------------------------------------------
+
+// A name as git prints it: in quotes, with the escapes of C, when it holds a quote, a
+// backslash or a control character.
+static void put_git_name(Prop *p, ByteBuf *out, const char *side, Str name) {
+    static const char k_named[] = "\a\b\f\n\r\t\v";
+    bool quoted = false;
+    for (usize i = 0; i < name.len; i++) {
+        u8 c = (u8)name.ptr[i];
+        quoted |= c < 0x20 || c == 0x7f || c == '"' || c == '\\';
+    }
+    if (quoted) array_push(out, '"');
+    array_append(out, (const u8 *)side, strlen(side));
+    for (usize i = 0; i < name.len; i++) {
+        u8 c = (u8)name.ptr[i];
+        const char *named = strchr(k_named, (char)c);
+        char esc[8] = {(char)c, 0};
+        if (c == '"' || c == '\\')
+            snprintf(esc, sizeof esc, "\\%c", c);
+        else if (named && prop_bool(p))
+            snprintf(esc, sizeof esc, "\\%c", "abfnrtv"[named - k_named]);
+        else if (c < 0x20 || c == 0x7f)
+            snprintf(esc, sizeof esc, "\\%03o", c);
+        array_append(out, (const u8 *)esc, strlen(esc));
+    }
+    if (quoted) array_push(out, '"');
+}
+
+static void put_text(ByteBuf *out, const char *text) {
+    array_append(out, (const u8 *)text, strlen(text));
+}
+
+// The line that names one side of a file with lines: a tab follows a name with a blank.
+static void put_side_line(Prop *p, ByteBuf *out, const char *sign, const char *side, Str name) {
+    put_text(out, sign);
+    put_git_name(p, out, side, name);
+    if (memchr(name.ptr, ' ', name.len)) array_push(out, '\t');
+    array_push(out, '\n');
+}
+
+static Str gen_file_name(Prop *p) {
+    Str name = prop_chance(p, 60) ? prop_from(p, S("ab \"\\\t\n\r\x01\x7f/.-\xc3\xa9"), 12)
+                                  : prop_bytes(p, 16);
+    char *out = arena_alloc_n(prop_arena(p), char, name.len + 1);
+    for (usize i = 0; i < name.len; i++) out[i] = name.ptr[i] ? name.ptr[i] : 'z';
+    if (!name.len) out[0] = 'f';
+    return (Str){out, MAX(name.len, 1)};
+}
+
+// Whatever bytes a name is made of, and however git writes it, the file is read with that
+// name: changed, with only its mode changed, renamed, or deleted. The file after it too.
+PROP(diff_prop_any_name_is_read_back, 400) {
+    Str name = gen_file_name(p), from = gen_file_name(p);
+    u32 form = prop_u32(p, 3);
+    ByteBuf text = {0};
+    put_text(&text, "diff --git ");
+    put_git_name(p, &text, "a/", form == 2 ? from : name);
+    put_text(&text, " ");
+    put_git_name(p, &text, "b/", name);
+    put_text(&text, "\n");
+    if (form == 0) {
+        put_text(&text, "index 1111111..2222222 100644\n");
+        put_side_line(p, &text, "--- ", "a/", name);
+        put_side_line(p, &text, "+++ ", "b/", name);
+        put_text(&text, "@@ -1 +1 @@\n-a\n+b\n");
+    } else if (form == 1) {
+        put_text(&text, "old mode 100644\nnew mode 100755\n");
+    } else if (form == 2) {
+        put_text(&text, "similarity index 100%\nrename from ");
+        put_git_name(p, &text, "", from);
+        put_text(&text, "\nrename to ");
+        put_git_name(p, &text, "", name);
+        put_text(&text, "\n");
+    } else {
+        put_text(&text, "deleted file mode 100644\nindex 1111111..0000000\n");
+        put_side_line(p, &text, "--- ", "a/", name);
+        put_text(&text, "+++ /dev/null\n@@ -1 +0,0 @@\n-a\n");
+    }
+    put_text(&text, "diff --git a/last one b/last one\nold mode 100644\nnew mode 100755\n");
+    prop_note(p, "form %u:\n%.*s", form, (int)text.len, (char *)text.items);
+
+    Diff *d = diff_parse((Str){(char *)text.items, text.len});
+    PROP_CHECK_EQ(d->file_count, 2);
+    if (d->file_count == 2) {
+        const DFile *f = &d->files[0];
+        PROP_CHECK_STR(f->path, name);
+        PROP_CHECK_STR(f->from, form == 2 ? from : S(""));
+        PROP_CHECK_EQ(f->status, "MMRD"[form]);
+        PROP_CHECK_EQ(f->hunk_count, form == 0 || form == 3);
+        PROP_CHECK_STR(d->files[1].path, S("last one"));
+        // The patch of a hunk names the file as git would, so the name is read back from it.
+        if (f->hunk_count) {
+            // A patch has no "diff --git" line: it is given one to be read as a file.
+            Str patch = str_fmt(prop_arena(p), "diff --git a/x b/x\n%.*s",
+                                STR_ARG(diff_hunk_patch(prop_arena(p), f, &f->hunks[0])));
+            Diff *again = diff_parse(patch);
+            PROP_CHECK_EQ(again->file_count, 1);
+            if (again->file_count == 1) PROP_CHECK_STR(again->files[0].path, name);
+            diff_free(again);
+        }
+    }
+    diff_free(d);
+    array_free(&text);
+}
+
+static bool is_key(const char *key) {
+    for (u32 i = 0; i < 32; i++)
+        if (!strchr("0123456789abcdef", key[i]) || !key[i]) return false;
+    return key[32] == 0;
+}
+
+// Whatever is read as a diff, what comes of it holds together: every file has a name, the
+// counts are those of the lines, no two changes of a file share a key, and a hunk can be
+// written as a patch.
+PROP(diff_prop_any_text_is_read, 600) {
+    static const char *const k_lines[] = {
+        "diff --git a/f b/f",
+        "diff --git \"a/q\\\"\\t\" \"b/q\\\"\\t\"",
+        "diff --git \"a/open",
+        "diff --git a/one b/two",
+        "index 1111111..2222222 100644",
+        "old mode 100644",
+        "new file mode 100644",
+        "deleted file mode 100644",
+        "rename from \"a\\101\\",
+        "rename to b c\t",
+        "copy to \"\\000\"",
+        "Binary files a/f and b/f differ",
+        "--- a/f",
+        "--- /dev/null",
+        "+++ b/f\t",
+        "+++ \"b/\\777\"",
+        "@@ -1,2 +1,2 @@ section",
+        "@@ -99999999999 +0,0 @@",
+        "@@",
+        " same",
+        "-old",
+        "+new",
+        "+new\r",
+        "\\ No newline at end of file",
+        "",
+    };
+    ByteBuf text = {0};
+    if (prop_chance(p, 15)) {
+        Str any = prop_bytes(p, 200);
+        array_append(&text, (const u8 *)any.ptr, any.len);
+    }
+    u32 n = 0;
+    while (prop_more(p, &n, 12, 60)) {
+        Str line =
+            prop_chance(p, 90) ? prop_one_of(p, k_lines, ARRAY_LEN(k_lines)) : prop_bytes(p, 30);
+        array_append(&text, (const u8 *)line.ptr, line.len);
+        if (prop_chance(p, 95)) array_push(&text, '\n');
+    }
+    // A copy of its exact size, so that a read past its end is caught by the sanitizer.
+    char *copy = malloc(text.len ? text.len : 1);
+    memcpy(copy, text.items, text.len);
+    prop_note(p, "%.*s", (int)text.len, copy);
+    Diff *d = diff_parse((Str){copy, text.len});
+    PROP_CHECK(d && !d->error.len);
+    u32 added = 0, removed = 0;
+    for (u32 i = 0; d && i < d->file_count && !prop_failed(p); i++) {
+        const DFile *f = &d->files[i];
+        PROP_CHECK(f->path.len > 0);
+        PROP_CHECK(!memchr(f->path.ptr, 0, f->path.len));
+        PROP_CHECK(strchr("AMDR", f->status) && f->status);
+        if (!f->hunk_count) PROP_CHECK(is_key(f->key));
+        u32 plus = 0, minus = 0;
+        for (u32 h = 0; h < f->hunk_count; h++) {
+            const DHunk *hk = &f->hunks[h];
+            PROP_CHECK(is_key(hk->key));
+            for (u32 k = 0; k < h; k++) PROP_CHECK(strcmp(hk->key, f->hunks[k].key) != 0);
+            for (u32 l = 0; l < hk->line_count; l++) {
+                PROP_CHECK(strchr(" +-", hk->lines[l].kind) && hk->lines[l].kind);
+                plus += hk->lines[l].kind == '+';
+                minus += hk->lines[l].kind == '-';
+            }
+            PROP_CHECK(diff_hunk_patch(prop_arena(p), f, hk).len > 0);
+        }
+        PROP_CHECK_EQ(f->added, plus);
+        PROP_CHECK_EQ(f->removed, minus);
+        added += plus, removed += minus;
+    }
+    if (d) PROP_CHECK_EQ(d->added, added);
+    if (d) PROP_CHECK_EQ(d->removed, removed);
+    diff_free(d);
+    free(copy);
+    array_free(&text);
+}
+
+static Str first_path(Arena *arena, const char *text) {
+    Diff *d = diff_parse(CS(text));
+    Str path = d->file_count ? str_dup(arena, d->files[0].path) : S("");
+    diff_free(d);
+    return path;
+}
+
+#define MODE "\nold mode 100644\nnew mode 100755\n"
+
+// A name that cannot be read leaves the file out; it is never half read.
+TEST(diff_names_that_are_not_names) {
+    app_begin();
+    CHECK_STR(first_path(g.frame, "diff --git a/f g b/f g" MODE), S("f g"));
+    CHECK_STR(first_path(g.frame, "diff --git \"a/\\303\\251\\t\" \"b/\\303\\251\\t\"" MODE),
+              S("\xc3\xa9\t"));
+    // The two names differ and nothing after them says which it is.
+    CHECK_STR(first_path(g.frame, "diff --git a/one b/two" MODE), S(""));
+    CHECK_STR(first_path(g.frame, "diff --git a/ab b/a" MODE), S(""));
+    CHECK_STR(first_path(g.frame, "diff --git a/f x/f" MODE), S(""));
+    CHECK_STR(first_path(g.frame, "diff --git x/f b/f" MODE), S(""));
+    CHECK_STR(first_path(g.frame, "diff --git \"a/f\" \"b/g\"" MODE), S(""));
+    CHECK_STR(first_path(g.frame, "diff --git" MODE), S(""));
+    // Quotes that do not close, and escapes git does not write.
+    CHECK_STR(first_path(g.frame, "diff --git \"a/f\" \"b/f" MODE), S(""));
+    CHECK_STR(first_path(g.frame, "diff --git \"a/f\" \"b/f\\" MODE), S(""));
+    CHECK_STR(first_path(g.frame, "diff --git \"a/f\\q\" \"b/f\\q\"" MODE), S(""));
+    CHECK_STR(first_path(g.frame, "diff --git \"a/f\\000\" \"b/f\\000\"" MODE), S(""));
+    CHECK_STR(first_path(g.frame, "diff --git \"a/f\\400\" \"b/f\\400\"" MODE), S(""));
+    CHECK_STR(first_path(g.frame, "diff --git \"a/f\\18\" \"b/f\\18\"" MODE), S(""));
+    CHECK_STR(first_path(g.frame, "diff --git \"a/f\\189\" \"b/f\\189\"" MODE), S(""));
+    CHECK_STR(first_path(g.frame, "diff --git \"a/f\\1\" \"b/f\\1\"" MODE), S(""));
+    CHECK_STR(first_path(g.frame, "diff --git \"a/f\\11\" \"b/f\\11\"" MODE), S(""));
+    CHECK_STR(first_path(g.frame, "diff --git \"a/f\\111\" \"b/f\\111\"" MODE), S("fI"));
+    // The lines after the first say the name of a file renamed or copied, and only they.
+    CHECK_STR(first_path(g.frame, "diff --git a/one b/two\nrename from one\nrename to two\n"),
+              S("two"));
+    CHECK_STR(first_path(g.frame, "diff --git a/one b/two\ncopy from one\ncopy to t w o\n"),
+              S("t w o"));
+    CHECK_STR(first_path(g.frame, "diff --git a/f b/f\n--- a/f\n+++ c/g\n@@ -1 +1 @@\n-a\n+b\n"),
+              S("f"));
+    CHECK_STR(
+        first_path(g.frame, "diff --git a/f b/f\n--- a/e\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n"),
+        S("f"));
+    Diff *d = diff_parse(S("diff --git a/one b/two\ncopy from \"o\\tne\"\ncopy to two\n"));
+    CHECK_EQ(d->file_count, 1);
+    if (d->file_count == 1) CHECK_STR(d->files[0].from, S("o\tne"));
+    diff_free(d);
+}
+
+static void first_key(const char *text, char out[33]) {
+    Diff *d = diff_parse(CS(text));
+    snprintf(out, 33, "%s", d->file_count ? d->files[0].key : "");
+    diff_free(d);
+}
+
+// What git says of a file without lines is what its key is of: each of these lines alone
+// makes another change of it, and nothing of the file before it does.
+TEST(diff_key_of_a_file_without_lines_is_of_what_git_says) {
+    static const char *const k_changes[] = {
+        "diff --git a/f b/f\nindex 1111111..2222222 100644\nBinary files a/f and b/f differ\n",
+        "diff --git a/f b/f\nindex 1111111..3333333 100644\nBinary files a/f and b/f differ\n",
+        "diff --git a/f b/f\nindex 1111111..2222222 100755\nBinary files a/f and b/f differ\n",
+        "diff --git a/f b/f\nindex 1111111..2222222 100644\n",
+        "diff --git a/f b/f\nold mode 100644\nnew mode 100755\n",
+        "diff --git a/f b/f\nold mode 100755\nnew mode 100644\n",
+        "diff --git a/f b/f\nold mode 100644\n",
+        "diff --git a/f b/f\nnew file mode 100644\n",
+        "diff --git a/f b/f\nnew file mode 100755\n",
+        "diff --git a/f b/f\ndeleted file mode 100644\n",
+        "diff --git a/f b/f\ndeleted file mode 100755\n",
+        "diff --git a/e b/f\nrename from e\nrename to f\n",
+        "diff --git a/d b/f\nrename from d\nrename to f\n",
+        "diff --git a/d b/f\ncopy from d\ncopy to f\n",
+        "diff --git a/f b/f\n",
+    };
+    app_begin();
+    char keys[ARRAY_LEN(k_changes)][33];
+    for (u32 i = 0; i < ARRAY_LEN(k_changes); i++) {
+        first_key(k_changes[i], keys[i]);
+        CHECK(is_key(keys[i]));
+        for (u32 k = 0; k < i; k++) CHECK(strcmp(keys[i], keys[k]) != 0);
+    }
+    // The second of two files has the key it has alone.
+    Diff *d = diff_parse(CS(fmt("%s%s", k_changes[0], k_changes[4])));
+    CHECK_EQ(d->file_count, 2);
+    if (d->file_count == 2) CHECK_STR(CS(d->files[1].key), CS(keys[4]));
+    diff_free(d);
+    // A file of which git says nothing, as one Rev lists itself when it is empty, keeps the
+    // key such files had before.
+    char plain[33];
+    review_hunk_key(S("f"), S(""), S("no lines"), plain);
+    CHECK_STR(CS(keys[ARRAY_LEN(k_changes) - 1]), CS(plain));
+    // The lines are kept apart: two of them are not one longer line.
+    char joined[33];
+    review_hunk_key(S("f"), S("old mode 100644\nnew mode 100755\n"), S("no lines"), joined);
+    CHECK_STR(CS(keys[4]), CS(joined));
+}
+
+// Files whose names git writes in its own ways, in a real repository: each is in the review
+// under its name, and its change can be taken back.
+TEST(diff_names_with_blanks_quotes_and_tabs) {
+    app_begin();
+    const char *dir = diff_repo();
+    CHECK(dir != NULL);
+    if (!dir) return;
+    static const char *const k_names[] = {
+        "a b.txt",    "q\"t.txt", "back\\slash.txt", "tab\there", "caf\xc3\xa9 \xe6\x97\xa5.txt",
+        "line\nbreak"};
+    for (u32 i = 0; i < ARRAY_LEN(k_names); i++)
+        CHECK(os_write_file(fmt("%s/%s", dir, k_names[i]), S("one\ntwo\n")));
+    CHECK(os_write_file(fmt("%s/bin one.dat", dir), (Str){"\0\1", 2}));
+    CHECK(os_write_file(fmt("%s/old name.txt", dir), S("kept\nas\nit\nis\n")));
+    CHECK(diff_repo_commit(dir));
+    for (u32 i = 0; i < ARRAY_LEN(k_names); i++)
+        CHECK(os_write_file(fmt("%s/%s", dir, k_names[i]), S("one\n2\n")));
+    CHECK(os_write_file(fmt("%s/bin one.dat", dir), (Str){"\0\2", 2}));
+    const char *move[] = {"mv", "old name.txt", "new \"name\".txt", NULL};
+    CHECK(git_ok(dir, move));
+    CHECK(os_write_file(fmt("%s/not tracked \"yet\"", dir), S("new\n")));
+
+    Diff *d = diff_of_worktree(dir);
+    CHECK(d && !d->error.len);
+    CHECK_EQ(d ? d->file_count : 0, ARRAY_LEN(k_names) + 3);
+    for (u32 i = 0; i < ARRAY_LEN(k_names); i++) {
+        const DFile *f = diff_file(d, CS(k_names[i]));
+        CHECK(f != NULL);
+        if (!f) continue;
+        CHECK_EQ(f->hunk_count, 1);
+        CHECK_EQ(f->added, 1);
+        CHECK(f->hunk_count == 1 && hunk_reverts(dir, f, &f->hunks[0]));
+    }
+    // The patch names the file as git does.
+    const DFile *blank = diff_file(d, S("a b.txt")), *quote = diff_file(d, S("q\"t.txt"));
+    if (blank && blank->hunk_count == 1)
+        CHECK(str_starts_with(diff_hunk_patch(g.frame, blank, &blank->hunks[0]),
+                              S("--- a/a b.txt\t\n+++ b/a b.txt\t\n@@ -1,2 +1,2 @@\n")));
+    if (quote && quote->hunk_count == 1)
+        CHECK(str_starts_with(diff_hunk_patch(g.frame, quote, &quote->hunks[0]),
+                              S("--- \"a/q\\\"t.txt\"\n+++ \"b/q\\\"t.txt\"\n@@")));
+    const DFile *bin = diff_file(d, S("bin one.dat"));
+    CHECK(bin && bin->binary && bin->hunk_count == 0);
+    const DFile *moved = diff_file(d, S("new \"name\".txt"));
+    CHECK(moved && moved->status == 'R' && moved->hunk_count == 0);
+    if (moved) CHECK_STR(moved->from, S("old name.txt"));
+    const DFile *fresh = diff_file(d, S("not tracked \"yet\""));
+    CHECK(fresh && fresh->status == 'A' && fresh->added == 1);
+    diff_free(d);
+    const char *clean[] = {"clean", "-fdq", NULL};
+    CHECK(git_ok(dir, clean));
+}
+
+// The person's git may be set to print other prefixes than a/ and b/, or none.
+TEST(diff_does_not_depend_on_the_prefixes_git_is_set_to) {
+    app_begin();
+    char dir[] = "/tmp/rev-tests-prefix-XXXXXX";
+    CHECK(repo_make(dir));
+    const char *mnemonic[] = {"config", "diff.mnemonicPrefix", "true", NULL};
+    const char *none[] = {"config", "diff.noprefix", "true", NULL};
+    CHECK(os_write_file(fmt("%s/f.txt", dir), S("one\n")));
+    // Its mode alone changes: only the first line of its diff says its name.
+    CHECK(os_write_file(fmt("%s/run it.sh", dir), S("echo\n")));
+    CHECK(diff_repo_commit(dir));
+    CHECK(os_write_file(fmt("%s/f.txt", dir), S("two\n")));
+    CHECK(chmod(fmt("%s/run it.sh", dir), 0755) == 0);
+    for (u32 i = 0; i < 2; i++) {
+        CHECK(git_ok(dir, i ? none : mnemonic));
+        Diff *d = diff_of_worktree(dir);
+        CHECK_EQ(d ? d->file_count : 0, 2);
+        if (d && d->file_count == 2) {
+            CHECK_STR(d->files[0].path, S("f.txt"));
+            CHECK_STR(d->files[1].path, S("run it.sh"));
+        }
+        diff_free(d);
+    }
+}
+
+// --- what a mark is of -------------------------------------------------------------------------
+
+// Two hunks of a file that make the same change are two changes to read: each has a key. The
+// first has the key of the content alone, which is the one a mark made before holds.
+TEST(diff_equal_hunks_have_their_own_keys) {
+    Str text = S("diff --git a/f.c b/f.c\n--- a/f.c\n+++ b/f.c\n"
+                 "@@ -1,2 +1,2 @@\n-old\n+new\n same\n"
+                 "@@ -10,2 +10,2 @@\n-other\n+else\n same\n"
+                 "@@ -20,2 +20,2 @@\n-old\n+new\n same\n"
+                 "@@ -30,2 +30,2 @@\n-old\n+new\n same\n"
+                 "diff --git a/g.c b/g.c\n--- a/g.c\n+++ b/g.c\n"
+                 "@@ -1,2 +1,2 @@\n-old\n+new\n same\n");
+    Diff *d = diff_parse(text);
+    CHECK_EQ(d->file_count, 2);
+    if (d->file_count == 2 && d->files[0].hunk_count == 4) {
+        const DHunk *h = d->files[0].hunks;
+        char legacy[33], other[33];
+        review_hunk_key(S("f.c"), S("old\n"), S("new\n"), legacy);
+        review_hunk_key(S("f.c"), S("other\n"), S("else\n"), other);
+        CHECK_STR(CS(h[0].key), CS(legacy));
+        CHECK_STR(CS(h[1].key), CS(other));
+        // What a mark of the second and of the third holds, which must stay what it is.
+        char second[33], third[33];
+        review_hunk_key(S("f.c"), CS(legacy), S("repeated 1"), second);
+        review_hunk_key(S("f.c"), CS(legacy), S("repeated 2"), third);
+        CHECK_STR(CS(h[2].key), CS(second));
+        CHECK_STR(CS(h[3].key), CS(third));
+        // The same change of another file is another change, as before.
+        CHECK(strcmp(d->files[1].hunks[0].key, legacy) != 0);
+        // Read again, or found at other lines, they keep their keys.
+        Diff *again = diff_parse(S("diff --git a/f.c b/f.c\n--- a/f.c\n+++ b/f.c\n"
+                                   "@@ -5,2 +5,2 @@\n-old\n+new\n same\n"
+                                   "@@ -70,2 +70,2 @@\n-old\n+new\n same\n"
+                                   "@@ -90,2 +93,2 @@\n-old\n+new\n same\n"));
+        CHECK_EQ(again->files[0].hunk_count, 3);
+        if (again->files[0].hunk_count == 3) {
+            CHECK_STR(CS(again->files[0].hunks[0].key), CS(legacy));
+            CHECK_STR(CS(again->files[0].hunks[1].key), CS(h[2].key));
+            CHECK_STR(CS(again->files[0].hunks[2].key), CS(h[3].key));
+        }
+        diff_free(again);
+    } else {
+        CHECK_EQ(d->file_count == 2 ? d->files[0].hunk_count : 0, 4);
+    }
+    diff_free(d);
+}
+
+static void key_of(const char *dir, Str path, char out[33]) {
+    Diff *d = diff_of_worktree(dir);
+    const DFile *f = diff_file(d, path);
+    snprintf(out, 33, "%s", f && !f->hunk_count ? f->key : "");
+    diff_free(d);
+}
+
+// A file without lines to show is marked as a whole, so its key is of what changed: a binary
+// file changed again, or a mode changed back, is a change that was not read.
+TEST(diff_file_without_lines_has_the_key_of_its_change) {
+    app_begin();
+    const char *dir = diff_repo();
+    CHECK(dir != NULL);
+    if (!dir) return;
+    const char *bin = fmt("%s/picture.bin", dir), *raw = fmt("%s/raw.bin", dir);
+    const char *script = fmt("%s/run.sh", dir);
+    CHECK(os_write_file(bin, (Str){"\0one", 4}));
+    CHECK(os_write_file(script, S("echo\n")));
+    CHECK(diff_repo_commit(dir));
+    char first[33], second[33], same[33], mode[33], untracked[33], grown[33];
+
+    CHECK(os_write_file(bin, (Str){"\0two", 4}));
+    key_of(dir, S("picture.bin"), first);
+    key_of(dir, S("picture.bin"), same);
+    CHECK(os_write_file(bin, (Str){"\0six", 4}));
+    key_of(dir, S("picture.bin"), second);
+    CHECK(is_key(first) && is_key(second));
+    CHECK_STR(CS(same), CS(first));
+    CHECK(strcmp(first, second) != 0);
+
+    CHECK(chmod(script, 0755) == 0);
+    key_of(dir, S("run.sh"), mode);
+    CHECK(is_key(mode));
+    char no_lines[33];
+    review_hunk_key(S("run.sh"), S(""), S("no lines"), no_lines);
+    CHECK(strcmp(mode, no_lines) != 0);
+
+    // A file git does not track has no blob: its size and time stand for it.
+    CHECK(os_write_file(raw, (Str){"\0a", 2}));
+    key_of(dir, S("raw.bin"), untracked);
+    CHECK(os_write_file(raw, (Str){"\0abc", 4}));
+    key_of(dir, S("raw.bin"), grown);
+    CHECK(is_key(untracked) && is_key(grown));
+    CHECK(strcmp(untracked, grown) != 0);
+    // An empty one has no lines either, and is not binary.
+    CHECK(os_write_file(fmt("%s/empty.txt", dir), S("")));
+    Diff *d = diff_of_worktree(dir);
+    const DFile *raw_file = diff_file(d, S("raw.bin")), *empty = diff_file(d, S("empty.txt"));
+    CHECK(raw_file && raw_file->binary && raw_file->status == 'A' && !raw_file->hunk_count);
+    CHECK(empty && !empty->binary && empty->status == 'A' && !empty->hunk_count);
+    diff_free(d);
+    os_remove_file(fmt("%s/empty.txt", dir));
+    os_remove_file(raw);
+}
+
+// --- the ends of lines ---------------------------------------------------------------------------
+
+// A last line without a line break, and lines that end with a carriage return, are kept as
+// they are: the patch of a hunk says them, or git would not take it.
+TEST(diff_patch_keeps_how_lines_end) {
+    app_begin();
+    const char *dir = diff_repo();
+    CHECK(dir != NULL);
+    if (!dir) return;
+    CHECK(os_write_file(fmt("%s/open.txt", dir), S("x\ny")));
+    CHECK(os_write_file(fmt("%s/closed.txt", dir), S("x\ny\n")));
+    CHECK(os_write_file(fmt("%s/dos.txt", dir), S("a\r\nb\r\nc\r\n")));
+    CHECK(diff_repo_commit(dir));
+    CHECK(os_write_file(fmt("%s/open.txt", dir), S("x\nY")));
+    CHECK(os_write_file(fmt("%s/closed.txt", dir), S("x\ny")));
+    CHECK(os_write_file(fmt("%s/dos.txt", dir), S("a\r\nB\r\nc\r\n")));
+    CHECK(os_write_file(fmt("%s/fresh.txt", dir), S("n\r\nm")));
+    CHECK(os_write_file(fmt("%s/byte.txt", dir), S("x")));
+
+    Diff *d = diff_of_worktree(dir);
+    const DFile *open = diff_file(d, S("open.txt")), *closed = diff_file(d, S("closed.txt"));
+    const DFile *dos = diff_file(d, S("dos.txt")), *fresh = diff_file(d, S("fresh.txt"));
+    CHECK(open && closed && dos && fresh);
+    if (open && closed && dos && fresh && open->hunk_count == 1 && closed->hunk_count == 1 &&
+        dos->hunk_count == 1 && fresh->hunk_count == 1) {
+        CHECK_STR(diff_hunk_patch(g.frame, open, &open->hunks[0]),
+                  S("--- a/open.txt\n+++ b/open.txt\n@@ -1,2 +1,2 @@\n x\n-y\n"
+                    "\\ No newline at end of file\n+Y\n\\ No newline at end of file\n"));
+        CHECK(hunk_reverts(dir, open, &open->hunks[0]));
+        // Only the last line break went: the two lines are told apart by it.
+        const DLine *l = closed->hunks[0].lines;
+        CHECK_EQ(closed->hunks[0].line_count, 3);
+        CHECK(l[1].kind == '-' && !l[1].no_eol && l[2].kind == '+' && l[2].no_eol);
+        CHECK_STR(l[1].text, l[2].text);
+        CHECK(hunk_reverts(dir, closed, &closed->hunks[0]));
+        CHECK(dos->hunks[0].lines[1].cr && dos->hunks[0].lines[2].cr);
+        CHECK_STR(dos->hunks[0].lines[2].text, S("B"));
+        CHECK(hunk_reverts(dir, dos, &dos->hunks[0]));
+        // A file git does not track is read by Rev, in the same way.
+        CHECK_EQ(fresh->hunks[0].line_count, 2);
+        CHECK(fresh->hunks[0].lines[0].cr && !fresh->hunks[0].lines[0].no_eol);
+        CHECK(!fresh->hunks[0].lines[1].cr && fresh->hunks[0].lines[1].no_eol);
+        CHECK_STR(fresh->hunks[0].lines[0].text, S("n"));
+        CHECK_EQ(fresh->hunks[0].lines[1].new_no, 2);
+        CHECK_EQ(fresh->hunks[0].new_count, 2);
+    } else {
+        CHECK(false);
+    }
+    const DFile *byte = diff_file(d, S("byte.txt"));
+    CHECK(byte && byte->hunk_count == 1 && byte->hunks[0].line_count == 1);
+    if (byte && byte->hunk_count == 1 && byte->hunks[0].line_count == 1)
+        CHECK(byte->hunks[0].lines[0].no_eol);
+    diff_free(d);
+    os_remove_file(fmt("%s/byte.txt", dir));
+    os_remove_file(fmt("%s/fresh.txt", dir));
+}
+
+// --- what is compared ----------------------------------------------------------------------------
+
+// Untracked files past the limit are not read, and are counted so that the review can say so.
+TEST(diff_counts_the_untracked_files_it_leaves_out) {
+    app_begin();
+    char dir[] = "/tmp/rev-tests-many-XXXXXX";
+    CHECK(repo_make(dir));
+    CHECK(os_write_file(fmt("%s/tracked.txt", dir), S("one\n")));
+    CHECK(diff_repo_commit(dir));
+    for (u32 i = 0; i < DIFF_UNTRACKED_MAX; i++)
+        CHECK(os_write_file(fmt("%s/new%04u.txt", dir, i), S("x\n")));
+    Diff *d = diff_of_worktree(dir);
+    CHECK_EQ(d ? d->file_count : 0, DIFF_UNTRACKED_MAX);
+    CHECK_EQ(d ? d->untracked_left_out : 1, 0);
+    diff_free(d);
+    for (u32 i = 0; i < 3; i++) CHECK(os_write_file(fmt("%s/zz%u.txt", dir, i), S("x\n")));
+    CHECK(os_write_file(fmt("%s/tracked.txt", dir), S("two\n")));
+    d = diff_of_worktree(dir);
+    CHECK_EQ(d ? d->file_count : 0, DIFF_UNTRACKED_MAX + 1);
+    CHECK_EQ(d ? d->untracked_left_out : 0, 3);
+    CHECK(diff_file(d, S("tracked.txt")) != NULL);
+    diff_free(d);
+}
+
+// A review against a base shows what the branch did since it left the base, not what the base
+// did since: the revision compared with is where the two parted. Against HEAD it is HEAD.
+TEST(diff_old_rev_is_where_the_branch_left_the_base) {
+    app_begin();
+    char dir[] = "/tmp/rev-tests-base-XXXXXX";
+    CHECK(repo_make(dir));
+    Str parted, head, err = S("");
+    const char *rev_head[] = {"rev-parse", "HEAD", NULL};
+    const char *branch[] = {"checkout", "-q", "-b", "feature", NULL};
+    const char *to_main[] = {"checkout", "-q", "main", NULL};
+    const char *to_feature[] = {"checkout", "-q", "feature", NULL};
+
+    DiffSpec spec = {.merge_base = true};
+    snprintf(spec.dir, sizeof spec.dir, "%s", dir);
+    // Before the first commit, the worktree is compared with the empty tree.
+    CHECK_STR(CS(diff_old_rev(g.frame, &spec, &err)),
+              S("4b825dc642cb6eb9a060e54bf8d69288fbee4904"));
+
+    CHECK(os_write_file(fmt("%s/f.txt", dir), S("one\n")));
+    CHECK(diff_repo_commit(dir));
+    CHECK(repo_git(g.frame, dir, &parted, &err, rev_head));
+    CHECK(git_ok(dir, branch));
+    CHECK(os_write_file(fmt("%s/mine.txt", dir), S("mine\n")));
+    CHECK(diff_repo_commit(dir));
+    CHECK(repo_git(g.frame, dir, &head, &err, rev_head));
+    CHECK(git_ok(dir, to_main));
+    CHECK(os_write_file(fmt("%s/theirs.txt", dir), S("theirs\n")));
+    CHECK(diff_repo_commit(dir));
+    CHECK(git_ok(dir, to_feature));
+
+    snprintf(spec.old_rev, sizeof spec.old_rev, "main");
+    const char *rev = diff_old_rev(g.frame, &spec, &err);
+    CHECK(rev != NULL);
+    if (rev) CHECK_STR(CS(rev), str_trim(parted));
+    spec.merge_base = false;
+    rev = diff_old_rev(g.frame, &spec, &err);
+    if (rev) CHECK_STR(CS(rev), S("main"));
+    spec.merge_base = true;
+    snprintf(spec.old_rev, sizeof spec.old_rev, "HEAD");
+    rev = diff_old_rev(g.frame, &spec, &err);
+    CHECK(rev != NULL);
+    if (rev) CHECK_STR(CS(rev), str_trim(head));
+    // What the main branch did since is not a change of this branch.
+    snprintf(spec.old_rev, sizeof spec.old_rev, "main");
+    Diff *d = diff_load(&spec);
+    CHECK_EQ(d ? d->file_count : 0, 1);
+    if (d && d->file_count == 1) CHECK_STR(d->files[0].path, S("mine.txt"));
+    diff_free(d);
+
+    snprintf(spec.old_rev, sizeof spec.old_rev, "no-such-revision");
+    err = S("");
+    CHECK(diff_old_rev(g.frame, &spec, &err) == NULL);
+    CHECK(err.len > 0);
 }
 
 TEST(diff_new_deleted_and_untracked_files) {
@@ -1801,6 +2830,83 @@ TEST(diff_new_deleted_and_untracked_files) {
     CHECK(d && d->error.len > 0);
     CHECK_EQ(d ? d->file_count : 1, 0);
     diff_free(d);
+}
+
+// Revert restores from the commit the diff says its old side was read from: with a merge base,
+// where the branch left the other one, not where that one is now.
+TEST(diff_names_the_commit_of_its_old_side) {
+    app_begin();
+    const char *dir = diff_repo();
+    CHECK(dir != NULL);
+    if (!dir) return;
+    const char *add[] = {"add", "-A", NULL};
+    const char *commit[] = {"commit", "-q", "--allow-empty", "-m", "step", NULL};
+    // Another message: two commits alike in all, made in the same second, are one commit.
+    const char *other[] = {"commit", "-q", "--allow-empty", "-m", "on main", NULL};
+    const char *branch[] = {"checkout", "-q", "-B", "side", NULL};
+    const char *to_main[] = {"checkout", "-q", "main", NULL};
+    const char *to_side[] = {"checkout", "-q", "side", NULL};
+    const char *parent[] = {"rev-parse", "side^", NULL};
+    const char *delete[] = {"branch", "-q", "-D", "side", NULL};
+    CHECK(git_ok(dir, add) && git_ok(dir, commit));
+    // One commit on a branch, then one more on main, which it left.
+    CHECK(git_ok(dir, branch) && git_ok(dir, commit));
+    CHECK(git_ok(dir, to_main) && git_ok(dir, other) && git_ok(dir, to_side));
+    Str left_at = S(""), err;
+    CHECK(repo_git(g.frame, dir, &left_at, &err, parent));
+
+    DiffSpec spec = {.merge_base = true};
+    snprintf(spec.dir, sizeof spec.dir, "%s", dir);
+    snprintf(spec.old_rev, sizeof spec.old_rev, "main");
+    Diff *d = diff_load(&spec);
+    CHECK(d && !d->error.len);
+    if (d && d->old_rev) CHECK_STR(CS(d->old_rev), str_trim(left_at));
+    diff_free(d);
+    // Without one, the revision asked for.
+    spec.merge_base = false;
+    d = diff_load(&spec);
+    if (d && d->old_rev) CHECK_STR(CS(d->old_rev), S("main"));
+    diff_free(d);
+    CHECK(git_ok(dir, to_main) && git_ok(dir, delete));
+}
+
+// A draft of a review is on a line the pull request's diff shows, or on one it does not; while
+// there is no diff, it has not been checked.
+TEST(draft_check_valid_detached_unchecked) {
+    app_begin();
+    const char *dir = diff_repo();
+    CHECK(dir != NULL);
+    if (!dir) return;
+    const char *add[] = {"add", "-A", NULL};
+    const char *commit[] = {"commit", "-q", "--allow-empty", "-m", "drafts", NULL};
+    CHECK(os_write_file(fmt("%s/f.txt", dir), S("one\ntwo\nthree\n")));
+    CHECK(git_ok(dir, add) && git_ok(dir, commit));
+    CHECK(os_write_file(fmt("%s/f.txt", dir), S("one\nTWO\nthree\nfour\n")));
+
+    DiffSpec spec = {0};
+    snprintf(spec.dir, sizeof spec.dir, "%s", dir);
+    snprintf(spec.old_rev, sizeof spec.old_rev, "HEAD");
+    Diff *d = diff_load(&spec);
+    CHECK(d && !d->error.len);
+    Draft added = {.path = "f.txt", .line = 4};
+    Draft removed = {.path = "f.txt", .line = 2, .left = true};
+    Draft beyond = {.path = "f.txt", .line = 40};
+    Draft old_side_of_new_line = {.path = "f.txt", .line = 4, .left = true};
+    Draft no_line = {.path = "f.txt"};
+    Draft other_file = {.path = "gone.txt", .line = 1};
+    if (d && !d->error.len) {
+        CHECK_EQ(draft_check(d, &added), DRAFT_VALID);
+        CHECK_EQ(draft_check(d, &removed), DRAFT_VALID);
+        CHECK_EQ(draft_check(d, &beyond), DRAFT_DETACHED);
+        CHECK_EQ(draft_check(d, &old_side_of_new_line), DRAFT_DETACHED);
+        CHECK_EQ(draft_check(d, &no_line), DRAFT_DETACHED);
+        CHECK_EQ(draft_check(d, &other_file), DRAFT_DETACHED);
+    }
+    CHECK_EQ(draft_check(NULL, &added), DRAFT_UNCHECKED);
+    CHECK_EQ(draft_check(NULL, &other_file), DRAFT_UNCHECKED);
+    diff_free(d);
+    const char *restore[] = {"checkout", "-q", "--", "f.txt", NULL};
+    CHECK(git_ok(dir, restore));
 }
 
 // --- the lexer ---------------------------------------------------------------------------------

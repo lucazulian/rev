@@ -178,32 +178,34 @@ f32 thread_draw(const ThreadView *tv, f32 x, f32 y, f32 w, int *action) {
 // --- sending
 // ----------------------------------------------------------------------------------------------
 
-static void send_comment(Item *it, Str body) {
+// The three below are false when the outbox did not take it (see outbox_push): the text the
+// person wrote is then left where it is.
+static bool send_comment(Item *it, Str body) {
     body = str_trim(body);
-    if (!body.len) return;
+    if (!body.len) return true;
     OutEntry *e = outbox_add(OUT_COMMENT, it);
     free(e->body);
     e->body = strdup(str_cstr(g.frame, body));
-    outbox_push(e);
+    return outbox_push(e);
 }
 
-static void send_reply(Item *it, u64 thread, Str body) {
+static bool send_reply(Item *it, u64 thread, Str body) {
     body = str_trim(body);
-    if (!body.len) return;
+    if (!body.len) return true;
     OutEntry *e = outbox_add(OUT_REPLY, it);
     free(e->body);
     e->body = strdup(str_cstr(g.frame, body));
     e->target = thread;
-    outbox_push(e);
+    return outbox_push(e);
 }
 
-static void send_simple(Item *it, OutKind kind, const char *body, Str node_id) {
+static bool send_simple(Item *it, OutKind kind, const char *body, Str node_id) {
     OutEntry *e = outbox_add(kind, it);
     free(e->body);
     e->body = strdup(body ? body : "");
     free(e->node_id);
     e->node_id = strdup(str_cstr(g.frame, node_id));
-    outbox_push(e);
+    return outbox_push(e);
 }
 
 void item_send_resolve(Item *it, const Thread *t) {
@@ -211,12 +213,12 @@ void item_send_resolve(Item *it, const Thread *t) {
         ui_toast("This thread cannot be resolved from here");
         return;
     }
-    send_simple(it, t->resolved ? OUT_UNRESOLVE : OUT_RESOLVE, "", t->node_id);
-    ui_toast(t->resolved ? "Unresolving" : "Resolving");
+    if (send_simple(it, t->resolved ? OUT_UNRESOLVE : OUT_RESOLVE, "", t->node_id))
+        ui_toast(t->resolved ? "Unresolving" : "Resolving");
 }
 
-void item_send_reply(Item *it, u64 thread, Str body) {
-    send_reply(it, thread, body);
+bool item_send_reply(Item *it, u64 thread, Str body) {
+    return send_reply(it, thread, body);
 }
 
 static bool out_pending(const Item *it, OutKind kind) {
@@ -418,7 +420,8 @@ static f32 delete_confirm(Item *it, u8 kind, u64 id, f32 x, f32 y) {
     return ui_button_h() + px(6);
 }
 
-// Sends what was edited of a comment, when it changed. False when it cannot be sent: empty.
+// Sends what was edited of a comment, when it changed. False when it cannot be sent: empty,
+// or not taken by the outbox.
 static bool edit_send_comment(Item *it, Str was) {
     Str text = str_trim(te_str(&g.edit.text));
     if (!text.len) {
@@ -431,7 +434,7 @@ static bool edit_send_comment(Item *it, Str was) {
         e->body = strdup(str_cstr(g.frame, text));
         e->target = g.edit.id;
         e->event = g.edit.comment_kind;
-        outbox_push(e);
+        return outbox_push(e);
     }
     return true;
 }
@@ -577,6 +580,7 @@ f32 react_row(Item *it, Str subject, const Reactions *base, f32 x, f32 y, f32 w)
 
 static u64 g_expanded[64]; // resolved threads opened by the person
 static u32 g_expanded_count;
+static f32 g_review_scroll; // of the drafts in the review dialog
 
 static bool expanded(u64 id) {
     for (u32 i = 0; i < g_expanded_count; i++)
@@ -687,7 +691,7 @@ static void disc_thread(Disc *dc, const Thread *t) {
     for (usize i = 0; i < g.outbox.len; i++) {
         const OutEntry *e = g.outbox.items[i];
         if (e->kind == OUT_REPLY && e->target == t->id && e->number == it->number)
-            comments[n++] = (TComment){.author = CS(g.login),
+            comments[n++] = (TComment){.author = CS(e->login[0] ? e->login : g.login),
                                        .body = CS(e->body),
                                        .time = e->created,
                                        .is_new = false,
@@ -733,10 +737,11 @@ static void disc_thread(Disc *dc, const Thread *t) {
         dc->y += ah + px(6);
         f32 bx = dc->x + px(16);
         if (ui_button(&bx, dc->y, "Reply", KEY_ENTER, MOD_CMD, BTN_PRIMARY) || send) {
-            send_reply(it, t->id, te_str(dc->reply));
-            *dc->reply_thread = 0;
-            te_set(dc->reply, S(""));
-            ui_focus(0);
+            if (send_reply(it, t->id, te_str(dc->reply))) {
+                *dc->reply_thread = 0;
+                te_set(dc->reply, S(""));
+                ui_focus(0);
+            }
         }
         if (ui_button(&bx, dc->y, "Cancel", 0, 0, BTN_GHOST)) *dc->reply_thread = 0;
         dc->y += ui_button_h() + px(12);
@@ -792,9 +797,9 @@ static void disc_card(Disc *dc, Str author, const char *verb, Color verb_color, 
         cy += edit_area(dc->x + pad, cy, dc->w - 2 * pad, 4, &save, &cancel) + px(6);
         if (save && what == ED_BODY) {
             Str text = str_trim(te_str(&g.edit.text));
-            if (!str_eq(text, str_trim(body)))
-                send_simple(it, OUT_EDIT_BODY, str_cstr(g.frame, text), S(""));
-            edit_end();
+            if (str_eq(text, str_trim(body)) ||
+                send_simple(it, OUT_EDIT_BODY, str_cstr(g.frame, text), S("")))
+                edit_end();
         } else if (cancel || (save && edit_send_comment(it, body))) {
             edit_end();
         }
@@ -1012,14 +1017,13 @@ static void merge_card(Disc *dc) {
                 OutEntry *e = outbox_add(OUT_UPDATE_BRANCH, it);
                 free(e->commit);
                 e->commit = strdup(str_cstr(g.frame, d->head_sha));
-                outbox_push(e);
-                ui_toast("Updating the branch in the background");
+                if (outbox_push(e)) ui_toast("Updating the branch in the background");
             }
             while (!method_allowed(d, g.merge_method)) g.merge_method = (g.merge_method + 1) % 3;
             if (ui_button(&bx, y, method_label(g.merge_method), 'm', MOD_SHIFT,
                           ready ? BTN_GREEN : BTN_PLAIN)) {
-                send_simple(it, OUT_MERGE, method_name(g.merge_method), S(""));
-                ui_toast("Merging in the background");
+                if (send_simple(it, OUT_MERGE, method_name(g.merge_method), S("")))
+                    ui_toast("Merging in the background");
             }
             bx -= px(4);
             f32 mx = bx;
@@ -1034,10 +1038,10 @@ static void merge_card(Disc *dc) {
                 bool on = auto_merge.len > 0;
                 if (ui_button(&bx, y, on ? "Disable auto-merge" : "Enable auto-merge", 0, 0,
                               BTN_PLAIN)) {
-                    if (!out_cancel(it, on ? OUT_AUTO_MERGE : OUT_NO_AUTO_MERGE, NULL))
+                    if (out_cancel(it, on ? OUT_AUTO_MERGE : OUT_NO_AUTO_MERGE, NULL) ||
                         send_simple(it, on ? OUT_NO_AUTO_MERGE : OUT_AUTO_MERGE,
-                                    on ? "" : method_name(g.merge_method), d->node_id);
-                    ui_toast(on ? "Turning auto-merge off" : "Turning auto-merge on");
+                                    on ? "" : method_name(g.merge_method), d->node_id))
+                        ui_toast(on ? "Turning auto-merge off" : "Turning auto-merge on");
                 }
             }
             if (!ready)
@@ -1191,11 +1195,11 @@ void discussion_view(Item *it, RectF r, f32 *scroll, f32 *content_h, TextEdit *c
             strcasecmp(e->repo, it->repo) != 0)
             continue;
         const char *tag = e->failed ? "Failed: see the outbox" : "Sending\xe2\x80\xa6";
+        Str author = CS(e->login[0] ? e->login : g.login);
         if (e->kind == OUT_COMMENT)
-            disc_card(&dc, CS(g.login), "commented", T.dim, e->created, CS(e->body), false, tag,
-                      NULL);
+            disc_card(&dc, author, "commented", T.dim, e->created, CS(e->body), false, tag, NULL);
         if (e->kind == OUT_REVIEW)
-            disc_card(&dc, CS(g.login),
+            disc_card(&dc, author,
                       e->event == HOST_REVIEW_APPROVE           ? "approved"
                       : e->event == HOST_REVIEW_REQUEST_CHANGES ? "requested changes"
                                                                 : "reviewed",
@@ -1221,8 +1225,7 @@ void discussion_view(Item *it, RectF r, f32 *scroll, f32 *content_h, TextEdit *c
     bool has_text = str_trim(te_str(comment)).len > 0;
     if (ui_button(&bx, dc.y, "Comment", g.focus == id ? KEY_ENTER : 0, MOD_CMD, BTN_PRIMARY) ||
         send) {
-        if (has_text) {
-            send_comment(it, te_str(comment));
+        if (has_text && send_comment(it, te_str(comment))) {
             te_set(comment, S(""));
             comment->preview = false;
             ui_focus(0);
@@ -1237,11 +1240,11 @@ void discussion_view(Item *it, RectF r, f32 *scroll, f32 *content_h, TextEdit *c
             draw_text(F_SMALL, closed ? S("Reopening\xe2\x80\xa6") : S("Closing\xe2\x80\xa6"),
                       bx + px(4), dc.y + px(6), T.yellow);
         } else if (ui_button(&bx, dc.y, lbl, 0, 0, BTN_PLAIN)) {
-            if (has_text) {
-                send_comment(it, te_str(comment));
-                te_set(comment, S(""));
+            // A comment that was not taken stays, and the item is not closed without it.
+            if (!has_text || send_comment(it, te_str(comment))) {
+                if (has_text) te_set(comment, S(""));
+                send_simple(it, closed ? OUT_REOPEN : OUT_CLOSE, "", S(""));
             }
-            send_simple(it, closed ? OUT_REOPEN : OUT_CLOSE, "", S(""));
         }
     }
     if (comment->preview)
@@ -1559,6 +1562,7 @@ void item_view(Page *p, RectF r) {
         if (hit) {
             g.overlay = OV_REVIEW;
             g.menu_item = it;
+            g_review_scroll = 0;
             g.review_event = HOST_REVIEW_COMMENT;
             ui_focus(ui_id("review-body", 0));
         }
@@ -1594,9 +1598,9 @@ void item_view(Page *p, RectF r) {
             if (!text.len) {
                 ui_toast("A title cannot be empty");
             } else {
-                if (!str_eq(text, str_trim(title)))
-                    send_simple(it, OUT_EDIT_TITLE, str_cstr(g.frame, text), S(""));
-                edit_end();
+                if (str_eq(text, str_trim(title)) ||
+                    send_simple(it, OUT_EDIT_TITLE, str_cstr(g.frame, text), S("")))
+                    edit_end();
             }
         } else if (cancel) {
             edit_end();
@@ -1900,6 +1904,102 @@ void react_menu(void) {
     }
 }
 
+DraftCheck draft_check(const Diff *d, const Draft *dr) {
+    if (!d) return DRAFT_UNCHECKED;
+    return diff_has_line(d, CS(dr->path), dr->line, dr->left) ? DRAFT_VALID : DRAFT_DETACHED;
+}
+
+// The diff the review dialog checks the drafts against: all of the pull request at the commits
+// GitHub last gave, whichever tab or commit the page shows and whether or not its Changes were
+// opened. It is read for the dialog, and the last one is kept.
+typedef struct ReviewCheck {
+    char key[1400]; // the clone and the two commits
+    Diff *diff;     // NULL until read; with an error when it could not be
+    bool loading, fetch_tried;
+    u64 request;
+    u64 generation; // of the repositories when it was read
+} ReviewCheck;
+static ReviewCheck g_check;
+
+typedef struct CheckJob {
+    u64 request;
+    DiffSpec spec;
+    Diff *diff;
+} CheckJob;
+
+static void check_done(void *arg) {
+    CheckJob *j = arg;
+    if (g.jobs) g.jobs--;
+    if (j->request == g_check.request) {
+        diff_free(g_check.diff);
+        g_check.diff = j->diff;
+        g_check.loading = false;
+        g.dirty = true;
+    } else {
+        diff_free(j->diff);
+    }
+    free(j);
+}
+
+static void check_run(void *arg) {
+    CheckJob *j = arg;
+    j->diff = diff_load(&j->spec);
+    pool_post_main(g.pool, check_done, j);
+}
+
+// The pull request's diff, or NULL with the sentence that says why it is not there yet.
+static const Diff *review_check(Item *it, const char **why) {
+    ItemData *d = it->d;
+    if (!repo_is_cloned(it->owner, it->repo)) {
+        *why = sync_cloning(it->owner, it->repo)
+                   ? "Fetching the repository\xe2\x80\xa6"
+                   : "The comments cannot be checked without the repository: open Changes to "
+                     "fetch it.";
+        return NULL;
+    }
+    DiffSpec spec = {.merge_base = true};
+    repo_clone_dir(it->owner, it->repo, spec.dir, sizeof spec.dir);
+    copy_str(spec.old_rev, sizeof spec.old_rev, d->base_sha);
+    copy_str(spec.new_rev, sizeof spec.new_rev, d->head_sha);
+    const char *key = fmt("%s %s %s", spec.dir, spec.old_rev, spec.new_rev);
+    bool other = strcmp(key, g_check.key) != 0;
+    bool failed = g_check.diff && g_check.diff->error.len;
+    // The commits may have arrived since the diff could not be made.
+    bool again = failed && !g_check.loading && g_check.generation != g.repo_generation;
+    if (other || again) {
+        if (other) {
+            snprintf(g_check.key, sizeof g_check.key, "%s", key);
+            diff_free(g_check.diff);
+            g_check.diff = NULL;
+            g_check.fetch_tried = false;
+        }
+        CheckJob *j = calloc(1, sizeof *j);
+        ASSERT(j);
+        j->request = ++g_check.request;
+        j->spec = spec;
+        g_check.loading = true;
+        g_check.generation = g.repo_generation;
+        g.jobs++;
+        pool_submit_named(g.pool, "Diff", check_run, j);
+    }
+    if (g_check.loading || !g_check.diff) {
+        *why = "Checking the comments against the diff\xe2\x80\xa6";
+        return NULL;
+    }
+    if (g_check.diff->error.len) {
+        if (!g_check.fetch_tried) {
+            g_check.fetch_tried = true;
+            sync_fetch_pull(it->owner, it->repo, it->number, str_cstr(g.frame, d->base_ref));
+        }
+        *why = sync_cloning(it->owner, it->repo)
+                   ? "Fetching the commits\xe2\x80\xa6"
+                   : fmt("The comments could not be checked: %.*s",
+                         (int)MIN(g_check.diff->error.len, 160), g_check.diff->error.ptr);
+        return NULL;
+    }
+    return g_check.diff;
+}
+
 void review_dialog(void) {
     Item *it = g.menu_item;
     if (!it || !it->d) {
@@ -1907,12 +2007,19 @@ void review_dialog(void) {
         return;
     }
     Page *p = page_cur();
+    // Where a draft is given its new line: the Changes of the pull request, once opened.
     DiffView *dv = p && p->kind == PG_ITEM && !p->range_new[0] ? p->dv : NULL;
     Drafts *drafts = drafts_of(it);
+    const char *unchecked = NULL;
+    const Diff *diff = drafts->len ? review_check(it, &unchecked) : NULL;
+    u32 detached = 0;
+    for (usize i = 0; i < drafts->len; i++)
+        if (draft_check(diff, &drafts->items[i]) == DRAFT_DETACHED) detached++;
+    bool blocked = drafts->len && (!diff || detached);
     f32 w = MIN(px(620), (f32)g.w - px(40));
     f32 row = px(44);
-    u32 shown = (u32)MIN(drafts->len, 6);
-    f32 h = px(250) + row * (f32)shown + (drafts->len ? px(30) : 0);
+    RectF list = {0, 0, 0, row * (f32)MIN(drafts->len, 6)};
+    f32 h = px(250) + list.h + (drafts->len ? px(52) : 0);
     RectF r = {((f32)g.w - w) / 2, MAX(px(60), ((f32)g.h - h) / 2 - px(40)), w, h};
     draw_rect((RectF){0, 0, (f32)g.w, (f32)g.h}, T.shadow);
     draw_box(r, T.raised, px(10), px(1), T.border);
@@ -1929,56 +2036,67 @@ void review_dialog(void) {
     f32 x = r.x + px(20), y = r.y + px(16), iw = w - px(40);
     draw_text_bold(F_BIG, S("Submit review"), x, y, T.text);
     y += px(34);
-    u32 stale = 0;
     if (drafts->len) {
         draw_text(F_SMALL,
                   CS(fmt("%u DRAFT COMMENT%s", (u32)drafts->len, drafts->len == 1 ? "" : "S")), x,
                   y, T.faint);
         y += px(22);
-    }
-    for (usize i = 0; i < drafts->len; i++) {
-        Draft *dr = &drafts->items[i];
-        bool is_stale =
-            dv && dv->diff && !dv->loading && !dv_has_line(dv, CS(dr->path), dr->line, dr->left);
-        if (is_stale) stale++;
-        if (i >= shown) continue;
-        RectF rr = {x, y, iw, row - px(4)};
-        draw_box(rr, T.panel, px(6), px(1), is_stale ? T.red : T.border);
-        f32 dx = rr.x + rr.w - ui_button_w("Delete", 0, 0) - px(2);
-        f32 t = dx;
-        if (ui_button(&t, rr.y + px(7), "Delete", 0, 0, BTN_GHOST)) {
-            draft_remove(it, dr->id);
-            return;
-        }
-        if (is_stale && dv) {
-            dx -= ui_button_w("Reposition", 0, 0) + px(4);
-            t = dx;
-            if (ui_button(&t, rr.y + px(7), "Reposition", 0, 0, BTN_PLAIN)) {
-                dv->reposition = dr->id;
-                overlay_close();
-                ui_toast("Click the line this comment belongs to");
-                return;
+        // Every draft is in the list, which scrolls past six; those that hold the review back
+        // come first.
+        list.x = x, list.y = y, list.w = iw;
+        f32 content = row * (f32)drafts->len;
+        clip_push(list);
+        ui_scroll(list, content, &g_review_scroll);
+        f32 ry = y - g_review_scroll;
+        for (int first = 1; first >= 0; first--)
+            for (usize i = 0; i < drafts->len; i++) {
+                Draft *dr = &drafts->items[i];
+                bool gone = draft_check(diff, dr) == DRAFT_DETACHED;
+                if (gone != (bool)first) continue;
+                RectF rr = {x, ry, iw, row - px(4)};
+                ry += row;
+                draw_box(rr, T.panel, px(6), px(1), gone ? T.red : T.border);
+                f32 dx = rr.x + rr.w - ui_button_w("Delete", 0, 0) - px(10);
+                f32 t = dx;
+                if (ui_button(&t, rr.y + px(7), "Delete", 0, 0, BTN_GHOST)) {
+                    clip_pop();
+                    draft_remove(it, dr->id);
+                    return;
+                }
+                if (gone && dv) {
+                    dx -= ui_button_w("Reposition", 0, 0) + px(4);
+                    t = dx;
+                    if (ui_button(&t, rr.y + px(7), "Reposition", 0, 0, BTN_PLAIN)) {
+                        clip_pop();
+                        dv->reposition = dr->id;
+                        p->section = SEC_CHANGES;
+                        overlay_close();
+                        ui_toast("Click the line this comment belongs to");
+                        return;
+                    }
+                }
+                const char *where = fmt("%s:%u", dr->path, dr->line);
+                draw_text(F_MONO, text_fit(F_MONO, CS(where), dx - rr.x - px(20)), rr.x + px(10),
+                          rr.y + px(2), gone ? T.red : T.dim);
+                Str body = CS(dr->body);
+                usize nl = str_find_char(body, '\n');
+                if (nl != STR_NPOS) body = str_sub(body, 0, nl);
+                draw_text(F_UI, text_fit(F_UI, body, dx - rr.x - px(20)), rr.x + px(10),
+                          rr.y + px(19), T.text);
             }
-        }
-        const char *where = fmt("%s:%u", dr->path, dr->line);
-        draw_text(F_MONO, text_fit(F_MONO, CS(where), dx - rr.x - px(20)), rr.x + px(10),
-                  rr.y + px(2), is_stale ? T.red : T.dim);
-        Str body = CS(dr->body);
-        usize nl = str_find_char(body, '\n');
-        if (nl != STR_NPOS) body = str_sub(body, 0, nl);
-        draw_text(F_UI, text_fit(F_UI, body, dx - rr.x - px(20)), rr.x + px(10), rr.y + px(19),
-                  T.text);
-        y += row;
-    }
-    if (drafts->len > shown) {
-        draw_text(F_SMALL, CS(fmt("and %u more", (u32)drafts->len - shown)), x, y, T.faint);
-        y += px(20);
-    }
-    if (stale) {
-        draw_text(F_SMALL,
-                  S("Some drafts are on lines that are gone: reposition, edit or delete them."), x,
-                  y, T.red);
-        y += px(22);
+        ui_scrollbar(list, content, g_review_scroll);
+        clip_pop();
+        y += list.h + px(4);
+        // Why the review cannot leave yet, when it cannot.
+        const char *held = NULL;
+        if (detached)
+            held = fmt("%u on lines that are gone: reposition %s in Changes, or delete %s.",
+                       detached, detached == 1 ? "it" : "them", detached == 1 ? "it" : "them");
+        else if (!diff)
+            held = unchecked;
+        if (held)
+            draw_text(F_SMALL, text_fit(F_SMALL, CS(held), iw), x, y, detached ? T.red : T.dim);
+        y += px(26);
     }
     f32 ah;
     bool send = te_area(&g.review_body, id, x, y, iw, 4, "A summary (optional)", &ah, false);
@@ -2010,13 +2128,13 @@ void review_dialog(void) {
                  g.review_event != HOST_REVIEW_APPROVE;
     f32 bx = x;
     bool hit = ui_button(&bx, y, "Submit review", KEY_ENTER, MOD_CMD,
-                         stale || empty ? BTN_PLAIN : BTN_PRIMARY);
+                         blocked || empty ? BTN_PLAIN : BTN_PRIMARY);
     if (ui_button(&bx, y, "Cancel", 0, 0, BTN_GHOST)) {
         overlay_close();
         return;
     }
     if (empty) draw_text(F_SMALL, S("Nothing to submit yet."), bx + px(4), y + px(6), T.faint);
-    if ((hit || send) && !stale && !empty) {
+    if ((hit || send) && !blocked && !empty) {
         OutEntry *e = outbox_add(OUT_REVIEW, it);
         free(e->body);
         e->body = strdup(str_cstr(g.frame, str_trim(te_str(&g.review_body))));
@@ -2036,7 +2154,8 @@ void review_dialog(void) {
                                           .left = dr->left};
             }
         }
-        outbox_push(e);
+        // The entry holds copies of the drafts: they go only once it is in the saved outbox.
+        if (!outbox_push(e)) return;
         while (drafts->len) draft_remove(it, drafts->items[0].id);
         te_set(&g.review_body, S(""));
         overlay_close();

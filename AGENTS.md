@@ -247,7 +247,8 @@ Breaking one of these is a design error, not a style issue.
   bounded in size, never with the token, and only ever decoded, never run.
 - **Local review never changes the repository by itself.** Marking reviewed stages nothing.
   Only Revert and Save (of the built-in editor) write to the worktree, each on an explicit
-  action.
+  action. Neither writes git's index, and neither writes over what changed on disk after Rev
+  read it: Revert reads the diff again first, Save compares the file with the one it opened.
 - **Almost everything is written by hand.** Allowed libraries: SDL3, FreeType, HarfBuzz,
   OpenSSL 3 (TLS only), Metal or OpenGL. Do not add a dependency.
 

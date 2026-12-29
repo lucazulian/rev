@@ -34,7 +34,8 @@ apply the suggestion on github.com.
 
 The Review button, or `R` in Changes and Commits, opens the dialog:
 
-- the list of drafts, each with Delete;
+- the list of drafts, each with Delete. All of them are there: past six the list scrolls, and
+  the drafts that hold the review back are first;
 - a summary, optional, in Markdown;
 - the kind: **Comment**, **Approve** or **Request changes**. On your own pull request only
   Comment is offered, as on GitHub.
@@ -42,6 +43,16 @@ The Review button, or `R` in Changes and Commits, opens the dialog:
 **Submit review** (Cmd Enter) hands the review to the [outbox](sync.md): the dialog closes at
 once, the drafts become ordinary threads marked "Sending…", and the review is delivered in the
 background. A review needs at least a summary, a draft, or to be an approval.
+
+If the outbox cannot be saved, the review is not queued: Rev says so and why, the dialog stays
+open, and the drafts are kept as they were, to be submitted again.
+
+A review with drafts is submitted only after each was checked against the pull request's
+diff, at the commits GitHub last gave. The dialog reads that diff itself, from any tab and
+from the page of one commit, whether or not Changes was opened; while it does, it says
+"Checking the comments against the diff…" and Submit review waits. When the diff cannot be
+made, it says why, fetches the commits once, and checks again when they arrive. A draft can
+be deleted at any time.
 
 ### When the code changed under a comment
 
@@ -54,11 +65,15 @@ comment's line again.
 | Detached | The line is gone. The comment is shown at the end of its file | Read it against the original lines |
 
 A draft that is detached cannot be sent: GitHub would refuse a comment on a line that is not in
-the diff. The dialog says so and does not submit until each such draft is:
+the diff. The dialog lists such drafts first, in red, says how many there are, and does not
+submit until each is:
 
-- **Repositioned**: press Reposition, then click the line it belongs to now (Escape cancels);
+- **Repositioned**: press Reposition, then click the line it belongs to now (Escape cancels).
+  From the dialog, Reposition goes to Changes; it is offered there once Changes was opened on
+  this page, and not on the page of one commit;
 - **edited** so that it stands on its own, and repositioned;
-- or **deleted**.
+- or **deleted**, in Changes or in the dialog. A draft whose file left the diff is shown
+  nowhere in Changes: the dialog is where it is deleted.
 
 ## Limits
 
@@ -67,4 +82,10 @@ the diff. The dialog says so and does not submit until each such draft is:
 - A draft is tied to one pull request on one computer: it is not saved on GitHub as a pending
   review, so it does not show on github.com or on another machine until submitted.
 - Comments on a whole file (without a line) are not supported.
+- The drafts are checked against the copy of the repository Rev keeps. While it has none (a
+  repository over 100 MB never fetched), a review with drafts cannot be submitted: the dialog
+  says to open Changes, which offers to fetch it.
+- A draft made on the page of one commit keeps that commit's line number, and is checked
+  against the diff of the whole pull request: when later commits moved the line, it can be
+  held as detached, or sit on another line of the same number.
 - A comment spanning several lines must stay inside one hunk.

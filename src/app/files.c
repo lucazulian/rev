@@ -1167,7 +1167,7 @@ void new_pull_dialog(void) {
         snprintf(e->head, sizeof e->head, "%s", np->head);
         copy_str(e->base, sizeof e->base, base);
         e->event = np->draft;
-        outbox_push(e);
+        if (!outbox_push(e)) return;
         g.overlay = OV_NONE;
         g.focus = 0;
         ui_toast("Creating the pull request in the background");
@@ -1226,6 +1226,30 @@ static u32 open_threads(const LocalThreads *lt) {
     return n;
 }
 
+// The two changes the Discussion makes to a thread. After either, the threads were read again
+// from their file: a LocalThread from before is gone. False when the change was not saved.
+static bool local_resolve(Page *p, u64 id, bool resolved) {
+    LocalThreads *lt = &p->threads;
+    if (!local_threads_begin(lt, p->path)) return false;
+    LocalThread *t = local_thread_find(lt, id);
+    if (t) {
+        t->resolved = resolved;
+        t->resolved_at = g.now;
+    }
+    return local_threads_commit(lt);
+}
+
+static bool local_reply(Page *p, u64 id, const char *body) {
+    LocalThreads *lt = &p->threads;
+    if (!local_threads_begin(lt, p->path)) return false;
+    LocalThread *t = local_thread_find(lt, id);
+    if (t) {
+        local_thread_reply(lt, t, "you", body);
+        t->resolved = false;
+    }
+    return local_threads_commit(lt);
+}
+
 static void local_discussion(Page *p, RectF r) {
     LocalThreads *lt = &p->threads;
     u32 open_n = open_threads(lt), done_n = (u32)lt->threads.len - open_n;
@@ -1280,10 +1304,7 @@ static void local_discussion(Page *p, RectF r) {
                       hov ? T.text : T.dim);
             if (ui_click(br)) {
                 clipboard_set(CS(thread_text(t)));
-                t->resolved = true;
-                t->resolved_at = g.now;
-                local_threads_save(lt);
-                ui_toast("Copied and resolved");
+                if (local_resolve(p, t->id, true)) ui_toast("Copied and resolved");
                 break;
             }
             y += px(30);
@@ -1293,9 +1314,7 @@ static void local_discussion(Page *p, RectF r) {
             te_set(&p->reply, S(""));
             ui_focus(reply_id);
         } else if (action == TA_RESOLVE) {
-            t->resolved = !t->resolved;
-            t->resolved_at = g.now;
-            local_threads_save(lt);
+            local_resolve(p, t->id, !t->resolved);
             break;
         } else if (action == TA_OPEN) {
             Page *np = page_like(p, LS_REVIEW, 0, NULL);
@@ -1318,13 +1337,11 @@ static void local_discussion(Page *p, RectF r) {
             f32 bx = x + px(16);
             if (ui_button(&bx, y, "Reply", KEY_ENTER, MOD_CMD, BTN_PRIMARY) || send) {
                 Str body_text = str_trim(te_str(&p->reply));
-                if (body_text.len) {
-                    local_thread_reply(lt, t, "you", str_cstr(g.frame, body_text));
-                    t->resolved = false;
-                    local_threads_save(lt);
+                // A reply that could not be saved stays in its field.
+                if (!body_text.len || local_reply(p, t->id, str_cstr(g.frame, body_text))) {
+                    p->reply_thread = 0;
+                    g.focus = 0;
                 }
-                p->reply_thread = 0;
-                g.focus = 0;
                 break;
             }
             if (ui_button(&bx, y, "Cancel", KEY_ESCAPE, 0, BTN_GHOST) ||
@@ -1466,9 +1483,11 @@ void local_view(Page *p, RectF r) {
         draw_text(F_UI, text_fit(F_UI, CS(msg), bx - br.x - px(50)), br.x + px(36), br.y + px(8),
                   T.text);
         if (ui_button(&bx, br.y + px(4), "Dismiss", 0, 0, BTN_GHOST)) {
-            lt->review_requested = false;
-            lt->request_note[0] = 0;
-            local_threads_save(lt);
+            if (local_threads_begin(lt, p->path)) {
+                lt->review_requested = false;
+                lt->request_note[0] = 0;
+                local_threads_commit(lt);
+            }
         }
         y += px(44);
     }
@@ -1510,6 +1529,9 @@ void local_view(Page *p, RectF r) {
         } else if (strcmp(p->dv->spec.old_rev, spec.old_rev) != 0) {
             spec.full = p->dv->spec.full;
             dv_set_spec(p->dv, &spec, key);
+        } else {
+            // Another branch was checked out: its own marks, not those of the one before.
+            dv_set_store(p->dv, key);
         }
         if (p->goto_path[0]) {
             snprintf(p->dv->pending_path, sizeof p->dv->pending_path, "%s", p->goto_path);

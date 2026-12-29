@@ -110,6 +110,7 @@ the panel's left edge, which is dragged.
 | Cmd `P` | Preview the Markdown, or go back to editing |
 | Escape | Leave the field; again, cancel |
 | Cmd `S` | While editing a file in a local review: save |
+| `R`, `O`, Escape | When Save found the file changed on disk: reload it from disk, overwrite it, cancel |
 
 ### Files
 

@@ -528,6 +528,7 @@ void sync_overlay(void) {
         bool hover = ui_hover(rr);
         if (hover) draw_box(rr, T.hover, px(6), 0, T.hover);
         f32 right = rr.x + rr.w - px(6);
+        bool mine = out_is_mine(e);
         if (e->failed) {
             f32 dx = right - ui_button_w("Discard", 0, 0);
             f32 rx = dx - ui_button_w("Retry", 0, 0) - px(6);
@@ -542,12 +543,22 @@ void sync_overlay(void) {
                 return;
             }
             right = rx - px(8);
+        } else if (!mine && !e->sending) {
+            f32 dx = right - ui_button_w("Discard", 0, 0);
+            f32 t = dx;
+            if (ui_button(&t, rr.y + px(9), "Discard", 0, 0, BTN_DANGER)) {
+                outbox_discard(e);
+                return;
+            }
+            right = dx - px(8);
         }
         draw_text(F_UI, text_fit(F_UI, CS(out_describe(e)), right - x), x, rr.y + px(4), T.text);
-        const char *st = e->failed     ? fmt("Failed: %s", e->error)
-                         : e->sending  ? "Sending\xe2\x80\xa6"
-                         : e->error[0] ? fmt("Will try again: %s", e->error)
-                                       : "Waiting";
+        const char *st = e->failed    ? fmt("Failed: %s", e->error)
+                         : e->sending ? "Sending\xe2\x80\xa6"
+                         : !mine ? fmt("Made as %s: only sent when they are connected", e->login)
+                         : out_held_by(e) ? "Waiting for the one before it"
+                         : e->error[0]    ? fmt("Will try again: %s", e->error)
+                                          : "Waiting";
         draw_text(F_SMALL, text_fit(F_SMALL, CS(st), right - x), x, rr.y + px(23),
                   e->failed ? T.red : T.dim);
         if (e->failed) ui_tip(rr, e->error);

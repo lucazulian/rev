@@ -24,7 +24,7 @@ Settings > About shows the folder in use.
 | `repos/<owner>/<repo>.git` | The copy of a repository: a bare clone. See [repositories.md](repositories.md) |
 | `review/<id>.json` | What you marked as reviewed, one file per pull request, per commit page, and per local worktree and branch |
 | `drafts/` | Draft review comments, one file per pull request |
-| `threads/<id>.json` | The comments of a local review, one file per worktree. Beside it, while an agent listens, `<id>.json.agent` |
+| `threads/<id>.json` | The comments of a local review, one file per worktree. Beside it, `<id>.json.lock`, an empty file Rev and `rev agent` lock while one of them changes the comments, and, while an agent listens, `<id>.json.agent` |
 | `agent/<owner>--<repo>--<number>.json`, `agent/local-<id>.json` | The conversation with the agent beside a pull request or a local repository: what was said and when, the settings changed in it, which proposals were accepted or dismissed, and your own text for those you edited. See [agent.md](agent.md) |
 | `agent/work/<owner>/<repo>/<number>` | The files of a pull request, for an external agent: a worktree of the copy Rev keeps |
 | `programs/claude-agent-acp/<version>/` | Claude Agent as Rev downloaded it, the two newest versions; `rev.json` in it is the command to run. See [agent.md](agent.md) |
@@ -32,7 +32,24 @@ Settings > About shows the folder in use.
 | `telemetry/telemetry-<time>.json` | What Export of the telemetry panel wrote |
 | `ipc/` | The running application's process id, and requests from `rev review` waiting to be picked up |
 
-The files are JSON, written whole and replaced atomically.
+The files are JSON, written whole and replaced atomically: a file is written beside the one
+it replaces, flushed to the disk, then renamed over it, and keeps the permissions of the file it
+replaces. The token file is made readable by you only before the token is written in it.
+
+### When a file cannot be written
+
+A full disk, or a folder that cannot be written to, does not pass unseen. Rev says "Could not
+save *file*: *reason*" once for each file, and again only after a save of that file worked and
+a later one failed. What depends on the save is not done as if it had worked:
+
+- What would go to GitHub (a review, a comment, a reply, an edit, a merge) is not queued when
+  `outbox.json` cannot be saved, and Rev says so. The review dialog stays open with its
+  drafts, and a comment stays in its field: nothing is sent, and nothing is sent twice later.
+- A comment of a local review that cannot be saved stays in its field, and the comments shown
+  are read again from the file.
+- `rev agent` prints the reason and exits with 1.
+- A `settings.json` of an earlier version in the data folder is removed only after it was
+  read as JSON and the new files were written.
 
 ## Using it
 
@@ -60,6 +77,16 @@ Close Rev and delete the folder. At the next start Rev asks to connect again.
 - Nothing is encrypted. The token file is protected by its permissions only; prefer the GitHub
   CLI, which keeps its token in the system's keychain.
 - The folder is not meant to be shared between two running copies of Rev, or synced between
-  machines while Rev runs.
+  machines while Rev runs. Only the comments of a local review are written under a lock; the
+  inbox, the outbox, the drafts and the settings are written by whichever copy saved last.
+- A file that could not be saved is not written again by itself: it is written at the next
+  change that saves it. Until then the change is only in the running Rev, and is lost if Rev
+  is closed.
+- An entry of the outbox that GitHub took is sent again at the next start if `outbox.json`
+  could not be saved after it was sent and Rev was closed before a later save worked.
+- A draft that could not be saved stays in the review while Rev runs; so does what you marked
+  as reviewed, and the conversation with the agent.
+- Rev waits for the lock of the comments without a time limit. It is held for one read and
+  one write, and the system releases it when its holder ends.
 - Reviewed marks of a deleted branch or a closed pull request are not cleaned up.
 - `images/` is never emptied by Rev: it grows with every picture seen.

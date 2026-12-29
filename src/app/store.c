@@ -5,6 +5,7 @@
 #include "platform/os.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -71,15 +72,29 @@ const char *config_path(const char *name) {
     return fmt("%s/%s", g.config_dir, name);
 }
 
-static bool write_atomic(const char *path, Str data) {
-    char tmp[1200];
-    snprintf(tmp, sizeof tmp, "%s.tmp%d", path, (int)getpid());
-    if (!os_write_file(tmp, data)) return false;
-    if (rename(tmp, path) != 0) {
-        os_remove_file(tmp);
-        return false;
+// The files whose last write failed, by the hash of their path: the person is told once for
+// each, not at every save of a file that is written again and again.
+static u64 g_unsaved[16];
+
+bool store_write(const char *path, Str data) {
+    u64 key = hash_cstr(path);
+    u32 known = ARRAY_LEN(g_unsaved), spare = 0;
+    for (u32 i = 0; i < ARRAY_LEN(g_unsaved); i++) {
+        if (g_unsaved[i] == key) known = i;
+        if (!g_unsaved[i]) spare = i;
     }
-    return true;
+    if (os_write_file(path, data)) {
+        if (known < ARRAY_LEN(g_unsaved)) g_unsaved[known] = 0;
+        return true;
+    }
+    int why = errno;
+    if (known == ARRAY_LEN(g_unsaved)) {
+        g_unsaved[spare] = key;
+        const char *name = strrchr(path, '/');
+        ui_toast("Could not save %s: %s", name ? name + 1 : path, strerror(why));
+    }
+    errno = why;
+    return false;
 }
 
 static void jcopy(char *out, usize cap, const JsonValue *v) {
@@ -503,26 +518,28 @@ void settings_load(void) {
         if (state && state->type == JSON_OBJECT) read_state(state, &g.settings);
     }
     arena_free(a);
-    if (old_place) {
-        g_settings_text.len = 0;
-        settings_save();
+    // The old file goes only when it was understood and the new ones hold what it said: a
+    // file that could not be read, or could not be moved, is still there at the next start.
+    if (old_place && agents_read && settings_write_file())
         os_remove_file(store_path("settings.json"));
-    }
-    remember_settings_text();
+    else
+        remember_settings_text();
 }
 
-void settings_write_file(void) {
+bool settings_write_file(void) {
     g_settings_text.len = 0;
-    settings_save();
+    return settings_save();
 }
 
-void settings_save(void) {
+bool settings_save(void) {
     const Settings *s = &g.settings;
     ByteBuf out = {0};
     write_settings(&out, s, SETTINGS_COMMENT);
+    bool ok = true;
     if (out.len != g_settings_text.len || memcmp(out.items, g_settings_text.items, out.len) != 0) {
-        write_atomic(config_path("settings.json"), (Str){(char *)out.items, out.len});
-        remember_settings_text();
+        ok = store_write(config_path("settings.json"), (Str){(char *)out.items, out.len});
+        // A file that was not written is written again at the next save.
+        if (ok) remember_settings_text();
     }
     out.len = 0;
     JsonWriter w = json_writer_pretty(&out, 2);
@@ -539,8 +556,9 @@ void settings_save(void) {
     for (u32 i = 0; i < s->large_ok_count; i++) json_write_str(&w, str_from_cstr(s->large_ok[i]));
     json_end_array(&w);
     json_end_object(&w);
-    write_atomic(store_path("state.json"), (Str){(char *)out.items, out.len});
+    ok = store_write(store_path("state.json"), (Str){(char *)out.items, out.len}) && ok;
     array_free(&out);
+    return ok;
 }
 
 void settings_add_recent(const char *what) {
@@ -570,14 +588,19 @@ bool token_load(void) {
     return ok;
 }
 
-void token_save(void) {
+bool token_save(void) {
     const char *path = store_path("token");
-    if (!g.token[0]) {
-        os_remove_file(path);
-        return;
+    if (!g.token[0]) return os_remove_file(path) || errno == ENOENT;
+    // The write keeps the permissions of the file it replaces: closed to the others before
+    // the token is in it, not after.
+    int fd = open(path, O_WRONLY | O_CREAT, 0600);
+    bool closed = fd >= 0 && fchmod(fd, 0600) == 0;
+    if (fd >= 0) close(fd);
+    if (!closed) {
+        ui_toast("Could not save the token: %s", strerror(errno));
+        return false;
     }
-    os_write_file(path, str_from_cstr(g.token));
-    chmod(path, 0600);
+    return store_write(path, str_from_cstr(g.token));
 }
 
 // --- items and the inbox
@@ -634,7 +657,7 @@ void inbox_load(void) {
     arena_free(a);
 }
 
-void inbox_save(void) {
+bool inbox_save(void) {
     ByteBuf out = {0};
     JsonWriter w = json_writer_pretty(&out, 1);
     json_begin_object(&w);
@@ -664,8 +687,9 @@ void inbox_save(void) {
     }
     json_end_array(&w);
     json_end_object(&w);
-    write_atomic(store_path("inbox.json"), (Str){(char *)out.items, out.len});
+    bool ok = store_write(store_path("inbox.json"), (Str){(char *)out.items, out.len});
     array_free(&out);
+    return ok;
 }
 
 static bool list_has(const char *list, const char *value, bool repo_pattern) {
@@ -754,7 +778,7 @@ u32 item_group(const Item *it) {
 // --- the outbox
 // -----------------------------------------------------------------------------------
 
-void outbox_save(void) {
+bool outbox_save(void) {
     ByteBuf out = {0};
     JsonWriter w = json_writer_pretty(&out, 1);
     json_begin_object(&w);
@@ -769,6 +793,7 @@ void outbox_save(void) {
         wstr(&w, "owner", e->owner);
         wstr(&w, "repo", e->repo);
         wint(&w, "number", e->number);
+        wstr(&w, "login", e->login);
         wstr(&w, "body", e->body);
         wint(&w, "target", (i64)e->target);
         wstr(&w, "node_id", e->node_id);
@@ -797,8 +822,9 @@ void outbox_save(void) {
     }
     json_end_array(&w);
     json_end_object(&w);
-    write_atomic(store_path("outbox.json"), (Str){(char *)out.items, out.len});
+    bool ok = store_write(store_path("outbox.json"), (Str){(char *)out.items, out.len});
     array_free(&out);
+    return ok;
 }
 
 static char *jdup(const JsonValue *v) {
@@ -825,6 +851,7 @@ void outbox_load(void) {
         jcopy(e->owner, sizeof e->owner, json_get(ev, "owner"));
         jcopy(e->repo, sizeof e->repo, json_get(ev, "repo"));
         e->number = (u32)json_int(json_get(ev, "number"), 0);
+        jcopy(e->login, sizeof e->login, json_get(ev, "login"));
         e->body = jdup(json_get(ev, "body"));
         e->target = (u64)json_int(json_get(ev, "target"), 0);
         e->node_id = jdup(json_get(ev, "node_id"));
@@ -902,13 +929,10 @@ Drafts *drafts_of(const Item *it) {
     return &draft_set(it)->drafts;
 }
 
-void drafts_save(const Item *it) {
+bool drafts_save(const Item *it) {
     DraftSet *set = draft_set(it);
     const char *path = fmt("%s/drafts/%s.json", g.data_dir, set->key);
-    if (!set->drafts.len) {
-        os_remove_file(path);
-        return;
-    }
+    if (!set->drafts.len) return os_remove_file(path) || errno == ENOENT;
     ByteBuf out = {0};
     JsonWriter w = json_writer_pretty(&out, 1);
     json_begin_object(&w);
@@ -927,8 +951,9 @@ void drafts_save(const Item *it) {
     }
     json_end_array(&w);
     json_end_object(&w);
-    write_atomic(path, (Str){(char *)out.items, out.len});
+    bool ok = store_write(path, (Str){(char *)out.items, out.len});
     array_free(&out);
+    return ok;
 }
 
 Draft *draft_add(const Item *it, const char *path, u32 line, u32 start, bool left, const char *body,
@@ -1026,7 +1051,9 @@ bool local_threads_load(LocalThreads *t, const char *top) {
     return true;
 }
 
-void local_threads_save(LocalThreads *t) {
+// The file is replaced with what `t` holds. Rev and `rev agent` both do it, so it is only
+// done between local_threads_begin and local_threads_commit.
+static bool threads_write(const LocalThreads *t) {
     ByteBuf out = {0};
     JsonWriter w = json_writer_pretty(&out, 1);
     json_begin_object(&w);
@@ -1064,9 +1091,46 @@ void local_threads_save(LocalThreads *t) {
     }
     json_end_array(&w);
     json_end_object(&w);
-    write_atomic(t->path, (Str){(char *)out.items, out.len});
+    bool ok = os_write_file(t->path, (Str){(char *)out.items, out.len});
     array_free(&out);
-    t->mtime_ns = os_file_info(t->path).mtime_ns;
+    return ok;
+}
+
+static void threads_unsaved(void) {
+    int why = errno;
+    ui_toast("The comments could not be saved: %s", strerror(why));
+    errno = why;
+}
+
+bool local_threads_begin(LocalThreads *t, const char *top) {
+    char path[1024], lock[1100];
+    local_threads_path(top, path, sizeof path);
+    snprintf(lock, sizeof lock, "%s.lock", path);
+    int fd = os_lock(lock);
+    if (fd < 0) {
+        threads_unsaved();
+        return false;
+    }
+    // Read whatever the time of the file says: two writes can carry the same one.
+    t->path[0] = 0;
+    local_threads_load(t, top);
+    t->lock = fd;
+    return true;
+}
+
+bool local_threads_commit(LocalThreads *t) {
+    bool ok = threads_write(t);
+    if (ok) {
+        t->mtime_ns = os_file_info(t->path).mtime_ns;
+    } else {
+        threads_unsaved();
+        // What is not in the file is not shown as if it were: the next look reads it again.
+        t->path[0] = 0;
+    }
+    int why = errno;
+    os_unlock(t->lock);
+    errno = why;
+    return ok;
 }
 
 LocalThread *local_thread_find(LocalThreads *t, u64 id) {

@@ -86,6 +86,26 @@ check "the outbox is empty" sh -c "! grep -q '\"kind\"' '$FIX/data/outbox.json'"
 check "the repository was cloned" test -f "$FIX/data/repos/acme/widgets.git/HEAD"
 check "what was reviewed is kept" sh -c "cat '$FIX'/data/review/*.json | grep -q '[0-9a-f]\{16\}'"
 
+echo "== GitHub: a review held back by a draft on a line that is gone"
+DFIX=$WORK/drafts-fixture
+"$HERE/make_fixture.sh" "$DFIX" >/dev/null || { echo "the fixture could not be made"; exit 1; }
+mkdir -p "$DFIX/data/drafts"
+{
+    printf '{"drafts": ['
+    for i in 1 2 3 4 5 6; do
+        printf '{"path": "src/widget.c", "body": "Draft %s.", "quote": "", "line": %s, "start_line": 0, "left": false},' $i $((i + 8))
+    done
+    printf '{"path": "src/gone.c", "body": "Left behind.", "quote": "", "line": 3, "start_line": 0, "left": false}]}\n'
+} > "$DFIX/data/drafts/acme_widgets_7.json"
+"$HERE/run.sh" "$DFIX" "$(script drafts.script)" </dev/null >"$OUT/drafts.log" 2>&1
+check "the run ended well" test $? -eq 0
+DLOG=$DFIX/requests.log
+check "the dialog was drawn with its seven drafts" picture drafts-held.bmp
+check "the review was sent once, after the seventh draft was deleted in the dialog" test "$(grep -c 'POST /repos/acme/widgets/pulls/7/reviews' "$DLOG")" -eq 1
+check "with the six drafts on lines of the diff" sh -c "grep 'pulls/7/reviews' '$DLOG' | grep -q '\"line\": 14, \"side\": \"RIGHT\", \"body\": \"Draft 6.\"'"
+check "and not the one on a file the diff does not have" sh -c "! grep -q 'src/gone.c' '$DLOG'"
+check "no draft is left" test ! -e "$DFIX/data/drafts/acme_widgets_7.json"
+
 echo "== GitHub: reactions"
 RFIX=$WORK/reactions-fixture
 "$HERE/make_fixture.sh" "$RFIX" >/dev/null || { echo "the fixture could not be made"; exit 1; }
@@ -126,6 +146,22 @@ check "each was sent once" sh -c "[ \$(grep -c '^PATCH\|^PUT\|^DELETE\|^POST /re
 check "the outbox is empty" sh -c "! grep -q '\"kind\"' '$EFIX/data/outbox.json'"
 check "what GitHub then held was drawn" picture edit-after.bmp
 
+echo "== GitHub: the outbox when a request goes wrong"
+OFIX=$WORK/outbox-fixture
+"$HERE/make_fixture.sh" "$OFIX" >/dev/null || { echo "the fixture could not be made"; exit 1; }
+FAKE_OUTBOX=1 "$HERE/run.sh" "$OFIX" "$(script outbox.script)" </dev/null >"$OUT/outbox.log" 2>&1
+check "the run ended well" test $? -eq 0
+OLOG=$OFIX/requests.log
+check "a title refused by a server error was sent again, and the title after it waited for it" sh -c "[ \"\$(grep '^PATCH /repos/acme/widgets/issues/7 ' '$OLOG' | cut -d' ' -f4-5 | tr '\n' ' ')\" = '\"First title\"} \"First title\"} \"Second title\"} ' ]"
+check "a comment still being sent at Quit was sent once" sh -c "[ \$(grep -c '\"Slow answer\"' '$OLOG') -eq 1 ]"
+check "and is not left in the outbox to be sent again" sh -c "! grep -q '\"kind\"' '$OFIX/data/outbox.json'"
+FAKE_OUTBOX=1 "$HERE/run.sh" "$OFIX" "$(script outbox-lost.script)" </dev/null >"$OUT/outbox-lost.log" 2>&1
+check "the run ended well" test $? -eq 0
+check "a comment answered with a server error was not sent a second time" sh -c "[ \$(grep -c '\"Lost answer\"' '$OLOG') -eq 1 ]"
+check "it is kept as failed, saying GitHub may have taken it" grep -q '"error": "GitHub may have taken it' "$OFIX/data/outbox.json"
+check "with the account that made it" grep -q '"login": "tester"' "$OFIX/data/outbox.json"
+check "the pull request was drawn with it" picture outbox-lost.bmp
+
 echo "== a pull request created from a local review"
 # The branch is on GitHub: origin names github.com, and its remote branch is written by hand.
 # Rev never fetches the worktree, so nothing reaches github.com.
@@ -149,6 +185,38 @@ check "the comment is kept" sh -c "cat '$FIX'/data/threads/*.json | grep -q 'ren
 check "a comment made by dragging from a line's + is on the lines 4 to 6" sh -c "cat '$FIX'/data/threads/*.json | grep -A1 '\"line\": 6' | grep -q '\"start_line\": 4'"
 check "on its file" sh -c "cat '$FIX'/data/threads/*.json | grep -q '\"path\": \"src/main.c\"'"
 
+echo "== local review: what Revert and Save write, another branch checked out"
+# A fixture of its own: main moved on after the branch left it, a new file is staged, a file is
+# deleted. What happens outside Rev is done here, when the picture the script takes before it
+# waits is there.
+RVFIX=$WORK/revert-fixture
+"$HERE/make_fixture.sh" "$RVFIX" >/dev/null || { echo "the fixture could not be made"; exit 1; }
+RW=$RVFIX/work
+git -C "$RW" worktree add -q "$RVFIX/main-tree" main
+echo "Main moved on." >> "$RVFIX/main-tree/docs/notes.md"
+git -C "$RVFIX/main-tree" commit -q -am "Notes on main"
+git -C "$RW" add src/extra.h
+rm "$RW/docs/notes.md"
+after_picture() { # after_picture <file.bmp> <command...>
+    pic=$OUT/$1; shift
+    for i in $(seq 1 600); do test -s "$pic" && break; sleep 0.1; done
+    "$@"
+}
+( after_picture revert-editing.bmp sh -c "echo '// written outside' >> '$RW/src/main.c'"
+  after_picture revert-branch.bmp git -C "$RW" checkout -q -b other-work ) &
+OUTSIDE=$!
+"$HERE/run.sh" "$RVFIX" "$(script revert.script)" review "$RW" </dev/null >"$OUT/revert.log" 2>&1
+check "the run ended well" test $? -eq 0
+wait $OUTSIDE
+check "the deleted file is back, as it was where the branch left main" sh -c "grep -q 'Notes about widgets' '$RW/docs/notes.md' && ! grep -q 'Main moved on' '$RW/docs/notes.md'"
+check "and git sees no change to it" sh -c "test -z \"\$(git -C '$RW' status --porcelain -- docs/notes.md)\""
+check "the new file was removed from the folder" test ! -e "$RW/src/extra.h"
+check "and is still staged: Revert left the index alone" sh -c "test \"\$(git -C '$RW' diff --cached --name-only)\" = src/extra.h"
+check "Save did not write over what was written outside" sh -c "grep -q '^// written outside' '$RW/src/main.c' && ! grep -q 'typed before' '$RW/src/main.c'"
+check "and said so" picture revert-conflict.bmp
+check "after Reload from disk, Save wrote the two" sh -c "grep -q '^// after reload' '$RW/src/main.c' && grep -q '^// written outside' '$RW/src/main.c'"
+check "the other branch keeps its own marks of what was reviewed" sh -c "[ \$(ls '$RVFIX/data/review' | wc -l) -eq 2 ]"
+
 echo "== agent"
 cd "$FIX/work" || exit 1
 "$REV" agent wait > "$OUT/agent.txt" 2>&1 &
@@ -161,6 +229,10 @@ check "with its place" grep -q '^\[thread 3\] src/main.c:4$' "$OUT/agent.txt"
 check "and the comment on three lines, with their text" sh -c "grep -A3 '^\[thread 1\] src/main.c:6 (lines 4-6)' '$OUT/agent.txt' | grep -q 'widget_free(w);'"
 check "reply" sh -c "'$REV' agent reply 3 'Renamed back to gear.' | grep -q 'Replied to thread 3'"
 check "the reply is in the thread" sh -c "'$REV' agent threads | grep -q 'agent: Renamed back to gear.'"
+REPLIES=
+for n in 1 2 3 4 5 6 7 8; do "$REV" agent reply 3 "At once $n." >/dev/null 2>&1 & REPLIES="$REPLIES $!"; done
+wait $REPLIES
+check "replies written at the same time are all kept" sh -c "test \"\$('$REV' agent threads | grep -c 'agent: At once')\" -eq 8"
 check "resolve" sh -c "'$REV' agent resolve 1 && '$REV' agent resolve 3 && '$REV' agent threads | grep -q 'No open threads'"
 check "a reply to no thread fails" sh -c "! '$REV' agent reply 99 nothing"
 check "request-review" sh -c "'$REV' agent request-review 'ready' && cat '$FIX'/data/threads/*.json | grep -q '\"review_requested\": true'"
@@ -250,7 +322,7 @@ check "and the requests to the server" sh -c "grep -q '\"github\"' '$TFIX'/data/
 check "a session that ended well leaves no lock" sh -c "test -d '$TFIX/data/diagnostics' && ! ls '$TFIX'/data/diagnostics/session-*.lock >/dev/null 2>&1"
 check "without telemetry in the settings nothing is written" sh -c "! test -e '$FIX/data/diagnostics' && ! test -e '$FIX/data/telemetry'"
 
-for log in "$OUT/github.log" "$OUT/local.log" "$OUT/agent-panel.log" "$OUT/agent-local.log" "$OUT/agent-compose.log" "$OUT/telemetry.log"; do
+for log in "$OUT/github.log" "$OUT/drafts.log" "$OUT/local.log" "$OUT/revert.log" "$OUT/agent-panel.log" "$OUT/agent-local.log" "$OUT/agent-compose.log" "$OUT/telemetry.log"; do
     if grep -q "ERROR: \(Address\|UndefinedBehavior\)Sanitizer\|runtime error:" "$log"; then
         echo "  FAIL  sanitizer report in $log"; FAILED=1
     fi

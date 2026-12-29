@@ -13,6 +13,10 @@ changed, auto-merge turned on and off, the branch of #7 updated and pull request
 
 With FAKE_EDIT=1 in its environment, the person has a comment on #7 and a reply in its first
 thread, and the branch of #7 is behind its base.
+
+With FAKE_OUTBOX=1, three requests go wrong as a network or GitHub can: the title "First title"
+is answered 502 the first time, without being taken; the comment "Lost answer" is taken and
+answered 502; the comment "Slow answer" is answered after a second.
 """
 import json, os, struct, subprocess, sys, time, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -63,10 +67,12 @@ REPO = {"id": 1, "name": "widgets", "full_name": "acme/widgets", "private": True
 REPO_LABELS = ["bug", "documentation", "enhancement", "good first issue"]
 ASSIGNABLE = [ME, "grace", "linus"]
 EDIT = bool(os.environ.get("FAKE_EDIT"))
+OUTBOX = bool(os.environ.get("FAKE_OUTBOX"))
 
 state = {
     "next_id": 9000,
     "notifications": {"101": True, "102": True},
+    "refused": False,
     "pull_state": "open", "merged": False, "issue_state": "open",
     "issue_comments": {
         7: [{"id": 501, "node_id": "IC_501", "user": user("grace"), "created_at": iso(20 * H),
@@ -364,6 +370,11 @@ class Handler(BaseHTTPRequestHandler):
         b = self.body()
         log(method, p, b)
         parts = p.split("/")[1:]
+        if OUTBOX and b.get("title") == "First title" and not state["refused"]:
+            state["refused"] = True
+            return self.send(502, {"message": "Bad Gateway"})
+        if OUTBOX and b.get("body") == "Slow answer":
+            time.sleep(1)
         if p == "/graphql":
             query = b.get("query", "")
             vs = b.get("variables") or {}
@@ -471,6 +482,8 @@ class Handler(BaseHTTPRequestHandler):
                 c = {"id": nid, "node_id": "IC_%d" % nid, "user": user(ME), "created_at": iso(0),
                      "body": b.get("body", "")}
                 state["issue_comments"].setdefault(int(rest[1]), []).append(c)
+                if OUTBOX and c["body"] == "Lost answer":
+                    return self.send(502, {"message": "Bad Gateway"})
                 return self.send(201, c)
             if rest[0] == "issues" and len(rest) == 2 and method == "PATCH":
                 n = int(rest[1])

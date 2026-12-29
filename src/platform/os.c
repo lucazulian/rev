@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -148,6 +149,24 @@ bool os_write_file(const char *path, Str data) {
 
 bool os_remove_file(const char *path) {
     return unlink(path) == 0;
+}
+
+int os_lock(const char *path) {
+    // Closed in the programs this one starts: a lock is held by whoever has the file open.
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    while (flock(fd, LOCK_EX) != 0)
+        if (errno != EINTR) {
+            int saved = errno;
+            close(fd);
+            errno = saved;
+            return -1;
+        }
+    return fd;
+}
+
+void os_unlock(int lock) {
+    close(lock);
 }
 
 bool os_make_dir(const char *path) {

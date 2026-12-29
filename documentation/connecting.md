@@ -38,7 +38,8 @@ Settings > General, used to tell your own comments and pull requests from others
 ### Disconnecting
 
 Settings > General > GitHub account > **Disconnect** forgets the saved token and returns to the
-connection page. The inbox, the outbox and the copies of repositories stay on disk.
+connection page. The inbox, the outbox and the copies of repositories stay on disk. What waits
+in the outbox is only ever sent as the account that made it (see [sync.md](sync.md)).
 
 ### git
 
