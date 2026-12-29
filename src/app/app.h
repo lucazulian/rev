@@ -1006,6 +1006,8 @@ void draw_icon(Icon icon, f32 x, f32 y, f32 size, Color c);
 void logo_render(int size, u8 *rgba, bool premultiplied);
 // With the margin and the shadow an application icon has.
 void logo_icon(int size, u8 *rgba);
+// Its strokes alone, black with straight alpha: the icon of the system's menu bar.
+void logo_glyph(int size, u8 *rgba);
 void draw_logo(f32 x, f32 y, f32 size);
 void clip_push(RectF r);
 void clip_pop(void);

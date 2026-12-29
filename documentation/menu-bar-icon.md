@@ -1,8 +1,9 @@
 # The menu bar icon
 
-On macOS, while Rev runs, an icon sits at the right of the system's menu bar. Beside it is the
-number of items in the inbox, the same the Inbox tab and the Dock icon show. It is there to see
-that number, and to reach the inbox, without bringing Rev to the front.
+On macOS, while Rev runs, an icon sits at the right of the system's menu bar: the mark of Rev's
+logo, two lines that join into one, in the one color the menu bar gives its icons. Beside it is
+the number of items in the inbox, the same the Inbox tab and the Dock icon show. It is there to
+see that number, and to reach the inbox, without bringing Rev to the front.
 
 ## Using it
 
@@ -37,5 +38,6 @@ Before Rev is connected to GitHub the menu holds only Open Rev and Quit Rev, and
   open in Rev: Rev says to close it first.
 - The rows carry no keys.
 - The icon and its menu are drawn by the system, and a hidden window, as the tests use, has
-  none: no check of `make test` covers them, and they were not looked at in a picture. A unit
-  test covers which rows there are and what each says.
+  none: no check of `make test` covers them, and they were not looked at in a picture. Unit
+  tests cover which rows there are and what each says, and the shape of the icon Rev hands to
+  the system.

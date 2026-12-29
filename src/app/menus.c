@@ -187,7 +187,11 @@ void menus_status_update(void) {
     }
     if (now == shown) return;
     shown = now;
-    window_set_status_item(g.window, title, rows, n);
+    // Twice the points the menu bar draws it at, for a sharp icon on a dense screen.
+    enum { ICON = 36 };
+    u8 icon[ICON * ICON * 4];
+    logo_glyph(ICON, icon);
+    window_set_status_item(g.window, icon, ICON, title, rows, n);
 }
 
 // A row of that item was chosen. False for an action that is not one of its own.

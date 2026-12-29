@@ -41,7 +41,8 @@ float cocoa_titlebar_height(void *nswindow, float *buttons_end);
 void cocoa_set_badge(u32 count);
 // The item in the system's menu bar, as window_set_status_item says; nswindow is the window a
 // row brings to the front.
-void cocoa_set_status_item(void *nswindow, const char *title, const StatusRow *rows, u32 count);
+void cocoa_set_status_item(void *nswindow, const u8 *icon, int icon_size, const char *title,
+                           const StatusRow *rows, u32 count);
 #endif
 
 #endif

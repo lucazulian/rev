@@ -561,14 +561,15 @@ void window_set_badge(Window *w, u32 count) {
 #endif
 }
 
-void window_set_status_item(Window *w, const char *title, const StatusRow *rows, u32 count) {
+void window_set_status_item(Window *w, const u8 *icon, int icon_size, const char *title,
+                            const StatusRow *rows, u32 count) {
     if (is_hidden(w)) return;
 #ifdef __APPLE__
     void *ns = SDL_GetPointerProperty(SDL_GetWindowProperties(w->sdl),
                                       SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
-    if (ns) cocoa_set_status_item(ns, title, rows, count);
+    if (ns) cocoa_set_status_item(ns, icon, icon_size, title, rows, count);
 #else
-    UNUSED(title), UNUSED(rows), UNUSED(count);
+    UNUSED(icon), UNUSED(icon_size), UNUSED(title), UNUSED(rows), UNUSED(count);
 #endif
 }
 

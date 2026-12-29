@@ -349,16 +349,17 @@ void draw_icon(Icon icon, f32 x, f32 y, f32 size, Color c) {
 #define LOGO_STROKE                                                                                \
     "<g fill=\"none\" stroke=\"#fff\" stroke-width=\"16\" stroke-linecap=\"round\" "               \
     "stroke-linejoin=\"round\">"
+#define LOGO_FORK                                                                                  \
+    "<path d=\"M60 84C108 84 108 128 152 128\"/><path d=\"M60 172C108 172 108 128 152 128\"/>"
+#define LOGO_STEM "<path d=\"M152 128H196\"/>"
 static const struct {
     const char *svg;
     u8 r, g, b;
 } k_logo[] = {
     {LOGO_HEAD "<rect width=\"256\" height=\"256\" rx=\"56\" fill=\"#171A20\"/></svg>", 0x17, 0x1a,
      0x20},
-    {LOGO_HEAD LOGO_STROKE "<path d=\"M60 84C108 84 108 128 152 128\"/>"
-                           "<path d=\"M60 172C108 172 108 128 152 128\"/></g></svg>",
-     0xe8, 0xeb, 0xf0},
-    {LOGO_HEAD LOGO_STROKE "<path d=\"M152 128H196\"/></g></svg>", 0x5a, 0xa9, 0xff},
+    {LOGO_HEAD LOGO_STROKE LOGO_FORK "</g></svg>", 0xe8, 0xeb, 0xf0},
+    {LOGO_HEAD LOGO_STROKE LOGO_STEM "</g></svg>", 0x5a, 0xa9, 0xff},
 };
 
 void logo_render(int size, u8 *rgba, bool premultiplied) {
@@ -386,6 +387,23 @@ void logo_render(int size, u8 *rgba, bool premultiplied) {
     }
     free(cov);
     free(acc);
+}
+
+// The strokes of the logo alone, filling the square: black, with their coverage as alpha. What a
+// menu bar wants of an icon: a shape it colors itself.
+void logo_glyph(int size, u8 *rgba) {
+    static const char svg[] =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"44 44 168 168\">" LOGO_STROKE
+            LOGO_FORK LOGO_STEM "</g></svg>";
+    usize n = (usize)size * (usize)size;
+    u8 *cov = malloc(n);
+    ASSERT(cov);
+    svg_render(str_from_cstr(svg), size, cov);
+    for (usize i = 0; i < n; i++) {
+        rgba[i * 4] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = 0;
+        rgba[i * 4 + 3] = cov[i];
+    }
+    free(cov);
 }
 
 // The logo as an application icon: macOS draws icons edge to edge, and its own leave a margin

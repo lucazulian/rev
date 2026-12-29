@@ -407,7 +407,8 @@ build but not used by the interface.
 and the image in `README.md`. Take them again when a change alters what they show.
 
 **The logo.** `assets/logo.svg` is the source; its three layers are also written in
-`logo_render` (`ui.c`), because the rasterizer draws one color at a time. Change both. `logo_icon` adds the
+`logo_render` (`ui.c`), because the rasterizer draws one color at a time. Change both.
+`logo_glyph` draws the same strokes alone, for the system's menu bar. `logo_icon` adds the
 margin and shadow of an application icon (the Dock, `make app`).
 
 **A command of `rev agent`.** In `agent_main` (`cli.c`), a line in `agent_help`, the table in

@@ -128,8 +128,11 @@ typedef struct StatusRow {
 } StatusRow;
 // The application's item in the system's menu bar, for as long as it runs: on macOS an icon at
 // the right of the menu bar with `title` beside it (a count; "" for none) and these rows under
-// it. With no rows the item is taken away. Elsewhere, and for a hidden window, nothing.
-void window_set_status_item(Window *window, const char *title, const StatusRow *rows, u32 count);
+// it. The icon is a square of RGBA pixels, top row first, `icon_size` on a side; only its alpha
+// is used, since the menu bar colors it. With no rows the item is taken away. Elsewhere, and
+// for a hidden window, nothing.
+void window_set_status_item(Window *window, const u8 *icon, int icon_size, const char *title,
+                            const StatusRow *rows, u32 count);
 void window_show(Window *window);
 // Whether the window fills the screen, and making it do so or not (on macOS, in a Space of its
 // own, as the green button does).

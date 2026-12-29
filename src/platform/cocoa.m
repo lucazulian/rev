@@ -446,7 +446,34 @@ void cocoa_set_badge(u32 count) {
 static NSStatusItem *g_status;
 static RevStatusTarget *g_status_target;
 
-void cocoa_set_status_item(void *nswindow, const char *title, const StatusRow *rows, u32 count) {
+// The icon of the menu bar from RGBA pixels: a template, which the menu bar colors for a light
+// or a dark bar, as high as the icons beside it.
+static NSImage *status_icon(const u8 *rgba, int size) {
+    const CGFloat points = 18;
+    NSBitmapImageRep *rep =
+        [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+                                                pixelsWide:size
+                                                pixelsHigh:size
+                                             bitsPerSample:8
+                                           samplesPerPixel:4
+                                                  hasAlpha:YES
+                                                  isPlanar:NO
+                                            colorSpaceName:NSDeviceRGBColorSpace
+                                              bitmapFormat:NSBitmapFormatAlphaNonpremultiplied
+                                               bytesPerRow:size * 4
+                                              bitsPerPixel:32];
+    if (!rep) return nil;
+    memcpy(rep.bitmapData, rgba, (size_t)size * (size_t)size * 4);
+    rep.size = NSMakeSize(points, points);
+    NSImage *image = [[NSImage alloc] initWithSize:rep.size];
+    [image addRepresentation:rep];
+    image.template = YES;
+    image.accessibilityDescription = @"Rev";
+    return image;
+}
+
+void cocoa_set_status_item(void *nswindow, const u8 *icon, int icon_size, const char *title,
+                           const StatusRow *rows, u32 count) {
     @autoreleasepool {
         if (!count) {
             if (g_status) [[NSStatusBar systemStatusBar] removeStatusItem:g_status];
@@ -458,11 +485,7 @@ void cocoa_set_status_item(void *nswindow, const char *title, const StatusRow *r
         if (!g_status) {
             g_status =
                 [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-            // A template image: the menu bar colors it for a light or a dark bar.
-            NSImage *icon = [NSImage imageWithSystemSymbolName:@"tray"
-                                      accessibilityDescription:@"Rev"];
-            icon.template = YES;
-            g_status.button.image = icon;
+            g_status.button.image = status_icon(icon, icon_size);
             g_status.button.imagePosition = NSImageLeft;
         }
         NSString *text = title ? @(title) : nil;

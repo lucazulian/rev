@@ -4100,6 +4100,22 @@ TEST(gh_signed_images_are_read_from_the_rendered_html) {
 
 // The item in the system's menu bar: the count of the inbox, a row for each of its first
 // items in the inbox's order, and nothing at all when the setting is off.
+// The icon of the menu bar is the logo's strokes and nothing around them.
+TEST(logo_glyph_is_the_strokes_alone) {
+    enum { N = 36 };
+    u8 px[N * N * 4];
+    logo_glyph(N, px);
+#define ALPHA(x, y) px[((y) * N + (x)) * 4 + 3]
+    CHECK(ALPHA(28, 18) > 200); // the stem
+    CHECK(ALPHA(4, 8) > 100);   // where the upper branch starts
+    CHECK(ALPHA(4, 27) > 100);  // and the lower one
+    CHECK_EQ(ALPHA(0, 0), 0);   // no tile behind them
+    CHECK_EQ(ALPHA(N - 1, N - 1), 0);
+    CHECK_EQ(ALPHA(4, 18), 0); // nor anything between the branches
+    for (int i = 0; i < N * N; i++) CHECK_EQ(px[i * 4] + px[i * 4 + 1] + px[i * 4 + 2], 0);
+#undef ALPHA
+}
+
 TEST(menus_status_rows_say_what_the_inbox_holds) {
     app_begin();
     Settings was = g.settings;
