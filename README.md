@@ -69,9 +69,10 @@ with the scopes `repo` and `read:org`.
   first group that matches wins), a preview pane (`S`), Done (`Shift D`, also marks the
   notification done on GitHub; new activity brings the item back), Later (`Shift L`), new
   comments marked and walked with `N`/`P`, "New changes" since the last Done.
-- **Pull requests and issues**: Discussion / Changes / Commits (`D` / `C` / `O`), merge status
-  card (checks, reviews, unresolved threads), merge with the method chosen then (`Shift M`),
-  close/reopen, mark ready. A bot's `<details>` sections start closed, as on GitHub.
+- **Pull requests and issues**: Discussion / Changes / Commits / Checks (`D` / `C` / `O` /
+  `X`), merge status card (checks, reviews, unresolved threads), merge with the method chosen
+  then (`Shift M`), close/reopen, mark ready. The checks are asked for again by themselves
+  while one runs, and the log of a GitHub Actions job that ended is read in Rev. A bot's `<details>` sections start closed, as on GitHub.
   Reactions under the description, comments, reviews and comments on lines: the face adds one,
   a click on a count gives it or takes yours back, sent through the outbox.
 - **Changes**: the repository is cloned in the background; every hunk can be marked reviewed

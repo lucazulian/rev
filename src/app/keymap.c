@@ -63,6 +63,7 @@ static const struct {
     {"pull", "d", "discussion"},
     {"pull", "c", "changes"},
     {"pull", "o", "commits"},
+    {"pull", "x", "checks"},
     {"pull", "n", "next-activity"},
     {"pull", "p", "previous-activity"},
     {"pull", "r", "write-comment"},

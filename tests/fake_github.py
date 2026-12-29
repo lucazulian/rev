@@ -17,8 +17,14 @@ thread, and the branch of #7 is behind its base.
 With FAKE_OUTBOX=1, three requests go wrong as a network or GitHub can: the title "First title"
 is answered 502 the first time, without being taken; the comment "Lost answer" is taken and
 answered 502; the comment "Slow answer" is answered after a second.
+
+With FAKE_MERGED=1, #7 is merged by someone else when the notifications are asked for the
+second time, and no notification says so: only the states asked over GraphQL do.
+
+With FAKE_CHECKS=1, the check "lint" of #7, which runs, has passed eight seconds after the checks
+were first asked for.
 """
-import json, os, struct, subprocess, sys, time, zlib
+import json, os, re, struct, subprocess, sys, time, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
@@ -68,10 +74,27 @@ REPO_LABELS = ["bug", "documentation", "enhancement", "good first issue"]
 ASSIGNABLE = [ME, "grace", "linus"]
 EDIT = bool(os.environ.get("FAKE_EDIT"))
 OUTBOX = bool(os.environ.get("FAKE_OUTBOX"))
+MERGED = bool(os.environ.get("FAKE_MERGED"))
+CHECKS = bool(os.environ.get("FAKE_CHECKS"))
+# What GitHub keeps of the job "test (linux)": a time before each line, the markers of groups
+# and of an error, and colours.
+JOB_LOG = "".join("2026-01-31T12:00:%02d.1234567Z %s\n" % (i, line) for i, line in enumerate([
+    "##[group]Run make test",
+    "make test",
+    "##[endgroup]",
+    "cc -o gear_test gear_test.c",
+    "\x1b[32mok\x1b[0m   gear_ratio",
+    "FAIL gear_sign: expected 3, got -3",
+    "##[error]Process completed with exit code 2.",
+]))
+# When each notification last moved: it does not move again by itself.
+NOTIFIED = {"101": iso(H), "102": iso(5 * H)}
 
 state = {
     "next_id": 9000,
     "notifications": {"101": True, "102": True},
+    "polls": 0,
+    "checks_first_asked": 0,
     "refused": False,
     "pull_state": "open", "merged": False, "issue_state": "open",
     "issue_comments": {
@@ -238,6 +261,22 @@ def timeline(n):
     return out
 
 
+def states_answer(query):
+    """The states of the items a query names, each under its alias; null for one not here."""
+    asked = re.findall(r'(i\d+):repository\(owner:"([^"]*)",name:"([^"]*)"\)'
+                       r'\{item:issueOrPullRequest\(number:(\d+)\)', query)
+    out = {}
+    for alias, owner, repo, number in asked:
+        item = None
+        if (owner, repo, number) == ("acme", "widgets", "7"):
+            merged = state["merged"]
+            item = {"pull": "MERGED" if merged else state["pull_state"].upper(), "isDraft": False}
+        elif (owner, repo, number) == ("acme", "widgets", "3"):
+            item = {"issue": state["issue_state"].upper()}
+        out[alias] = {"item": item}
+    return out
+
+
 def log(method, path, body):
     with open(FIX + "/requests.log", "a") as f:
         f.write("%s %s %s\n" % (method, path, json.dumps(body)))
@@ -251,6 +290,14 @@ class Handler(BaseHTTPRequestHandler):
         data = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_text(self, text):
+        data = text.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -295,16 +342,19 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/notifications":
             if page > 1:
                 return self.send(200, [])
+            state["polls"] += 1
+            if MERGED and state["polls"] == 2:
+                state["pull_state"], state["merged"] = "closed", True
             out = []
             if state["notifications"].get("101"):
                 out.append({"id": "101", "reason": "review_requested", "unread": True,
-                            "updated_at": iso(H), "last_read_at": None,
+                            "updated_at": NOTIFIED["101"], "last_read_at": None,
                             "subject": {"title": issue_json(7)["title"], "type": "PullRequest",
                                         "url": "https://api.github.com/repos/acme/widgets/pulls/7"},
                             "repository": {"full_name": "acme/widgets"}})
             if state["notifications"].get("102"):
                 out.append({"id": "102", "reason": "mention", "unread": True,
-                            "updated_at": iso(5 * H), "last_read_at": None,
+                            "updated_at": NOTIFIED["102"], "last_read_at": None,
                             "subject": {"title": issue_json(3)["title"], "type": "Issue",
                                         "url": "https://api.github.com/repos/acme/widgets/issues/3"},
                             "repository": {"full_name": "acme/widgets"}})
@@ -358,10 +408,26 @@ class Handler(BaseHTTPRequestHandler):
                         "message": git("log", "-1", "--format=%B", s),
                         "author": {"name": "Ada Lovelace", "date": iso(22 * H)}}} for s in COMMITS])
             if rest[0] == "commits" and rest[-1] == "check-runs":
+                log("GET", p, {})
+                state["checks_first_asked"] = state["checks_first_asked"] or time.time()
+                actions = {"slug": "github-actions"}
+                lint = {"id": 3, "name": "lint", "status": "in_progress", "conclusion": None,
+                        "started_at": iso(90), "completed_at": None, "app": {"slug": "linter"},
+                        "html_url": "https://example.com/3"}
+                if CHECKS and time.time() - state["checks_first_asked"] >= 8:
+                    lint.update(status="completed", conclusion="success", completed_at=iso(0))
                 return self.send(200, {"total_count": 3, "check_runs": [
-                    {"name": "build", "status": "completed", "conclusion": "success", "html_url": "https://example.com/1"},
-                    {"name": "test (linux)", "status": "completed", "conclusion": "failure", "html_url": "https://example.com/2"},
-                    {"name": "lint", "status": "in_progress", "conclusion": None, "html_url": "https://example.com/3"}]})
+                    {"id": 1, "name": "build", "status": "completed", "conclusion": "success",
+                     "started_at": iso(600), "completed_at": iso(535), "app": actions,
+                     "html_url": "https://example.com/1"},
+                    {"id": 2, "name": "test (linux)", "status": "completed",
+                     "conclusion": "failure", "started_at": iso(600), "completed_at": iso(420),
+                     "app": actions, "html_url": "https://example.com/2"},
+                    lint]})
+            if rest[:2] == ["actions", "jobs"] and rest[-1] == "logs":
+                log("GET", p, {})
+                if rest[2] == "2":
+                    return self.send_text(JOB_LOG)
         self.send(404, {"message": "Not Found"})
 
     def change(self, method):
@@ -378,6 +444,8 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/graphql":
             query = b.get("query", "")
             vs = b.get("variables") or {}
+            if "isDraft" in query:
+                return self.send(200, {"data": states_answer(query)})
             if "reactionGroups" in query:
                 return self.send(200, reactions_answer(int(vs.get("n", 0))))
             if "addReaction(" in query or "removeReaction(" in query:

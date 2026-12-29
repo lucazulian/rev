@@ -89,10 +89,12 @@ typedef enum Icon {
     IC_AGENTS, // one agent over several
     IC_BOLT,   // quicker answers
     IC_COPY,
-    IC_SEND,  // an arrow pointing up
-    IC_STOP,  // a square
-    IC_TEAM,  // two people: a team asked to review
-    IC_SMILE, // a face: add a reaction
+    IC_SEND,    // an arrow pointing up
+    IC_STOP,    // a square
+    IC_TEAM,    // two people: a team asked to review
+    IC_SMILE,   // a face: add a reaction
+    IC_MOON,    // a crescent: put a row of the inbox away for later
+    IC_ARCHIVE, // a box with its lid: mark a row of the inbox Done
     IC_COUNT
 } Icon;
 
@@ -183,8 +185,20 @@ typedef struct Thread {
 enum { CK_PENDING, CK_PASSED, CK_FAILED, CK_SKIPPED };
 typedef struct Check {
     Str name, url;
+    u64 id;                 // also the job's, when has_log
+    i64 started, completed; // seconds since 1970; 0: not yet
     u8 state;
+    bool has_log; // a job of GitHub Actions: its log can be asked for once it has ended
 } Check;
+
+// The checks of one commit, asked for by themselves while its pull request is on screen. Lives
+// in its own arena and is replaced whole.
+typedef struct CheckSet {
+    Arena *arena;
+    Str head; // the commit they are of
+    Check *checks;
+    u32 count;
+} CheckSet;
 
 typedef struct Reviewer {
     Str login;
@@ -257,6 +271,11 @@ typedef struct Item {
     bool loading;
     char error[200];
     u64 generation; // changes when d does
+    // The checks asked for after d was fetched (sync_checks); NULL: those of d are the last.
+    CheckSet *checks;
+    bool checks_loading;
+    i64 checks_asked;       // when they were last asked for by themselves
+    char checks_error[160]; // why the last asking failed; empty when it did not
     // the inbox
     bool in_inbox, later, unread;
     char thread_id[32]; // the notification's
@@ -301,6 +320,7 @@ typedef struct Settings {
     bool notifications;
     bool download_agents; // Claude Agent may be downloaded when it is not in the PATH
     bool status_bar;      // the bar at the bottom, with the meters
+    bool menu_bar_icon;   // the item in the system's menu bar (macOS)
     struct {
         bool metrics;     // latencies, counts and gauges, in memory for the session
         bool diagnostics; // the event log, and crash and hang reports in the data folder
@@ -554,9 +574,9 @@ void local_agent_disconnect(const char *top);
 
 typedef enum PageKind { PG_INBOX, PG_ITEM, PG_REPO, PG_LOCAL, PG_SETTINGS, PG_CONFIG } PageKind;
 
-enum { SEC_DISCUSSION, SEC_CHANGES, SEC_COMMITS };           // an item
-enum { RS_HOME, RS_FILES, RS_COMMITS, RS_PULLS, RS_ISSUES }; // a repository
-enum { LS_REVIEW, LS_FILES, LS_COMMITS, LS_DISCUSSION };     // a local repository
+enum { SEC_DISCUSSION, SEC_CHANGES, SEC_COMMITS, SEC_CHECKS }; // an item
+enum { RS_HOME, RS_FILES, RS_COMMITS, RS_PULLS, RS_ISSUES };   // a repository
+enum { LS_REVIEW, LS_FILES, LS_COMMITS, LS_DISCUSSION };       // a local repository
 enum { SET_GENERAL, SET_INBOX, SET_NOTIFICATIONS, SET_STORAGE, SET_ABOUT };
 // What a PG_CONFIG page shows: the person's two files, and the defaults, which are not files.
 enum { CFG_SETTINGS, CFG_KEYMAP, CFG_DEFAULT_SETTINGS, CFG_DEFAULT_KEYMAP };
@@ -691,6 +711,9 @@ typedef struct Page {
     TextEdit comment; // the reply box of a discussion
     u64 reply_thread;
     TextEdit reply;
+    // Checks: the one chosen (0: the first), and where the list and its log are scrolled to
+    u64 check;
+    f32 check_scroll, log_scroll, log_scroll_x;
     char goto_path[512]; // a file and line the Changes are to open at
     u32 goto_line;
     bool fetch_tried;
@@ -971,7 +994,9 @@ f32 px(f32 points); // points to framebuffer pixels
 FontMetrics fm(int font);
 f32 text_w(int font, Str s);
 Str text_fit(int font, Str s, f32 room);
-f32 draw_text(int font, Str s, f32 x, f32 y, Color c); // y: top of the line box
+Str text_fit_bold(int font, Str s, f32 room);
+Str text_fit_style(int font, Str s, f32 room, u32 style); // FONT_REGULAR, FONT_BOLD
+f32 draw_text(int font, Str s, f32 x, f32 y, Color c);    // y: top of the line box
 f32 draw_text_bold(int font, Str s, f32 x, f32 y, Color c);
 f32 draw_text_style(int font, Str s, f32 x, f32 y, Color c, u32 style);
 void draw_rect(RectF r, Color c);
@@ -1016,7 +1041,8 @@ f32 ui_hint(f32 x, f32 y, u32 key, u32 mods);
 f32 ui_hint_w(u32 key, u32 mods);
 // A button: its width fits the label. Triggered by a click or by its key.
 bool ui_button(f32 *x, f32 y, const char *label, u32 key, u32 mods, int style);
-enum { BTN_PLAIN, BTN_PRIMARY, BTN_DANGER, BTN_GHOST, BTN_GREEN };
+// BTN_ACTIVE: a button that is on, as the one of a panel that is open.
+enum { BTN_PLAIN, BTN_PRIMARY, BTN_DANGER, BTN_GHOST, BTN_GREEN, BTN_ACTIVE };
 f32 ui_button_w(const char *label, u32 key, u32 mods);
 f32 ui_button_h(void);
 // A tab of a row of them ("Discussion  Changes  Commits").
@@ -1137,12 +1163,28 @@ bool gh_fetch_item(Arena *arena, const char *owner, const char *repo, u32 number
                    Str *doc, Str *error);
 // Reads such a document. NULL when it is not one.
 ItemData *gh_parse_item(Str doc, ItemKind *kind, i64 done_at, const char *login);
+// An item whose state is asked of GitHub with others, in one request.
+typedef struct StateRef {
+    char owner[64], repo[104];
+    u32 number;
+    ItemState state; // as GitHub says it now, when known
+    bool known;
+} StateRef;
+#define STATE_REFS_MAX 100
+// The body of the GraphQL request that asks the states of these items, at most STATE_REFS_MAX.
+// One whose owner or repository is not a name GitHub gives is left out of it.
+Str gh_states_request(Arena *arena, const StateRef *refs, u32 count);
+// Reads the answer into the same items: state and known, for each one GitHub told of.
+void gh_states_parse(Arena *arena, Str answer, StateRef *refs, u32 count);
 // A reaction by GitHub's names: "THUMBS_UP" in GraphQL, "+1" in REST. -1 for another.
 i32 react_from_name(Str name);
 const char *react_name(u32 kind);  // "THUMBS_UP"
 const char *react_emoji(u32 kind); // as UTF-8
 const char *react_words(u32 kind); // "thumbs up"
 void item_data_free(ItemData *d);
+// Reads the pages of a commit's checks, as gh_pages gives them. NULL when they are not that.
+CheckSet *gh_parse_checks(Str pages, Str head);
+void check_set_free(CheckSet *set);
 // "https://github.com/o/r/pull/12", "o/r#12", "o/r": what the launcher is given.
 bool gh_parse_ref(Str text, char *owner, usize ocap, char *repo, usize rcap, u32 *number,
                   bool *is_issue, bool *typed);
@@ -1158,6 +1200,8 @@ void sync_tick(void);            // called on the timer: polls, sends the outbox
 void sync_now(void);             // Refresh
 void sync_item(Item *it);        // fetches an item again, in the background
 void sync_item_cached(Item *it); // reads it from the disk, when it is there
+// Asks only the checks of a pull request's head again, in the background.
+void sync_checks(Item *it);
 void sync_ensure_clone(const char *owner, const char *repo, bool force);
 bool sync_cloning(const char *owner, const char *repo);
 void sync_fetch_pull(const char *owner, const char *repo, u32 number, const char *base_ref);
@@ -1186,6 +1230,20 @@ void item_done(Item *it);
 void item_later(Item *it);
 void item_add_to_inbox(Item *it);
 u32 inbox_count(void);
+// The first items of the inbox in its order, without those put away for later, into out (at
+// most cap). Returns how many there are in all: what inbox_count says.
+u32 inbox_first(const Item **out, u32 cap);
+// One reason a row of the inbox gives for being there: a label on its second line.
+typedef struct RowChip {
+    Icon icon;
+    Color color;
+    const char *name;   // a literal, or in g.frame
+    const char *tip;    // the same
+    bool dot;           // commits came after the person's review
+    bool opens_changes; // a click opens "New changes"
+} RowChip;
+enum { ROW_CHIPS_MAX = 5 };
+u32 inbox_chips(const Item *it, RowChip out[ROW_CHIPS_MAX]);
 
 // --- views
 // ---------------------------------------------------------------------------------------------
@@ -1202,6 +1260,17 @@ void connect_view(RectF r);
 void discussion_view(Item *it, RectF r, f32 *scroll, f32 *content_h, TextEdit *comment, Page *p,
                      bool keys);
 void item_icon(const Item *it, Icon *icon, Color *color);
+
+// checks.c
+// The checks to show for an item: the last ones asked for.
+const Check *item_checks(const Item *it, u32 *count);
+bool item_checks_pending(const Item *it);
+// When the checks of a pull request on screen are to be asked for again, in seconds since
+// 1970: soon while one runs, now and then otherwise. 0: never, there is nothing to ask.
+i64 item_checks_due(const Item *it);
+void checks_section(Page *p, Item *it, RectF r);
+// Shows the Checks of an item with one of them chosen: in the page given, or in a new tab.
+void checks_open(Item *it, Page *p, u64 check);
 
 // A thread of comments as it is drawn, wherever it comes from.
 typedef struct TComment {
@@ -1467,7 +1536,12 @@ void apply_theme(void);   // main.c
 // menus.c
 void menus_install(void);
 void menus_action(const char *action); // an item of the menu bar was chosen
-void app_key(u32 key, u32 mods);       // main.c: presses a key as the keyboard would
+// The item in the system's menu bar: the count beside its icon into title, its rows into rows
+// (at most cap, their texts in the frame's arena). Returns how many rows; 0 when it is off.
+#define STATUS_ROWS_MAX 16
+u32 menus_status_rows(StatusRow *rows, u32 cap, const char **title);
+void menus_status_update(void);  // shows it as it is now; called on the timer
+void app_key(u32 key, u32 mods); // main.c: presses a key as the keyboard would
 
 // cli.c
 int cli_main(int argc, char **argv, bool *run_app);

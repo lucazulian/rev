@@ -133,8 +133,95 @@ void menus_install(void) {
     window_set_menus(g.window, items, (u32)ARRAY_LEN(items), menus_enabled, NULL);
 }
 
+// --- the item in the system's menu bar
+// --------------------------------------------------------------------------
+
+#define STATUS_ITEMS 8
+
+// A title cut at a character, for a row of a menu.
+static Str row_title(Str title) {
+    usize max = 60;
+    if (title.len <= max) return title;
+    usize n = max;
+    while (n > 0 && (title.ptr[n] & 0xc0) == 0x80) n--;
+    return str_concat(g.frame, str_sub(title, 0, n), S("\xe2\x80\xa6"));
+}
+
+u32 menus_status_rows(StatusRow *rows, u32 cap, const char **title) {
+    *title = "";
+    if (!g.settings.menu_bar_icon || cap < STATUS_ROWS_MAX) return 0;
+    u32 n = 0;
+    rows[n++] = (StatusRow){"Open " REV_NAME, "status-open", true};
+    if (g.connected) {
+        rows[n++] = (StatusRow){"Refresh", "status-refresh", false};
+        rows[n++] = (StatusRow){0};
+        const Item *first[STATUS_ITEMS];
+        u32 count = inbox_first(first, STATUS_ITEMS);
+        if (count) *title = fmt("%u", count);
+        for (u32 i = 0; i < count && i < STATUS_ITEMS; i++) {
+            const Item *it = first[i];
+            Str name = row_title(it->d ? it->d->title : CS(it->title));
+            rows[n++] =
+                (StatusRow){fmt("%.*s \xe2\x80\x94 %s #%u", STR_ARG(name), it->repo, it->number),
+                            fmt("status-item %s/%s#%u", it->owner, it->repo, it->number), true};
+        }
+        if (!count) rows[n++] = (StatusRow){"The inbox is empty", NULL, false};
+        if (count > STATUS_ITEMS)
+            rows[n++] = (StatusRow){fmt("and %u more", count - STATUS_ITEMS), NULL, false};
+    }
+    rows[n++] = (StatusRow){0};
+    rows[n++] = (StatusRow){"Quit " REV_NAME, "quit", false};
+    return n;
+}
+
+void menus_status_update(void) {
+    // The system's menu is made again only when what it shows changed.
+    static u64 shown;
+    StatusRow rows[STATUS_ROWS_MAX];
+    const char *title;
+    u32 n = menus_status_rows(rows, STATUS_ROWS_MAX, &title);
+    u64 now = str_hash(CS(title)) + n;
+    for (u32 i = 0; i < n; i++) {
+        now = now * 31 + str_hash(CS(rows[i].label ? rows[i].label : "-"));
+        now = now * 31 + str_hash(CS(rows[i].action ? rows[i].action : "-"));
+    }
+    if (now == shown) return;
+    shown = now;
+    window_set_status_item(g.window, title, rows, n);
+}
+
+// A row of that item was chosen. False for an action that is not one of its own.
+static bool status_action(const char *action) {
+    if (is(action, "status-open")) return true; // the window came to the front: that is all
+    if (is(action, "status-refresh")) {
+        sync_now();
+        return true;
+    }
+    Str a = CS(action), prefix = S("status-item ");
+    if (!str_starts_with(a, prefix)) return false;
+    char owner[64], repo[104];
+    u32 number = 0;
+    bool is_issue, typed;
+    if (!gh_parse_ref(str_sub(a, prefix.len, a.len), owner, sizeof owner, repo, sizeof repo,
+                      &number, &is_issue, &typed))
+        return true;
+    const Item *it = number ? item_find(owner, repo, number) : NULL;
+    if (!it || !g.connected) return true;
+    if (g.overlay) {
+        // A dialog or a menu is open, perhaps with text in it: it is not closed from outside.
+        ui_toast("Close what is open first");
+        return true;
+    }
+    nav_item(it->owner, it->repo, it->number, it->kind, SEC_DISCUSSION, true);
+    return true;
+}
+
 // An item was chosen with the pointer. (Its shortcut, when typed, arrives as a key instead.)
 void menus_action(const char *action) {
+    if (status_action(action)) {
+        g.dirty = true;
+        return;
+    }
     if (!menus_enabled(NULL, action)) return;
     if (is(action, "quit")) {
         g.quit = true;

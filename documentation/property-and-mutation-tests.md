@@ -156,6 +156,8 @@ The application's own logic (`tests/test_app.c`):
 | HTML in comments | any mix of `<details>`, `<summary>`, `<picture>`, emphasis, code and stray brackets is prepared to at most twice its length, and every section found lies inside the text, each split leaving less |
 | Scrolling | whatever the wheel and the pointer do, on content that changes size meanwhile, the offset stays within the content, down or sideways |
 | The launcher's search | any word of a pull request's title finds it |
+| States of the inbox | any answer to the request of the states of several items, of any bytes or of JSON with its keys, is read without harm: a state is one of the four, and an item not told of is left as it was |
+| Checks | any answer to the request of a commit's checks, of any bytes or of JSON with its keys, is read without harm: each check read has a name, an id and one of the four states |
 | Images | a picture of one color made smaller fits the size asked, is never larger than it was, and keeps its color; any address, redirect and login is judged without harm, and a redirect followed is a full address; any answer of GitHub gives a list of at most 200 signed addresses, each with a picture's id |
 | The agent's answers | any text, with pieces of proposal blocks in any order, is scanned without harm: no more proposals than there is room for, numbered from 1, each with a text, a first line before its last; a conversation file of any content is read without harm |
 

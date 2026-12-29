@@ -178,6 +178,7 @@ Everything outside `src/app` is a layer under the application (see "Do not edit"
 | `repo.c` | git, the unified diff parser, `diff_load`, the syntax lexer |
 | `inbox.c` | The inbox and its preview pane |
 | `pull.c` | A pull request or issue: discussion, threads, status card, menus, the review dialog |
+| `checks.c` | The Checks section of a pull request: the checks of its head, when they are asked for again, the log of a job |
 | `diffview.c` | The diff view used by pull requests, commits and local reviews |
 | `files.c` | Files, blame, commits, search, a repository's page, a local repository's page |
 | `keymap.c` | The keys as named actions with their defaults, `keymap.json`, the key shown for an action |
@@ -185,7 +186,7 @@ Everything outside `src/app` is a layer under the application (see "Do not edit"
 | `launcher.c` | The launcher, Go to, the sync panel, the base chooser, the connection page, settings |
 | `agentpanel.c` | The agent's panel beside a pull request or a local review: the conversation with a model or an external agent, the comments it proposes (accepted, discussed, dismissed), an external agent's model and options, the figures of the conversation, the panel's width, what is kept on disk |
 | `statusbar.c` | The status bar at the bottom: the meters of frames, processor and memory, the performance panel, the telemetry panel; what the main loop reports to `src/telemetry` |
-| `menus.c` | The menu bar of macOS: the table of items, which are grey, what choosing one does |
+| `menus.c` | The menu bar of macOS: the table of items, which are grey, what choosing one does; the icon in the system's menu bar, its rows and what choosing one does |
 | `history.c` | The pull requests and issues seen before, read from the cache, and the search of GitHub that finds them for the launcher |
 | `images.c` | Pictures from the network: the images of Markdown and the avatars; downloaded in the pool, kept in `images/` of the data folder, made into textures within a budget |
 | `cli.c` | `rev review`, `rev open`, `rev agent`, the hand-over to a running Rev, Install CLI, the icon as PNG |

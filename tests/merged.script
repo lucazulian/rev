@@ -1,0 +1,11 @@
+# A pull request merged by someone else, of which no notification tells: with FAKE_MERGED=1 it
+# is merged when the notifications are asked for the second time, here by Cmd R.
+wait idle
+wait 1200
+wait idle
+key r cmd
+wait idle
+wait 1500
+wait idle
+shot $OUT/merged.bmp
+quit

@@ -684,6 +684,7 @@ static void tick(void) {
     ipc_poll();
     config_poll();
     window_set_badge(g.window, inbox_count());
+    menus_status_update();
     g.dirty = true;
 }
 

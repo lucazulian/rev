@@ -160,7 +160,26 @@ check "the run ended well" test $? -eq 0
 check "a comment answered with a server error was not sent a second time" sh -c "[ \$(grep -c '\"Lost answer\"' '$OLOG') -eq 1 ]"
 check "it is kept as failed, saying GitHub may have taken it" grep -q '"error": "GitHub may have taken it' "$OFIX/data/outbox.json"
 check "with the account that made it" grep -q '"login": "tester"' "$OFIX/data/outbox.json"
+
+echo "== GitHub: a pull request merged without a notification"
+MFIX=$WORK/merged-fixture
+"$HERE/make_fixture.sh" "$MFIX" >/dev/null || { echo "the fixture could not be made"; exit 1; }
+FAKE_MERGED=1 "$HERE/run.sh" "$MFIX" "$(script merged.script)" </dev/null >"$OUT/merged.log" 2>&1
+check "the run ended well" test $? -eq 0
+check "the states of the inbox's items were asked in one request" grep -q '^POST /graphql .*i0:repository(owner:.*isDraft' "$MFIX/requests.log"
+check "the pull request merged meanwhile was fetched again" grep -q '"merged": *true' "$MFIX/data/cache/acme_widgets_7.json"
+check "and the inbox was drawn" picture merged.bmp
 check "the pull request was drawn with it" picture outbox-lost.bmp
+
+echo "== GitHub: the checks of a pull request, while one runs"
+CFIX=$WORK/checks-fixture
+"$HERE/make_fixture.sh" "$CFIX" >/dev/null || { echo "the fixture could not be made"; exit 1; }
+FAKE_CHECKS=1 "$HERE/run.sh" "$CFIX" "$(script checks.script)" </dev/null >"$OUT/checks.log" 2>&1
+check "the run ended well" test $? -eq 0
+check "the log of the job that failed was asked for" grep -q '^GET /repos/acme/widgets/actions/jobs/2/logs' "$CFIX/requests.log"
+check "and the section was drawn with it" picture checks-log.bmp
+check "the checks were asked again by themselves" sh -c "[ \$(grep -c '^GET /repos/acme/widgets/commits/.*/check-runs' '$CFIX/requests.log') -ge 3 ]"
+check "the pull request was fetched again when the last check ended" sh -c "! grep -q in_progress '$CFIX/data/cache/acme_widgets_7.json'"
 
 echo "== a pull request created from a local review"
 # The branch is on GitHub: origin names github.com, and its remote branch is written by hand.

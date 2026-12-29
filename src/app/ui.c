@@ -118,18 +118,24 @@ f32 text_w(int font, Str s) {
     return fontset_shape(g.fonts[font], clean(s))->width;
 }
 
-Str text_fit(int font, Str s, f32 room) {
+static f32 text_w_style(int font, Str s, u32 style) {
+    if (!s.len) return 0;
+    return fontset_shape_styled(g.fonts[font], clean(s), style)->width;
+}
+
+// Measured in the style it is drawn in: bold text is wider than regular.
+Str text_fit_style(int font, Str s, f32 room, u32 style) {
     s = clean(s);
-    if (text_w(font, s) <= room) return s;
+    if (text_w_style(font, s, style) <= room) return s;
     Str dots = S("\xe2\x80\xa6");
-    room -= text_w(font, dots);
+    room -= text_w_style(font, dots, style);
     if (room <= 0) return S("");
     usize lo = 0, hi = s.len;
     while (lo < hi) {
         usize mid = lo + (hi - lo + 1) / 2;
         usize m = mid;
         while (m > 0 && m < s.len && (s.ptr[m] & 0xc0) == 0x80) m--;
-        if (text_w(font, str_sub(s, 0, m)) <= room)
+        if (text_w_style(font, str_sub(s, 0, m), style) <= room)
             lo = mid;
         else
             hi = mid - 1;
@@ -137,6 +143,14 @@ Str text_fit(int font, Str s, f32 room) {
     while (lo > 0 && lo < s.len && (s.ptr[lo] & 0xc0) == 0x80) lo--;
     while (lo > 0 && s.ptr[lo - 1] == ' ') lo--;
     return str_concat(g.frame, str_sub(s, 0, lo), dots);
+}
+
+Str text_fit(int font, Str s, f32 room) {
+    return text_fit_style(font, s, room, FONT_REGULAR);
+}
+
+Str text_fit_bold(int font, Str s, f32 room) {
+    return text_fit_style(font, s, room, FONT_BOLD);
 }
 
 f32 draw_text_style(int font, Str s, f32 x, f32 y, Color c, u32 style) {
@@ -286,6 +300,8 @@ static const char *const k_icons[IC_COUNT] = {
         SVG(DOT(12, 12, 8.5) FILLED(9, 10, 1.2) FILLED(15, 10, 1.2) P("M8.5 14A4 4 0 0 0 15.5 14")),
     [IC_TEAM] = SVG(DOT(9, 8, 3) DOT(17, 9, 2.5) P("M3 19.5C3 16 5.7 13.5 9 13.5S15 16 15 19.5")
                         P("M16 13.6C18.8 13.6 21 15.6 21 18.5")),
+    [IC_MOON] = SVG(P("M20 14.5A8.5 8.5 0 1 1 9.5 4A6.5 6.5 0 0 0 20 14.5Z")),
+    [IC_ARCHIVE] = SVG(P("M3.5 5H20.5V9H3.5Z") P("M5 9V19.5H19V9") P("M10 13.5H14")),
 };
 
 typedef struct IconSlot {
@@ -703,6 +719,7 @@ bool ui_button(f32 *x, f32 y, const char *label, u32 key, u32 mods, int style) {
     if (style == BTN_GREEN) fill = T.green, text = T.on_accent, border = T.green;
     if (style == BTN_DANGER) text = T.red;
     if (style == BTN_GHOST) fill = (Color){0}, border = (Color){0}, text = T.dim;
+    if (style == BTN_ACTIVE) fill = T.sel, border = T.sel;
     if (hover) {
         if (style == BTN_PRIMARY || style == BTN_GREEN)
             fill = color_alpha(fill, 0.85f);

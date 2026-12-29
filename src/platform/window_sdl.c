@@ -561,6 +561,17 @@ void window_set_badge(Window *w, u32 count) {
 #endif
 }
 
+void window_set_status_item(Window *w, const char *title, const StatusRow *rows, u32 count) {
+    if (is_hidden(w)) return;
+#ifdef __APPLE__
+    void *ns = SDL_GetPointerProperty(SDL_GetWindowProperties(w->sdl),
+                                      SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
+    if (ns) cocoa_set_status_item(ns, title, rows, count);
+#else
+    UNUSED(title), UNUSED(rows), UNUSED(count);
+#endif
+}
+
 void window_open_dialog(Window *w, bool folder, const char *start_dir) {
     if (is_hidden(w)) return;
     if (folder)

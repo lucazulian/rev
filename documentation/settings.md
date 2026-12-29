@@ -72,6 +72,7 @@ The launcher's **Settings page**, or the button of that name in the tab of `sett
 | Appearance | System (follows the system's light or dark mode), Dark, Light |
 | Download Claude Agent | Whether [the agent's panel](agent.md) may download `claude-agent-acp` when it is not in the PATH |
 | Status bar | Whether the bar at the bottom shows, with [its meters](status-bar.md) |
+| Menu bar icon | On macOS, whether [the icon in the system's menu bar](menu-bar-icon.md) shows while Rev runs |
 | GitHub account | The login connected, and Disconnect. See [connecting.md](connecting.md) |
 
 Editor commands:
@@ -163,6 +164,7 @@ a comment on each: copy from it. The same in short:
     },
     "download_agents": true,
     "status_bar": true,
+    "menu_bar_icon": true,
     "telemetry": {
         "metrics": false,
         "diagnostics": false,
@@ -191,6 +193,7 @@ a comment on each: copy from it. The same in short:
 | `ai.max_tokens` | 256 to 128000; default 64000, or 8192 for the others |
 | `download_agents` | Whether Rev may download `claude-agent-acp` when Claude Agent is asked something and the program is not in the PATH nor downloaded before. Nothing is downloaded when the panel only shows. Default `true`. See [agent.md](agent.md) |
 | `status_bar` | The bar at the bottom of the window, with the cloud of the sync and the meters. Without it the cloud floats at the bottom right. Default `true`. See [status-bar.md](status-bar.md) |
+| `menu_bar_icon` | On macOS, the icon in the system's menu bar with the count of the inbox. Default `true`. See [menu-bar-icon.md](menu-bar-icon.md) |
 | `telemetry` | What Rev measures about itself, kept on this computer: `true` for metrics and diagnostics together, or an object. See [status-bar.md](status-bar.md) |
 | `telemetry.metrics` | Latencies, counts and gauges, in memory for the session. Default `false` |
 | `telemetry.diagnostics` | The event log, and crash and hang reports in `diagnostics` of the data folder. Default `false` |

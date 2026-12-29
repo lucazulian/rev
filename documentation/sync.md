@@ -21,7 +21,9 @@ repository) and when it was last fetched. **Refresh** fetches it now; so does Cm
 | --- | --- |
 | Notifications, and your own pull requests and issues | Every 60 seconds, at start, and on Refresh |
 | A pull request or issue in the inbox | When a notification says it changed. When that fetch fails, again at every poll while the notification is there, until it succeeds |
+| The state of what is in the inbox (open, draft, merged, closed) | With the notifications: one request asks it for every item of the inbox that is not merged, and one whose state changed is fetched again |
 | A page you open | When it opens, unless it was fetched in the last moments |
+| The checks of the pull request in the current tab | Every 10 seconds while one runs or waits, every 60 seconds otherwise: one request. When the last one ends, the pull request is fetched again. See [pull-requests.md](pull-requests.md#checks) |
 | A repository's copy | See [repositories.md](repositories.md) |
 
 Everything fetched is kept on disk, so Rev starts with the inbox and the discussions it had,
@@ -111,6 +113,7 @@ you wrote where it was: the comment in its field, the review in its dialog with 
 - When `outbox.json` cannot be saved after GitHub took an entry, the entry is sent a second
   time if Rev is closed before a later save works. See [storage.md](storage.md).
 - Rev does not use webhooks or a server: changes on GitHub are seen at the next poll, up to a
-  minute later.
+  minute later; the checks of the pull request in the current tab, up to ten seconds later
+  while one runs.
 - GitHub's rate limits apply to your token. A very large inbox fetched for the first time can
   reach them; the fetch then resumes at the next poll.

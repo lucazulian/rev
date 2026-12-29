@@ -75,7 +75,7 @@ The names are those of Open Default Keymap. Without a context: `new-tab`,
 | Context | Actions |
 | --- | --- |
 | `inbox` | `toggle-preview`, `open-changes`, `done`, `later`, `item-menu`, `filter-by-repository` |
-| `pull` | `discussion`, `changes`, `commits`, `next-activity`, `previous-activity`, `write-comment`, `done`, `later`, `merge`, `reply-to-thread`, `resolve-thread`, `item-menu` |
+| `pull` | `discussion`, `changes`, `commits`, `checks`, `next-activity`, `previous-activity`, `write-comment`, `done`, `later`, `merge`, `reply-to-thread`, `resolve-thread`, `item-menu` |
 | `diff` | `show-unreviewed`, `show-reviewed`, `show-all`, `toggle-unchanged-lines`, `toggle-reviewed`, `comment-on-line`, `resolve-thread`, `edit-or-suggest`, `explain-with-agent`, `ask-agent`, `next-thread`, `previous-thread`, `review` |
 | `files` | `toggle-blame`, `file-history` |
 | `field` | `send`, `preview-markdown`, `save` |

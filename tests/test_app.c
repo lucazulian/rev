@@ -112,6 +112,7 @@ static void gen_settings(Prop *p, Settings *s) {
     s->own_issues = prop_bool(p);
     s->download_agents = prop_bool(p);
     s->status_bar = prop_bool(p);
+    s->menu_bar_icon = prop_bool(p);
     s->telemetry.metrics = prop_bool(p);
     s->telemetry.diagnostics = prop_bool(p);
     s->telemetry.status_bar = prop_bool(p);
@@ -150,6 +151,7 @@ static void check_settings_equal(Prop *p, const Settings *a, const Settings *b) 
     PROP_CHECK_EQ(a->own_issues, b->own_issues);
     PROP_CHECK_EQ(a->download_agents, b->download_agents);
     PROP_CHECK_EQ(a->status_bar, b->status_bar);
+    PROP_CHECK_EQ(a->menu_bar_icon, b->menu_bar_icon);
     PROP_CHECK_EQ(a->telemetry.metrics, b->telemetry.metrics);
     PROP_CHECK_EQ(a->telemetry.diagnostics, b->telemetry.diagnostics);
     PROP_CHECK_EQ(a->telemetry.status_bar, b->telemetry.status_bar);
@@ -489,6 +491,7 @@ TEST(keymap_every_page_has_its_contexts) {
         {PG_ITEM, SEC_DISCUSSION, "shift-m", "y", "z"},
         {PG_ITEM, SEC_CHANGES, "shift-m", "r", "z"},
         {PG_ITEM, SEC_COMMITS, "shift-m", "r", "z"},
+        {PG_ITEM, SEC_CHECKS, "shift-m", "r", "z"},
         {PG_REPO, RS_HOME, "x", "y", "z"},
         {PG_REPO, RS_FILES, "x", "y", "b"},
         {PG_REPO, RS_COMMITS, "x", "y", "z"},
@@ -1110,6 +1113,54 @@ TEST(inbox_group_each_ping_is_told_apart) {
     snprintf(plain.reason, sizeof plain.reason, "subscribed");
     plain.unread = true;
     CHECK(!item_is_new_ping(&plain));
+}
+
+// The labels of a row say each reason once, in the order they are drawn.
+TEST(inbox_chips_say_why_a_row_is_there) {
+    app_begin();
+    RowChip c[ROW_CHIPS_MAX];
+    Item pull = item_of("acme", "widgets", IT_PULL);
+    snprintf(pull.reason, sizeof pull.reason, "subscribed");
+    CHECK_EQ(inbox_chips(&pull, c), 0);
+
+    // Before the pull request is read, the notification's reason is all there is.
+    snprintf(pull.reason, sizeof pull.reason, "mention");
+    CHECK_EQ(inbox_chips(&pull, c), 1);
+    CHECK_EQ(c[0].icon, IC_MENTION);
+
+    ItemData d = {.mentions_me = true, .review_requested = true, .new_count = 2, .new_commits = 1};
+    pull.d = &d;
+    pull.later = true;
+    CHECK_EQ(inbox_chips(&pull, c), 5);
+    CHECK_EQ(c[0].icon, IC_MENTION);
+    CHECK_EQ(c[1].icon, IC_EYE);
+    CHECK_EQ(c[2].icon, IC_COMMENT);
+    CHECK(strcmp(c[2].name, "2 new") == 0);
+    CHECK_EQ(c[3].icon, IC_DIFF);
+    CHECK(c[3].opens_changes && !c[2].opens_changes);
+    CHECK_EQ(c[4].icon, IC_CLOCK);
+
+    // A review the person gave, with commits after it.
+    snprintf(pull.reason, sizeof pull.reason, "subscribed");
+    pull.later = false;
+    d = (ItemData){.my_review = RV_APPROVED + 1, .commits_since_review = 2};
+    CHECK_EQ(inbox_chips(&pull, c), 1);
+    CHECK_EQ(c[0].icon, IC_CHECK);
+    CHECK(c[0].dot);
+    CHECK(strstr(c[0].tip, "2 commits since") != NULL);
+    d = (ItemData){.my_review = RV_CHANGES + 1};
+    CHECK_EQ(inbox_chips(&pull, c), 1);
+    CHECK_EQ(c[0].icon, IC_X);
+    CHECK(!c[0].dot);
+    d = (ItemData){.team_ping = true};
+    CHECK_EQ(inbox_chips(&pull, c), 1);
+    CHECK_EQ(c[0].icon, IC_TEAM);
+
+    // An issue has no changes to open.
+    Item issue = item_of("acme", "widgets", IT_ISSUE);
+    d = (ItemData){.new_commits = 1};
+    issue.d = &d;
+    CHECK_EQ(inbox_chips(&issue, c), 0);
 }
 
 // A group takes an item when any of its rules does, and groups are tried from the top.
@@ -4045,6 +4096,250 @@ TEST(gh_signed_images_are_read_from_the_rendered_html) {
                       "2656b876-e7fa-4bdc-92f4-ec94b848f8e5.png?jwt=z\"]"));
     CHECK_STR(gh_signed_images(g.frame, S("not json")), S("[]"));
     CHECK_STR(gh_signed_images(g.frame, S("{\"errors\":[{\"message\":\"x\"}]}")), S("[]"));
+}
+
+// The item in the system's menu bar: the count of the inbox, a row for each of its first
+// items in the inbox's order, and nothing at all when the setting is off.
+TEST(menus_status_rows_say_what_the_inbox_holds) {
+    app_begin();
+    Settings was = g.settings;
+    bool connected = g.connected;
+    settings_load(); // the groups an item is counted in
+    // Only the items of this test are in the inbox while it runs.
+    usize before = g.items.len;
+    bool *in_inbox = arena_alloc_n(g.frame, bool, before + 1);
+    for (usize i = 0; i < before; i++) {
+        in_inbox[i] = g.items.items[i]->in_inbox;
+        g.items.items[i]->in_inbox = false;
+    }
+    for (u32 i = 0; i < MAX_GROUPS; i++) g.settings.groups[i].count = true;
+    g.settings.menu_bar_icon = true;
+    g.connected = true;
+
+    StatusRow rows[STATUS_ROWS_MAX];
+    const char *title;
+    u32 n = menus_status_rows(rows, STATUS_ROWS_MAX, &title);
+    CHECK_STR(CS(title), S(""));
+    CHECK_EQ(n, 6);
+    CHECK_STR(CS(rows[0].action), S("status-open"));
+    CHECK(rows[0].front);
+    CHECK_STR(CS(rows[1].action), S("status-refresh"));
+    CHECK(!rows[1].front);
+    CHECK(rows[2].label == NULL);
+    CHECK_STR(CS(rows[3].label), S("The inbox is empty"));
+    CHECK(rows[3].action == NULL);
+    CHECK_STR(CS(rows[5].action), S("quit"));
+
+    Item *items[10];
+    for (u32 i = 0; i < 10; i++) {
+        items[i] = item_get("menubar", "tray", 100 + i, IT_PULL);
+        items[i]->in_inbox = true;
+        items[i]->later = false;
+        items[i]->notif_time = 1000 + i; // the last is the newest, and comes first
+        snprintf(items[i]->title, sizeof items[i]->title, "Change %u", i);
+    }
+    items[9]->later = true; // put away: neither counted nor listed
+    // Longer than a row: cut at a character, never inside one.
+    snprintf(items[8]->title, sizeof items[8]->title, "%s",
+             "0123456789012345678901234567890123456789012345678901234567\xc3\xa8\xc3\xa8z");
+    n = menus_status_rows(rows, STATUS_ROWS_MAX, &title);
+    CHECK_STR(CS(title), S("9"));
+    CHECK_EQ(n, 3 + 8 + 1 + 2);
+    CHECK_STR(CS(rows[3].label),
+              S("0123456789012345678901234567890123456789012345678901234567\xc3\xa8\xe2\x80\xa6"
+                " \xe2\x80\x94 tray #108"));
+    CHECK_STR(CS(rows[3].action), S("status-item menubar/tray#108"));
+    CHECK(rows[3].front);
+    CHECK_STR(CS(rows[4].label), S("Change 7 \xe2\x80\x94 tray #107"));
+    CHECK_STR(CS(rows[10].action), S("status-item menubar/tray#101"));
+    CHECK_STR(CS(rows[11].label), S("and 1 more"));
+    CHECK(rows[11].action == NULL);
+    CHECK(rows[12].label == NULL);
+    CHECK_STR(CS(rows[13].action), S("quit"));
+
+    // Not connected: the window and Quit, and no count.
+    g.connected = false;
+    n = menus_status_rows(rows, STATUS_ROWS_MAX, &title);
+    CHECK_EQ(n, 3);
+    CHECK_STR(CS(title), S(""));
+    g.connected = true;
+    g.settings.menu_bar_icon = false;
+    CHECK_EQ(menus_status_rows(rows, STATUS_ROWS_MAX, &title), 0);
+
+    for (u32 i = 0; i < 10; i++) items[i]->in_inbox = false;
+    for (usize i = 0; i < before; i++) g.items.items[i]->in_inbox = in_inbox[i];
+    g.settings = was;
+    g.connected = connected;
+}
+
+static StateRef state_ref(const char *owner, const char *repo, u32 number) {
+    StateRef r = {.number = number};
+    snprintf(r.owner, sizeof r.owner, "%s", owner);
+    snprintf(r.repo, sizeof r.repo, "%s", repo);
+    return r;
+}
+
+// The states of the inbox's items are asked in one request, each under a name of its own, and
+// a name that could not be GitHub's never reaches the text of the query.
+TEST(gh_states_are_asked_in_one_request) {
+    app_begin();
+    StateRef refs[] = {state_ref("acme", "widgets", 7), state_ref("a\"){x}", "widgets", 1),
+                       state_ref("my-org", "dot.name_x", 12), state_ref("acme", "", 3),
+                       state_ref("acme", "widgets", 0)};
+    Str body = gh_states_request(g.frame, refs, ARRAY_LEN(refs));
+    JsonValue *v = json_parse(g.frame, body, NULL);
+    Str query = json_str(json_get(v, "query"), S(""));
+    CHECK_STR(query,
+              S("query{i0:repository(owner:\"acme\",name:\"widgets\"){item:issueOrPullRequest("
+                "number:7){...on PullRequest{pull:state isDraft}...on Issue{issue:state}}}"
+                "i2:repository(owner:\"my-org\",name:\"dot.name_x\"){item:issueOrPullRequest("
+                "number:12){...on PullRequest{pull:state isDraft}...on Issue{issue:state}}}}"));
+    CHECK_STR(
+        json_str(json_get(json_parse(g.frame, gh_states_request(g.frame, refs, 0), NULL), "query"),
+                 S("")),
+        S("query{}"));
+}
+
+TEST(gh_states_are_read_for_each_item_told_of) {
+    app_begin();
+    StateRef refs[6];
+    for (u32 i = 0; i < ARRAY_LEN(refs); i++) refs[i] = state_ref("acme", "widgets", i + 1);
+    Str answer = S("{\"data\":{\"i0\":{\"item\":{\"pull\":\"MERGED\",\"isDraft\":false}},"
+                   "\"i1\":{\"item\":{\"pull\":\"OPEN\",\"isDraft\":true}},"
+                   "\"i2\":{\"item\":{\"issue\":\"CLOSED\"}},"
+                   "\"i3\":{\"item\":null},"
+                   "\"i4\":{\"item\":{\"pull\":\"OPEN\",\"isDraft\":false}},"
+                   "\"i5\":{\"item\":{\"pull\":\"SOMETHING\"}}},"
+                   "\"errors\":[{\"message\":\"Could not resolve\"}]}");
+    gh_states_parse(g.frame, answer, refs, ARRAY_LEN(refs));
+    CHECK(refs[0].known && refs[0].state == ST_MERGED);
+    CHECK(refs[1].known && refs[1].state == ST_DRAFT);
+    CHECK(refs[2].known && refs[2].state == ST_CLOSED);
+    CHECK(!refs[3].known);
+    CHECK(refs[4].known && refs[4].state == ST_OPEN);
+    CHECK(!refs[5].known);
+    // Only the items asked for are written.
+    StateRef one = state_ref("acme", "widgets", 1);
+    gh_states_parse(g.frame, answer, &one, 0);
+    CHECK(!one.known);
+}
+
+PROP(gh_prop_any_answer_gives_states_without_harm, 300) {
+    app_begin();
+    static const char *const k_keys[] = {"data", "i0",    "i1",      "i2",    "item",
+                                         "pull", "issue", "isDraft", "errors"};
+    Str answer = prop_bool(p) ? prop_bytes(p, 300) : gen_hostile(p, k_keys, ARRAY_LEN(k_keys));
+    StateRef refs[3];
+    for (u32 i = 0; i < ARRAY_LEN(refs); i++) refs[i] = state_ref("acme", "widgets", i + 1);
+    gh_states_parse(prop_arena(p), answer, refs, ARRAY_LEN(refs));
+    for (u32 i = 0; i < ARRAY_LEN(refs); i++) {
+        PROP_CHECK(refs[i].state <= ST_CLOSED);
+        PROP_CHECK(refs[i].known || refs[i].state == ST_OPEN);
+        PROP_CHECK(refs[i].number == i + 1);
+    }
+}
+
+TEST(gh_checks_are_read_from_the_pages_of_a_commit) {
+    app_begin();
+    Str pages =
+        S("[{\"check_runs\":["
+          "{\"id\":1,\"name\":\"build\",\"status\":\"completed\",\"conclusion\":\"success\","
+          "\"started_at\":\"2026-01-31T12:00:00Z\",\"completed_at\":\"2026-01-31T12:01:05Z\","
+          "\"html_url\":\"https://example.com/1\",\"app\":{\"slug\":\"github-actions\"}},"
+          "{\"id\":2,\"name\":\"lint\",\"status\":\"in_progress\",\"conclusion\":null,"
+          "\"started_at\":\"2026-01-31T12:00:00Z\",\"app\":{\"slug\":\"linter\"}},"
+          "{\"id\":3,\"status\":\"completed\",\"conclusion\":\"success\"},"
+          "{\"name\":\"no id\",\"status\":\"queued\",\"app\":{\"slug\":\"github-actions\"}}]},"
+          "{\"check_runs\":[{\"id\":5,\"name\":\"test\",\"status\":\"completed\","
+          "\"conclusion\":\"failure\",\"app\":{\"slug\":\"github-actions\"}},"
+          "{\"id\":6,\"name\":\"docs\",\"status\":\"completed\",\"conclusion\":\"skipped\"}]},"
+          "{\"check_runs\":7}, 8]");
+    CheckSet *set = gh_parse_checks(pages, S("abc123"));
+    CHECK(set != NULL);
+    CHECK_STR(set->head, S("abc123"));
+    // Those without a name or an id are left out.
+    CHECK_EQ(set->count, 4);
+    const Check *c = set->checks;
+    CHECK_STR(c[0].name, S("build"));
+    CHECK_STR(c[0].url, S("https://example.com/1"));
+    CHECK(c[0].id == 1 && c[0].state == CK_PASSED && c[0].has_log);
+    CHECK_EQ(c[0].completed - c[0].started, 65);
+    CHECK(c[1].id == 2 && c[1].state == CK_PENDING && !c[1].has_log);
+    CHECK(c[1].started && !c[1].completed);
+    CHECK(c[2].id == 5 && c[2].state == CK_FAILED && c[2].has_log);
+    CHECK(c[3].id == 6 && c[3].state == CK_SKIPPED && !c[3].has_log);
+    check_set_free(set);
+
+    set = gh_parse_checks(S("[]"), S("abc123"));
+    CHECK(set != NULL && set->count == 0);
+    check_set_free(set);
+    CHECK(gh_parse_checks(S("{\"check_runs\":[]}"), S("abc123")) == NULL);
+    CHECK(gh_parse_checks(S("not json"), S("abc123")) == NULL);
+}
+
+PROP(gh_prop_any_answer_gives_checks_without_harm, 300) {
+    app_begin();
+    static const char *const k_keys[] = {"check_runs", "id",         "name",         "status",
+                                         "conclusion", "started_at", "completed_at", "html_url",
+                                         "app",        "slug"};
+    Str pages = prop_bool(p) ? prop_bytes(p, 300) : gen_hostile(p, k_keys, ARRAY_LEN(k_keys));
+    CheckSet *set = gh_parse_checks(pages, S("abc123"));
+    if (!set) return;
+    for (u32 i = 0; i < set->count; i++) {
+        PROP_CHECK(set->checks[i].name.len > 0);
+        PROP_CHECK(set->checks[i].state <= CK_SKIPPED);
+        PROP_CHECK(set->checks[i].id != 0);
+    }
+    check_set_free(set);
+}
+
+static Check a_check(u8 state) {
+    return (Check){.name = S("build"), .id = 1, .state = state};
+}
+
+TEST(checks_are_asked_again_soon_while_one_runs) {
+    app_begin();
+    Check running[] = {a_check(CK_PENDING), a_check(CK_PASSED)};
+    Check ended[] = {a_check(CK_PASSED), a_check(CK_FAILED), a_check(CK_SKIPPED)};
+    ItemData d = {.head_sha = S("abc123"), .state = ST_OPEN, .fetched = 1000};
+    Item it = {.kind = IT_PULL, .d = &d};
+    // Without checks, or with all of them ended: now and then, for one that starts later.
+    CHECK(!item_checks_pending(&it));
+    CHECK_EQ(item_checks_due(&it), 1060);
+    d.checks = ended, d.check_count = ARRAY_LEN(ended);
+    CHECK_EQ(item_checks_due(&it), 1060);
+    d.checks = running, d.check_count = ARRAY_LEN(running);
+    CHECK(item_checks_pending(&it));
+    CHECK_EQ(item_checks_due(&it), 1010);
+    // From when they were last asked for, by themselves or with the item.
+    it.checks_asked = 1500;
+    CHECK_EQ(item_checks_due(&it), 1510);
+    it.checks_asked = 500;
+    CHECK_EQ(item_checks_due(&it), 1010);
+    // The checks asked for by themselves are the last word.
+    CheckSet set = {.head = S("abc123"), .checks = ended, .count = ARRAY_LEN(ended)};
+    it.checks = &set;
+    u32 n;
+    CHECK(item_checks(&it, &n) == ended && n == ARRAY_LEN(ended));
+    CHECK(!item_checks_pending(&it));
+    CHECK_EQ(item_checks_due(&it), 1060);
+    it.checks = NULL;
+    CHECK(item_checks(&it, &n) == running && n == ARRAY_LEN(running));
+    // Nothing to ask: a pull request that is merged or closed, an issue, no head, no data.
+    d.state = ST_MERGED;
+    CHECK_EQ(item_checks_due(&it), 0);
+    d.state = ST_CLOSED;
+    CHECK_EQ(item_checks_due(&it), 0);
+    d.state = ST_DRAFT;
+    CHECK_EQ(item_checks_due(&it), 1010);
+    it.kind = IT_ISSUE;
+    CHECK_EQ(item_checks_due(&it), 0);
+    it.kind = IT_PULL;
+    d.head_sha = S("");
+    CHECK_EQ(item_checks_due(&it), 0);
+    it.d = NULL;
+    CHECK_EQ(item_checks_due(&it), 0);
+    CHECK(item_checks(&it, &n) == NULL && n == 0);
 }
 
 PROP(gh_prop_any_answer_gives_signed_images_without_harm, 300) {

@@ -1027,6 +1027,11 @@ void settings_view(Page *p, RectF r) {
                          "The bar at the bottom: the time of the frames, the processor and the "
                          "memory Rev uses. A click on a meter opens the performance panel.",
                          &s->status_bar);
+        y += setting_row(x, y, w, "Menu bar icon",
+                         "On macOS, an icon in the system's menu bar while Rev runs, with the "
+                         "count of the inbox and a menu to open it, refresh it and open its "
+                         "first items.",
+                         &s->menu_bar_icon);
         draw_text(F_UI, S("GitHub account"), x, y, T.text);
         y += px(22);
         draw_text(F_SMALL, CS(fmt("Connected as %s", g.login)), x, y, T.dim);

@@ -153,6 +153,10 @@
     // floats at the bottom right. Default: true
     "status_bar": true,
 
+    // On macOS, an icon in the system's menu bar while Rev runs: the count of the inbox and
+    // a menu to open Rev, refresh, and open the first items. Default: true
+    "menu_bar_icon": true,
+
     // What Rev measures about itself: see status-bar.md. Nothing leaves this computer.
     // `true` in place of the object turns on both "metrics" and "diagnostics".
     "telemetry": {

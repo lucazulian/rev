@@ -67,9 +67,10 @@ On macOS the same actions are in the [menu bar](menus.md).
 
 | Key | What it does |
 | --- | --- |
-| `D`, `C`, `O` | Discussion, Changes, Commits |
+| `D`, `C`, `O`, `X` | Discussion, Changes, Commits, Checks |
 | `N`, `P` | Next, previous new activity (Discussion); next, previous thread (Changes) |
-| `R` | Discussion: write a comment. Changes and Commits: the Review dialog |
+| `R` | Discussion: write a comment. Changes, Commits and Checks: the Review dialog |
+| `J`, `K` | Checks: the next, the previous check. Ctrl `D`, Ctrl `U` scroll its log |
 | Shift `D` | Done |
 | Shift `L` | Mark for later |
 | Shift `M` | Merge, with the method shown on the button |

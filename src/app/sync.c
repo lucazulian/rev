@@ -134,6 +134,10 @@ static void item_apply(Item *it, ItemData *d, ItemKind kind) {
     if (!d) return;
     item_data_free(it->d);
     it->d = d;
+    // What was fetched whole is the last word, checks included.
+    check_set_free(it->checks);
+    it->checks = NULL;
+    it->checks_error[0] = 0;
     it->kind = kind;
     it->generation++;
     copy_str(it->title, sizeof it->title, d->title);
@@ -223,6 +227,81 @@ void sync_item_cached(Item *it) {
         }
     }
     arena_free(a);
+}
+
+// --- the checks of a pull request on screen
+// -----------------------------------------------------------
+
+typedef struct ChecksJob {
+    Item *it;
+    char owner[64], repo[104], head[72];
+    CheckSet *set;
+    char error[160];
+} ChecksJob;
+
+static void checks_job_done(void *arg) {
+    ChecksJob *j = arg;
+    Item *it = j->it;
+    it->checks_loading = false;
+    copy_str(it->checks_error, sizeof it->checks_error, CS(j->error));
+    // The head may have moved, with a fetch of the whole item, while these were asked for.
+    if (j->set && it->d && str_eq(it->d->head_sha, j->set->head)) {
+        bool were_pending = item_checks_pending(it);
+        check_set_free(it->checks);
+        it->checks = j->set;
+        // Whether it can be merged is in the item, and the checks that ended may have changed
+        // it: a fetch on its way may have left before they did.
+        if (were_pending && !item_checks_pending(it)) {
+            if (it->loading)
+                it->refetch = true;
+            else
+                sync_item(it);
+        }
+    } else {
+        check_set_free(j->set);
+    }
+    free(j);
+    job_end();
+}
+
+static void checks_job_run(void *arg) {
+    ChecksJob *j = arg;
+    Arena *a = arena_new(KB(256));
+    ByteBuf pages = {0};
+    Str error = S("");
+    Str url = str_fmt(a, "/repos/%s/%s/commits/%s/check-runs", j->owner, j->repo, j->head);
+    if (!gh_pages(a, url, 3, &pages, &error)) {
+        copy_str(j->error, sizeof j->error, error);
+    } else {
+        j->set = gh_parse_checks((Str){(char *)pages.items, pages.len}, CS(j->head));
+        if (!j->set) snprintf(j->error, sizeof j->error, "the answer could not be read");
+    }
+    array_free(&pages);
+    arena_free(a);
+    pool_post_main(g.pool, checks_job_done, j);
+}
+
+void sync_checks(Item *it) {
+    if (it->checks_loading || !g.connected || !it->d || !it->d->head_sha.len) return;
+    ChecksJob *j = calloc(1, sizeof *j);
+    ASSERT(j);
+    j->it = it;
+    snprintf(j->owner, sizeof j->owner, "%s", it->owner);
+    snprintf(j->repo, sizeof j->repo, "%s", it->repo);
+    copy_str(j->head, sizeof j->head, it->d->head_sha);
+    it->checks_loading = true;
+    it->checks_asked = (i64)time(NULL);
+    run_job("Checks", checks_job_run, j);
+}
+
+// Only the pull request of the current tab: the others are fetched when they are shown.
+static void checks_tick(void) {
+    const Page *p = page_cur();
+    if (!p || p->kind != PG_ITEM) return;
+    Item *it = item_find(p->owner, p->repo, p->number);
+    if (!it || it->loading || it->checks_loading) return;
+    i64 due = item_checks_due(it);
+    if (due && (i64)time(NULL) >= due) sync_checks(it);
 }
 
 // --- clones: one git network operation at a time
@@ -430,6 +509,10 @@ typedef struct Notif {
 
 typedef struct PollJob {
     Array(Notif) notifs;
+    // The items of the inbox, to be asked how they are now: GitHub sends no notification for
+    // much of what closes or merges one (a review asked of a team, the person's own).
+    StateRef states[STATE_REFS_MAX];
+    u32 state_count;
     char login[64];
     bool own_pulls, own_issues;
     bool ok;
@@ -510,6 +593,12 @@ static void poll_run(void *arg) {
         }
         if (j->own_pulls) poll_own(j, a, "pr", IT_PULL);
         if (j->own_issues) poll_own(j, a, "issue", IT_ISSUE);
+        // Without an answer the states stay unknown, and are asked again at the next poll.
+        Str body;
+        if (j->state_count &&
+            gh_call(a, "POST", S("/graphql"), gh_states_request(a, j->states, j->state_count),
+                    &body, NULL, &error))
+            gh_states_parse(a, body, j->states, j->state_count);
     } else {
         copy_str(j->error, sizeof j->error, error);
     }
@@ -559,6 +648,11 @@ static void poll_done(void *arg) {
             sync_item(it);
         }
         if (changed) inbox_save();
+        for (u32 i = 0; i < j->state_count; i++) {
+            const StateRef *s = &j->states[i];
+            Item *it = s->known ? item_find(s->owner, s->repo, s->number) : NULL;
+            if (it && it->d && it->d->state != s->state) sync_item(it);
+        }
     } else {
         snprintf(g.sync_error, sizeof g.sync_error, "%s", j->error);
     }
@@ -579,6 +673,15 @@ static void poll_start(void) {
     snprintf(j->login, sizeof j->login, "%s", g.login);
     j->own_pulls = g.settings.own_pulls;
     j->own_issues = g.settings.own_issues;
+    // What is merged stays merged; what is not yet read is fetched whole anyway.
+    for (usize i = 0; i < g.items.len && j->state_count < STATE_REFS_MAX; i++) {
+        const Item *it = g.items.items[i];
+        if (!it->in_inbox || !it->d || it->d->state == ST_MERGED) continue;
+        StateRef *s = &j->states[j->state_count++];
+        snprintf(s->owner, sizeof s->owner, "%s", it->owner);
+        snprintf(s->repo, sizeof s->repo, "%s", it->repo);
+        s->number = it->number;
+    }
     g.syncing = true;
     run_job("Notifications", poll_job, j);
 }
@@ -1209,6 +1312,7 @@ void sync_tick(void) {
         g.next_poll_ns = now + 60ull * 1000000000ull;
         poll_start();
     }
+    checks_tick();
     outbox_tick();
 }
 

@@ -48,6 +48,63 @@ bool gh_call_as(Arena *arena, const char *token, const char *method, Str url, St
     return true;
 }
 
+// --- the states of several items, in one request
+// ----------------------------------------------------------------
+
+// The names go into the text of the query: only what GitHub allows in one is let in.
+static bool github_name(const char *s) {
+    if (!s[0]) return false;
+    for (; *s; s++)
+        if (!isalnum((unsigned char)*s) && *s != '-' && *s != '_' && *s != '.') return false;
+    return true;
+}
+
+Str gh_states_request(Arena *arena, const StateRef *refs, u32 count) {
+    // A pull request and an issue name their states with different types, which GraphQL does
+    // not let under one name: hence "pull" and "issue".
+    Str query = S("query{");
+    for (u32 i = 0; i < count && i < STATE_REFS_MAX; i++) {
+        const StateRef *r = &refs[i];
+        if (!r->number || !github_name(r->owner) || !github_name(r->repo)) continue;
+        query = str_concat(
+            arena, query,
+            str_fmt(arena,
+                    "i%u:repository(owner:\"%s\",name:\"%s\"){item:issueOrPullRequest(number:%u)"
+                    "{...on PullRequest{pull:state isDraft}...on Issue{issue:state}}}",
+                    i, r->owner, r->repo, r->number));
+    }
+    query = str_concat(arena, query, S("}"));
+    ByteBuf out = {0};
+    JsonWriter w = json_writer(&out);
+    json_begin_object(&w);
+    json_key(&w, "query");
+    json_write_str(&w, query);
+    json_end_object(&w);
+    Str body = str_dup(arena, (Str){(char *)out.items, out.len});
+    array_free(&out);
+    return body;
+}
+
+void gh_states_parse(Arena *arena, Str answer, StateRef *refs, u32 count) {
+    JsonValue *data = json_get(json_parse(arena, answer, NULL), "data");
+    for (u32 i = 0; i < count && i < STATE_REFS_MAX; i++) {
+        // An item GitHub does not show to this account comes back as null.
+        JsonValue *item = json_get(json_get(data, str_fmt(arena, "i%u", i).ptr), "item");
+        Str pull = json_str(json_get(item, "pull"), S(""));
+        Str issue = json_str(json_get(item, "issue"), S(""));
+        Str state = pull.len ? pull : issue;
+        if (str_eq(state, S("MERGED")))
+            refs[i].state = ST_MERGED;
+        else if (str_eq(state, S("CLOSED")))
+            refs[i].state = ST_CLOSED;
+        else if (str_eq(state, S("OPEN")))
+            refs[i].state = json_bool(json_get(item, "isDraft"), false) ? ST_DRAFT : ST_OPEN;
+        else
+            continue;
+        refs[i].known = true;
+    }
+}
+
 bool gh_pages(Arena *arena, Str url, u32 max_pages, ByteBuf *out, Str *error) {
     array_push(out, '[');
     for (u32 page = 1; page <= max_pages; page++) {
@@ -746,6 +803,61 @@ static void build_threads(Build *b, const JsonValue *pages, const JsonValue *sta
     d->thread_count = thread_count;
 }
 
+// The checks in the pages of a commit's check runs. One without a name or an id, by which it is
+// chosen, is left out.
+static void checks_read(Arena *a, const JsonValue *pages, Check **out, u32 *count) {
+    Array(Check) cks = {0};
+    for (u32 p = 0; pages && pages->type == JSON_ARRAY && p < pages->item_count; p++) {
+        const JsonValue *runs = json_get(pages->items[p], "check_runs");
+        for (u32 i = 0; runs && runs->type == JSON_ARRAY && i < runs->item_count; i++) {
+            const JsonValue *cv = runs->items[i];
+            Check c = {.name = js(cv, "name"),
+                       .url = js(cv, "html_url"),
+                       .id = (u64)MAX(json_int(json_get(cv, "id"), 0), 0),
+                       .started = jtime(cv, "started_at"),
+                       .completed = jtime(cv, "completed_at")};
+            if (!c.name.len || !c.id) continue;
+            c.has_log = str_eq(js(cv, "app.slug"), S("github-actions"));
+            switch (hosting_check_state(js(cv, "status"), js(cv, "conclusion"))) {
+            case HOST_CHECK_PASSED:
+                c.state = CK_PASSED;
+                break;
+            case HOST_CHECK_FAILED:
+                c.state = CK_FAILED;
+                break;
+            case HOST_CHECK_SKIPPED:
+                c.state = CK_SKIPPED;
+                break;
+            default:
+                c.state = CK_PENDING;
+            }
+            array_push(&cks, c);
+        }
+    }
+    *count = (u32)cks.len;
+    *out = arena_alloc_n(a, Check, *count + 1);
+    if (cks.len) memcpy(*out, cks.items, cks.len * sizeof(Check));
+    array_free(&cks);
+}
+
+CheckSet *gh_parse_checks(Str pages, Str head) {
+    Arena *a = arena_new(KB(64));
+    const JsonValue *v = json_parse(a, pages, NULL);
+    if (!v || v->type != JSON_ARRAY) {
+        arena_free(a);
+        return NULL;
+    }
+    CheckSet *set = arena_alloc(a, CheckSet);
+    set->arena = a;
+    set->head = str_dup(a, head);
+    checks_read(a, v, &set->checks, &set->count);
+    return set;
+}
+
+void check_set_free(CheckSet *set) {
+    if (set) arena_free(set->arena);
+}
+
 ItemData *gh_parse_item(Str doc, ItemKind *kind, i64 done_at, const char *login) {
     Arena *a = arena_new(KB(256));
     JsonValue *v = json_parse(a, doc, NULL);
@@ -895,33 +1007,7 @@ ItemData *gh_parse_item(Str doc, ItemKind *kind, i64 done_at, const char *login)
     if (reviewers.len) memcpy(d->reviewers, reviewers.items, reviewers.len * sizeof(Reviewer));
     array_free(&reviewers);
 
-    const JsonValue *checks = json_get(v, "checks");
-    Array(Check) cks = {0};
-    for (u32 p = 0; checks && p < checks->item_count; p++) {
-        const JsonValue *runs = json_get(checks->items[p], "check_runs");
-        for (u32 i = 0; runs && i < runs->item_count; i++) {
-            const JsonValue *cv = runs->items[i];
-            Check c = {.name = js(cv, "name"), .url = js(cv, "html_url")};
-            switch (hosting_check_state(js(cv, "status"), js(cv, "conclusion"))) {
-            case HOST_CHECK_PASSED:
-                c.state = CK_PASSED;
-                break;
-            case HOST_CHECK_FAILED:
-                c.state = CK_FAILED;
-                break;
-            case HOST_CHECK_SKIPPED:
-                c.state = CK_SKIPPED;
-                break;
-            default:
-                c.state = CK_PENDING;
-            }
-            array_push(&cks, c);
-        }
-    }
-    d->check_count = (u32)cks.len;
-    d->checks = arena_alloc_n(a, Check, d->check_count + 1);
-    if (cks.len) memcpy(d->checks, cks.items, cks.len * sizeof(Check));
-    array_free(&cks);
+    checks_read(a, json_get(v, "checks"), &d->checks, &d->check_count);
 
     const JsonValue *commits = json_get(v, "commits");
     Array(CommitInfo) cms = {0};

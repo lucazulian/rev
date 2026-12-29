@@ -118,6 +118,18 @@ void window_beep(Window *window);
 // A count on the application's icon (the Dock's badge on macOS); 0 takes it away. Elsewhere,
 // and for a hidden window, nothing.
 void window_set_badge(Window *window, u32 count);
+// A row of the menu under the application's item in the system's menu bar. A NULL label is a
+// separator; a NULL action is a row that says something and cannot be chosen. A row chosen
+// reaches the application as an EV_ACTION with its action, after the window was brought to
+// the front when `front` is set.
+typedef struct StatusRow {
+    const char *label, *action;
+    bool front;
+} StatusRow;
+// The application's item in the system's menu bar, for as long as it runs: on macOS an icon at
+// the right of the menu bar with `title` beside it (a count; "" for none) and these rows under
+// it. With no rows the item is taken away. Elsewhere, and for a hidden window, nothing.
+void window_set_status_item(Window *window, const char *title, const StatusRow *rows, u32 count);
 void window_show(Window *window);
 // Whether the window fills the screen, and making it do so or not (on macOS, in a Space of its
 // own, as the green button does).

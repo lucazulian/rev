@@ -1,0 +1,25 @@
+# The checks of a pull request, with FAKE_CHECKS=1: "lint" runs, and has passed eight seconds
+# after the checks were first asked for. No notification tells of it.
+wait idle
+key t cmd
+wait 200
+text acme/widgets#7
+key enter
+wait 1500
+wait idle
+key x
+wait 1500
+wait idle
+shot $OUT/checks.bmp
+# the job that failed, and its log
+key j
+wait 1500
+wait idle
+shot $OUT/checks-log.bmp
+# long enough for the checks to be asked again by themselves, and the pull request after them
+wait 12000
+wait idle
+wait 1500
+wait idle
+shot $OUT/checks-done.bmp
+quit

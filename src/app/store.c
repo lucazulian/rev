@@ -129,6 +129,7 @@ static void settings_defaults(Settings *s) {
                     .own_issues = false,
                     .download_agents = true,
                     .status_bar = true,
+                    .menu_bar_icon = true,
                     .telemetry = {.hang_ms = 2000, .status_bar = true},
                     .notifications = true,
                     .preview = true,
@@ -175,6 +176,7 @@ static void read_settings(const JsonValue *v, Settings *s) {
     s->own_issues = json_bool(json_get(v, "own_issues"), s->own_issues);
     s->download_agents = json_bool(json_get(v, "download_agents"), s->download_agents);
     s->status_bar = json_bool(json_get(v, "status_bar"), s->status_bar);
+    s->menu_bar_icon = json_bool(json_get(v, "menu_bar_icon"), s->menu_bar_icon);
     // "telemetry": true, or { "metrics": true, "diagnostics": true, "hang_ms": 2000, ... }
     const JsonValue *tel = json_get(v, "telemetry");
     if (tel && tel->type == JSON_BOOL)
@@ -434,6 +436,7 @@ static void write_settings(ByteBuf *out, const Settings *s, const char *comment)
     json_end_object(&w);
     wbool(&w, "download_agents", s->download_agents);
     wbool(&w, "status_bar", s->status_bar);
+    wbool(&w, "menu_bar_icon", s->menu_bar_icon);
     json_key(&w, "telemetry");
     json_begin_object(&w);
     wbool(&w, "metrics", s->telemetry.metrics);

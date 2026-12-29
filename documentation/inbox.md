@@ -14,22 +14,26 @@ that opening one does not wait for the network.
 
 Items are in groups (see [inbox-rules.md](inbox-rules.md)), newest activity first inside each.
 
-A row shows the state (open, draft, merged, closed), the title, the repository and number, when
-it last changed, and:
+A row shows the state (open, draft, merged, closed), the title, when it last changed and, at
+its left, a blue dot when something is new since you last marked it Done or you have not opened
+it. Its second line has the repository and number, then one label for each reason the item is
+there:
 
-| Mark | Meaning |
+| Label | Meaning |
 | --- | --- |
-| A blue dot at the left | Something is new since you last marked it Done, or you have not opened it |
-| `@` | You were mentioned |
-| An eye | You are among the reviewers asked, by name. Before Rev has read the pull request, it shows what the notification says, which may be a request to a team |
-| Two people | A team is asked to review, you are not named, and you have not reviewed it |
-| A green check | You approved it |
-| A red cross | You asked for changes |
-| A pencil | You reviewed it with comments only |
+| `@` mentioned | You were mentioned |
+| An eye, review requested | You are among the reviewers asked, by name. Before Rev has read the pull request, it shows what the notification says, which may be a request to a team |
+| Two people, team review | A team is asked to review, you are not named, and you have not reviewed it |
+| A green check, approved | You approved it |
+| A red cross, changes requested | You asked for changes |
+| A pencil, reviewed | You reviewed it with comments only |
 | A blue dot on one of these three | Commits came after your review; the tooltip says how many, and when you reviewed |
-| A speech bubble and a number | Comments |
-| A clock | Saved for later |
-| A file with changes | New commits since you last marked it Done; click it for "New changes" |
+| A speech bubble, "4 new" | Comments since you last marked it Done |
+| A file with changes, new changes | New commits since you last marked it Done; click it for "New changes" |
+| A clock, later | Saved for later |
+
+A label is yellow when what it says is new, and grey once you have seen it. When a row is too
+narrow for all the names, the last labels keep only their icon; the tooltip says the rest.
 
 ### The preview pane
 
@@ -48,14 +52,16 @@ item. Its header has Done, Later and Open.
 
 ### Done and Later from a row
 
-Under the pointer, a row shows two buttons where its time was: a clock for Later and a check
-for Done. They do what Shift `L` and Shift `D` do, on that row, without choosing it first or
-going to the buttons of the preview pane.
+Under the pointer, a row shows a strip of two buttons at its right edge, over its time: Later
+(Unmark, on a row saved for later) and Done. They do what Shift `L` and Shift `D` do, on that
+row, without choosing it first or going to the buttons of the preview pane. Their icons and
+colors are not those of a label, where a check means approved and a clock saved for later.
 
 | Button | What it does |
 | --- | --- |
-| Clock | Later, or back in the inbox for an item already marked later (Shift `L`) |
-| Check | Done (Shift `D`) |
+| A moon, Later | Saves the item for later (Shift `L`) |
+| An inbox, Unmark | Puts an item saved for later back in the inbox (Shift `L`) |
+| A box, Done | Done (Shift `D`) |
 
 ### Done
 
@@ -99,6 +105,11 @@ whole inbox. The number on the Inbox tab does not change.
 GitHub is asked every 60 seconds, and at once with Cmd `R` or Refresh in the
 [sync panel](sync.md).
 
+GitHub does not send a notification for everything: a pull request whose review was asked of a
+team, or one of your own, can be merged or closed without one. So each time, Rev also asks in
+one request whether what is in the inbox is still open, a draft, merged or closed, and fetches
+again what changed. A row therefore shows the right state within a minute.
+
 ### When it is empty
 
 An inbox with nothing in it shows, in place of the list and the preview, the logo, "All caught
@@ -128,6 +139,8 @@ repository's page, or the local review, in a new tab.
 - The buttons of a row show only under the pointer: on a touch screen, or with the keyboard,
   there are Shift `D` and Shift `L`. `make test` marks an item Later and then Done with them;
   Later of an item already marked later was not tried.
+- Which labels a row gets has a unit test. How they are drawn, and the labels that keep only
+  their icon in a narrow row, were only looked at in a picture.
 - Notifications that are not about a pull request or an issue (releases, discussions, security
   alerts, CI runs) are not shown.
 - Only unread notifications are fetched: what you already read on github.com before starting
@@ -139,6 +152,10 @@ repository's page, or the local review, in a new tab.
   check of `make test` covers it.
 - Team mentions are recognised from GitHub's reason for the notification, not by reading team
   membership.
+- Only the state is asked for every minute. What else changes without a notification (a new
+  commit, a comment, a review by someone else) shows when the item is opened or refreshed.
+  The states of at most 100 items are asked; a larger inbox has the others checked only by
+  their notifications. The request was run against the stand-in only, never against GitHub.
 - Two people means that a team is among the reviewers asked: Rev does not read which teams you
   are in, so it may be a team you do not belong to. Your own review shows only when no one asks
   you again; when you are asked again the eye takes its place. A dismissed review is not shown.

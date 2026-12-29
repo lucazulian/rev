@@ -429,6 +429,71 @@ void cocoa_set_badge(u32 count) {
     }
 }
 
+@interface RevStatusTarget : NSObject
+@end
+
+@implementation RevStatusTarget
+- (void)fire:(NSMenuItem *)item {
+    if (item.tag) {
+        [NSApp activateIgnoringOtherApps:YES];
+        if (g_window.miniaturized) [g_window deminiaturize:nil];
+        [g_window makeKeyAndOrderFront:nil];
+    }
+    window_post_action([item.representedObject UTF8String]);
+}
+@end
+
+static NSStatusItem *g_status;
+static RevStatusTarget *g_status_target;
+
+void cocoa_set_status_item(void *nswindow, const char *title, const StatusRow *rows, u32 count) {
+    @autoreleasepool {
+        if (!count) {
+            if (g_status) [[NSStatusBar systemStatusBar] removeStatusItem:g_status];
+            g_status = nil;
+            return;
+        }
+        g_window = (__bridge NSWindow *)nswindow;
+        if (!g_status_target) g_status_target = [RevStatusTarget new];
+        if (!g_status) {
+            g_status =
+                [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+            // A template image: the menu bar colors it for a light or a dark bar.
+            NSImage *icon = [NSImage imageWithSystemSymbolName:@"tray"
+                                      accessibilityDescription:@"Rev"];
+            icon.template = YES;
+            g_status.button.image = icon;
+            g_status.button.imagePosition = NSImageLeft;
+        }
+        NSString *text = title ? @(title) : nil;
+        g_status.button.title = text ?: @"";
+        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Rev"];
+        menu.autoenablesItems = NO;
+        for (u32 i = 0; i < count; i++) {
+            const StatusRow *row = &rows[i];
+            NSString *label = row->label ? @(row->label) : nil;
+            if (!label) {
+                [menu addItem:[NSMenuItem separatorItem]];
+                continue;
+            }
+            NSMenuItem *mi = [[NSMenuItem alloc] initWithTitle:label
+                                                        action:NULL
+                                                 keyEquivalent:@""];
+            NSString *action = row->action ? @(row->action) : nil;
+            if (action) {
+                mi.target = g_status_target;
+                mi.action = @selector(fire:);
+                mi.representedObject = action;
+                mi.tag = row->front;
+            } else {
+                mi.enabled = NO;
+            }
+            [menu addItem:mi];
+        }
+        g_status.menu = menu;
+    }
+}
+
 // Whether an event falls on the band of the title bar, past its buttons.
 static bool in_titlebar(NSWindow *w, NSEvent *event) {
     if (!(w.styleMask & NSWindowStyleMaskFullSizeContentView) ||

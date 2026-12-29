@@ -846,16 +846,16 @@ static void disc_line(Disc *dc, Icon icon, Color ic, Str author, Str text, i64 t
     dc->y += h;
 }
 
-static const char *check_summary(const ItemData *d, u32 *failed, u32 *pending) {
+static const char *check_summary(const Check *checks, u32 count, u32 *failed, u32 *pending) {
     u32 passed = 0, skipped = 0;
     *failed = *pending = 0;
-    for (u32 i = 0; i < d->check_count; i++) {
-        if (d->checks[i].state == CK_PASSED) passed++;
-        if (d->checks[i].state == CK_FAILED) (*failed)++;
-        if (d->checks[i].state == CK_PENDING) (*pending)++;
-        if (d->checks[i].state == CK_SKIPPED) skipped++;
+    for (u32 i = 0; i < count; i++) {
+        if (checks[i].state == CK_PASSED) passed++;
+        if (checks[i].state == CK_FAILED) (*failed)++;
+        if (checks[i].state == CK_PENDING) (*pending)++;
+        if (checks[i].state == CK_SKIPPED) skipped++;
     }
-    if (!d->check_count) return "No checks";
+    if (!count) return "No checks";
     const char *s = "";
     if (passed) s = fmt("%u passed", passed);
     if (*failed) s = fmt("%s%s%u failed", s, *s ? ", " : "", *failed);
@@ -904,8 +904,11 @@ static void merge_card(Disc *dc) {
     } else if (d->state == ST_CLOSED) {
         status_row(x, &y, w, IC_PULL_CLOSED, T.red, "Closed without merging", "");
     } else {
-        u32 failed, pending;
-        const char *checks = check_summary(d, &failed, &pending);
+        u32 failed, pending, check_count;
+        const Check *cks = item_checks(it, &check_count);
+        const char *checks = check_summary(cks, check_count, &failed, &pending);
+        RectF checks_row = {x, y - px(2), w, px(22)};
+        if (check_count && ui_click(checks_row)) checks_open(it, dc->p, 0);
         status_row(x, &y, w,
                    failed    ? IC_X
                    : pending ? IC_CLOCK
@@ -914,14 +917,14 @@ static void merge_card(Disc *dc) {
                    : pending ? T.yellow
                              : T.green,
                    "Checks", checks);
-        for (u32 i = 0; i < d->check_count; i++) {
-            const Check *c = &d->checks[i];
+        for (u32 i = 0; i < check_count; i++) {
+            const Check *c = &cks[i];
             if (c->state != CK_FAILED) continue;
             RectF r = {x + px(26), y - px(2), w - px(26), px(22)};
             draw_icon(IC_X, r.x, r.y + px(4), px(13), T.red);
             draw_text(F_SMALL, text_fit(F_SMALL, c->name, r.w - px(30)), r.x + px(20), r.y + px(3),
                       ui_hover(r) ? T.accent : T.dim);
-            if (ui_click(r) && c->url.len) open_url(str_cstr(g.frame, c->url));
+            if (ui_click(r)) checks_open(it, dc->p, c->id);
             y += px(22);
         }
         u32 approved = 0, changes = 0, waiting = 0;
@@ -1521,9 +1524,9 @@ void item_view(Page *p, RectF r) {
     f32 bx = r.x + r.w - px(16);
     f32 by = y;
     {
-        bx -= px(30);
+        bx -= px(28);
         RectF mr = {bx, by, px(28), ui_button_h()};
-        if (ui_hover(mr)) draw_box(mr, T.hover, px(6), 0, T.hover);
+        draw_box(mr, ui_hover(mr) ? T.hover : T.raised, px(6), px(1), T.border);
         draw_icon(IC_DOTS, mr.x + px(6), mr.y + px(5), px(16), T.dim);
         ui_hint(mr.x - px(4), mr.y - px(10), 'm', 0);
         if (ui_click(mr) || ui_key('m', 0)) {
@@ -1570,7 +1573,7 @@ void item_view(Page *p, RectF r) {
     {
         bx -= ui_button_w("Agent", 'a', MOD_SHIFT) + px(6);
         f32 t = bx;
-        if (ui_button(&t, by, "Agent", 'a', MOD_SHIFT, p->agent_open ? BTN_PLAIN : BTN_GHOST)) {
+        if (ui_button(&t, by, "Agent", 'a', MOD_SHIFT, p->agent_open ? BTN_ACTIVE : BTN_PLAIN)) {
             agent_toggle(p);
             return;
         }
@@ -1609,7 +1612,7 @@ void item_view(Page *p, RectF r) {
         f32 room = bx - x - px(40);
         const char *tag = d ? saving_tag(last_shown(it, OUT_EDIT_TITLE)) : NULL;
         if (tag) room -= text_w(F_SMALL, CS(tag)) + px(10);
-        f32 tx = draw_text_bold(F_BIG, text_fit(F_BIG, title, room), x + px(28), y, T.text);
+        f32 tx = draw_text_bold(F_BIG, text_fit_bold(F_BIG, title, room), x + px(28), y, T.text);
         if (tag) draw_text(F_SMALL, CS(tag), tx + px(10), y + px(8), T.yellow);
     }
     y += fm(F_BIG).line_height + px(6);
@@ -1635,8 +1638,10 @@ void item_view(Page *p, RectF r) {
             tx = draw_text(F_SMALL, CS(fmt(" opened this %s ago", time_ago(d->created))), tx,
                            y + px(1), T.dim);
         }
-        if (it->loading)
-            draw_text(F_SMALL, S("Refreshing\xe2\x80\xa6"), tx + px(14), y + px(1), T.faint);
+        if (it->loading) {
+            draw_icon(IC_REFRESH, tx + px(14), y + px(2), px(13), T.accent);
+            draw_text(F_SMALL, S("Refreshing\xe2\x80\xa6"), tx + px(31), y + px(1), T.accent);
+        }
     }
     y += px(28);
     // The sections.
@@ -1650,6 +1655,10 @@ void item_view(Page *p, RectF r) {
         if (ui_tab(&tx, y, "Commits", p->section == SEC_COMMITS, 'o', 0,
                    d ? (int)d->commit_count : -1))
             p->section = SEC_COMMITS;
+        u32 check_count;
+        item_checks(it, &check_count);
+        if (ui_tab(&tx, y, "Checks", p->section == SEC_CHECKS, 'x', 0, d ? (int)check_count : -1))
+            p->section = SEC_CHECKS;
     }
     y += px(34);
     draw_rect((RectF){r.x, y, r.w, MAX(1, px(1))}, T.border);
@@ -1662,6 +1671,8 @@ void item_view(Page *p, RectF r) {
         draw_text(F_UI, CS(msg), body.x + px(24), body.y + px(24), T.dim);
     } else if (p->section == SEC_CHANGES) {
         changes_section(p, it, body);
+    } else if (p->section == SEC_CHECKS) {
+        checks_section(p, it, body);
     } else {
         commits_section(p, it, body);
     }

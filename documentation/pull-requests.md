@@ -1,8 +1,9 @@
 # Pull requests and issues
 
-A pull request has three sections: Discussion (`D`), Changes (`C`) and Commits (`O`). An issue
-has only its discussion. This page is about the discussion, the status card and merging; the
-diff is in [changes.md](changes.md) and reviewing in [reviews.md](reviews.md).
+A pull request has four sections: Discussion (`D`), Changes (`C`), Commits (`O`) and Checks
+(`X`). An issue has only its discussion. This page is about the discussion, the status card,
+merging and the checks; the diff is in [changes.md](changes.md) and reviewing in
+[reviews.md](reviews.md).
 
 ## Using it
 
@@ -168,7 +169,7 @@ Below the discussion of an open pull request:
 
 | Row | What it shows |
 | --- | --- |
-| Checks | How many passed, failed and are pending; the failed ones by name. Click one to open it on GitHub |
+| Checks | How many passed, failed and are pending; the failed ones by name. Click the row for the [Checks](#checks) section, or a failed one for its log there |
 | Reviews | Who approved, who asked for changes, who was asked and has not answered |
 | Comments | How many threads are unresolved |
 | The state | Ready to merge; can be merged with checks failing; conflicts with the base; out of date with the base; merging is blocked; still a draft |
@@ -204,13 +205,51 @@ The Commits section lists the pull request's commits; those made since you last 
 have a blue dot. Enter or a click opens a commit's diff; Cmd Enter in a new tab. Comments made
 in a commit's diff go to the same review.
 
+### Checks
+
+The Checks section lists the checks of the pull request's last commit, in GitHub's order: each
+with its state (passed, failed, running or waiting, skipped) and how long it ran, or has been
+running. `J` and `K`, the arrows or a click choose one.
+
+The checks are asked for again by themselves while the pull request is in the current tab:
+every 10 seconds while one runs or waits, every 60 seconds otherwise, for one that starts
+later. The status card and the count on the tab follow. When the last running check ends the
+whole pull request is fetched again, since whether it can be merged may have changed. When
+asking fails, the section says why above the list and shows the checks it had.
+
+At the right is the chosen check: its state, **Open on GitHub** for its page, and its log.
+
+- The log is there for a job of GitHub Actions that has ended. It is read as a person reads
+  it: without the time each line starts with and without colors; a group is its name, and an
+  error or a warning starts with "Error: " or "Warning: ", in red or yellow.
+- The log of a job that failed opens at its first error; another opens at its start.
+- The wheel and Ctrl `D` and Ctrl `U` scroll it; a sideways scroll shows the end of long lines.
+- **Copy log** puts the whole text on the clipboard.
+- When the log cannot be had (GitHub keeps it for a time only), the pane says why, with
+  **Try again**.
+
 ### Refreshing
 
 A page is fetched when it opens and whenever a notification says it changed. Cmd `R` fetches it
-now. When a fetch fails, what was fetched before stays on screen.
+now. When a fetch fails, what was fetched before stays on screen. The checks alone are asked for
+more often: see [Checks](#checks).
 
 ## Limits
 
+- Checks: GitHub gives the log of a job only once the job has ended, so the log of a running
+  job cannot be followed; its state and time are. The steps of a job are not listed, nor its
+  annotations and artifacts. A check that is not a job of GitHub Actions (another application's,
+  such as a review bot) has no log in Rev, only its page on GitHub. Commit statuses of the older
+  API, which are not check runs, are not shown. Jobs cannot be run again or cancelled from Rev.
+- Only the checks of the pull request in the current tab are asked for by themselves: not
+  those of the inbox's preview nor of other tabs. A new commit is seen when the pull request is
+  fetched again, not by the asking of checks. The first 300 checks of a commit are read.
+- Of a log over 4 MB the end is shown, and of a line its first 2000 bytes. One log is kept in
+  memory, that of the check last shown; none is kept on disk. Text of the log cannot be
+  selected, only copied whole, and the paths it names are not links.
+- The Checks section was checked against the stand-in for GitHub only: the log there is served
+  directly, while github.com answers with a redirect to a signed address, which Rev follows
+  without the token; that path was never run against github.com.
 - No merge queue. Auto-merge uses the method of the merge button; its commit message is
   GitHub's default. Whether it is on is read from REST's `auto_merge`, without who turned it on.
 - The commit message of a merge cannot be edited: GitHub's default is used.

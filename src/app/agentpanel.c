@@ -2030,7 +2030,7 @@ void agent_view(Page *p, RectF r) {
         if (!g.painting && g.ev_used) return;
     }
     draw_icon(IC_AGENT, r.x + pad + px(4), r.y + px(12), px(16), T.purple);
-    draw_text_bold(F_UI, text_fit(F_UI, CS(name), r.w - 2 * pad - px(110)), r.x + pad + px(26),
+    draw_text_bold(F_UI, text_fit_bold(F_UI, CS(name), r.w - 2 * pad - px(110)), r.x + pad + px(26),
                    r.y + px(11), T.text);
     RectF close_r = {r.x + r.w - pad - px(24), r.y + px(8), px(24), px(24)};
     if (ui_hover(close_r)) draw_box(close_r, T.hover, px(6), 0, T.hover);
