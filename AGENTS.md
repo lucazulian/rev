@@ -139,6 +139,32 @@ Everything goes through the Makefile, a thin wrapper around CMake.
 Report what you ran and what you could not run. A check that was skipped is a fact to state,
 not to hide.
 
+### Temporary files, before and after a run
+
+Leave nothing on the machine that no longer serves. Clean up before and after every build,
+test or run of the application, also when it failed or was interrupted.
+
+- **Keep your files together.** Logs, pictures, scripts and fixtures go in one folder,
+  `/tmp/rev-<task>/`, and a separate build in one folder, `build/<task>`. No loose files in
+  `/tmp`.
+- **Before**: look at what earlier runs left (`ls -ld /tmp/rev-*`, `du -sh build/*`, `df -h .`)
+  and remove what the next rules allow.
+- **After**: once the result has been read, remove your `/tmp/rev-<task>/`, your
+  `build/<task>`, what the tests you ran left in `/tmp`, and the output of `make test` in
+  `build/test`. After a failure, first read what explains it, then remove it. Stop the
+  stand-ins (`fake_*`) your run left behind.
+- **What may be removed**: what you made in this task, and `/tmp/rev-*` that tests left more
+  than a day ago. Other sessions and projects share `/tmp` and `build/`: before removing a
+  folder you did not make, check that no process uses it (`lsof +D PATH`) and that nothing in
+  it changed recently. When in doubt, leave it and say so.
+- **Never remove** the person's data folder, a repository or worktree with uncommitted changes
+  or commits not pushed, or anything outside `/tmp/rev-*` and `build/`. Name the exact paths
+  you listed, never a wildcard. `make clean` removes the builds of every session: only when
+  asked.
+- `build/debug` stays while you are still iterating.
+
+Say in the report what was left on disk, and why.
+
 ## Layout
 
 | Folder | What is in it |
@@ -312,6 +338,9 @@ the property framework and `tools/mutate.py`.
   outside gets a property that feeds it any content (`gen_hostile`).
 - A test of `src/app` starts with `app_begin()`, which gives it the frame arena and a
   throwaway data folder. It never calls `outbox_push`, `sync_*` or anything that draws.
+- A test writes only in the folder of its run: its paths come from `test_temp_path`
+  (`tests/test.h`), never from a literal `/tmp/...`. The runner removes that folder however the
+  run ends.
 - After adding tests for a file, run `make mutate` on the functions they are for and read the
   survivors: each is a behaviour no test pins down.
 

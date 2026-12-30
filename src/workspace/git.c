@@ -5,6 +5,7 @@
 #include "workspace/config.h"
 #include "platform/process.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -19,7 +20,9 @@ GitResult git_run(Arena *arena, const char *dir, const char *const *args) {
     argv[3] = "--no-optional-locks";
     argv[4] = "--literal-pathspecs"; // "[id].tsx" is a name, not a pattern
     memcpy(argv + 5, args, n * sizeof *args);
-    char errors[] = "/tmp/rev-git-XXXXXX";
+    const char *tmp = getenv("TMPDIR");
+    char errors[PATH_MAX];
+    snprintf(errors, sizeof errors, "%s/rev-git-XXXXXX", tmp && *tmp ? tmp : "/tmp");
     int fd = mkstemp(errors);
     if (fd >= 0) close(fd);
     GitResult r = {.code = -1};

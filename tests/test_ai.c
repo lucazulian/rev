@@ -30,7 +30,8 @@ static void sh(const char *format, const char *dir) {
 static const char *world(void) {
     static char dir[4096]; // what realpath may write
     if (dir[0]) return dir;
-    char made[] = "/tmp/rev-ai-test-XXXXXX";
+    char made[TEST_TEMP_PATH_MAX];
+    test_temp_path(made, "rev-ai-test-XXXXXX");
     CHECK(mkdtemp(made) != NULL);
     CHECK(realpath(made, dir) != NULL);
     sh("cd '%s' && git init -q -b main && git config user.name Ada && "
@@ -274,9 +275,8 @@ TEST(ai_agent_offers_only_the_allowed_tools_of_an_mcp_server) {
     ai_config_default(&config);
     snprintf(config.base_url, sizeof config.base_url, "%s", f.base);
     config.api_key = strdup("test-key");
-    char mark[128], mark_env[160];
-    snprintf(mark, sizeof mark, "%s/rev-mcp-mark-%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp",
-             (int)getpid());
+    char mark[TEST_TEMP_PATH_MAX], mark_env[160];
+    test_temp_path(mark, "rev-mcp-mark");
     os_remove_file(mark);
     snprintf(mark_env, sizeof mark_env, "FAKE_MCP_MARK=%s", mark);
     char *argv[] = {REV_FAKE_MCP, NULL};
@@ -508,7 +508,8 @@ static InstallState install_run(Installer *in, char *progress, usize cap) {
 // Without leave to download, only what is already there is used: nothing is fetched.
 TEST(install_uses_a_copy_downloaded_before_and_fetches_nothing_unasked) {
     CHECK(install_knows("claude-agent-acp") && !install_knows("something-else"));
-    char data[] = "/tmp/rev-install-test-XXXXXX";
+    char data[TEST_TEMP_PATH_MAX];
+    test_temp_path(data, "rev-install-test-XXXXXX");
     CHECK(mkdtemp(data) != NULL);
     setenv("REV_IGNORE_INSTALLED_PROGRAMS", "1", 1); // whatever this machine has in its PATH
     char progress[256];

@@ -23,7 +23,8 @@ static void *lock_waiter(void *arg) {
 
 // One holder at a time: a second one waits until the first lets go.
 TEST(os_lock_makes_the_second_holder_wait) {
-    char path[] = "/tmp/rev-lock-XXXXXX";
+    char path[TEST_TEMP_PATH_MAX];
+    test_temp_path(path, "rev-lock-XXXXXX");
     CHECK(os_temp_file(path));
     int lock = os_lock(path);
     CHECK(lock >= 0);
@@ -40,7 +41,8 @@ TEST(os_lock_makes_the_second_holder_wait) {
 
 // A program that ends while it holds the lock does not keep it.
 TEST(os_lock_is_given_back_when_its_holder_ends) {
-    char path[] = "/tmp/rev-lock-XXXXXX";
+    char path[TEST_TEMP_PATH_MAX];
+    test_temp_path(path, "rev-lock-XXXXXX");
     CHECK(os_temp_file(path));
     pid_t child = fork();
     CHECK(child >= 0);

@@ -53,9 +53,10 @@ PROP(settings_prop_saved_settings_load_back, 200) {
 `PROP(name, cases)` registers an ordinary unit test, so the runner's filter finds it by name;
 start the name with the area and put `_prop_` in it. A test of `src/app` calls `app_begin()`
 first (in `tests/test_app.c`): it gives the application its frame arena and a throwaway data
-folder under `/tmp`, so nothing of yours is read or written. The body gets `Prop *p`. `PROP_CHECK`,
-`PROP_CHECK_EQ` and `PROP_CHECK_STR` record a failure and carry on, as `CHECK` does, so the
-cleanup at the end still runs; `prop_failed(p)` says whether a check already failed.
+folder, removed when the run ends, so nothing of yours is read or written. The body gets
+`Prop *p`. `PROP_CHECK`, `PROP_CHECK_EQ` and `PROP_CHECK_STR` record a failure and carry on, as
+`CHECK` does, so the cleanup at the end still runs; `prop_failed(p)` says whether a check already
+failed.
 
 | Generator | Gives | Simplest value |
 | --- | --- | --- |

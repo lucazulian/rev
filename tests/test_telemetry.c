@@ -231,7 +231,7 @@ TEST(telemetry_threads) {
 }
 
 static void make_dir(char *dir) {
-    strcpy(dir, "/tmp/rev-tel-XXXXXX");
+    test_temp_path(dir, "rev-tel-XXXXXX");
     CHECK(mkdtemp(dir) != NULL);
 }
 

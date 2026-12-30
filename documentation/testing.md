@@ -20,6 +20,10 @@ builds the debug programs (ASan and UBSan) and runs `build/debug/rev_tests`: abo
 in about 15 seconds, with no window, so it works on a machine without a display. It prints
 `ok` or `FAIL` for each test and ends with the count of failures.
 
+What the tests write goes in one folder of the run, `/tmp/rev-tests-XXXXXX`, which is also their
+`TMPDIR`. A second process removes it when the run ends, also when a test fails, crashes or is
+interrupted. To look at what a test wrote, stop it in a debugger: nothing is left afterwards.
+
 | Tests | What they cover |
 | --- | --- |
 | `tests/test_base.c`, `test_utf8.c`, `test_json.c`, `test_regex.c`, `test_fuzzy.c`, `test_pool.c` | Arenas, arrays, strings, maps, Base64, UTF-8 and graphemes, JSON, regular expressions, fuzzy matching, the thread pool |

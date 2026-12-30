@@ -20,7 +20,7 @@ static const char *const k_cert_files[] = {"ca.pem",       "server.pem",  "serve
 
 // A fresh folder of certificates; false (and a failure recorded) when it cannot be made.
 static bool certs_make(char dir[64]) {
-    snprintf(dir, 64, "/tmp/rev_tls_XXXXXX");
+    test_temp_path(dir, "rev_tls_XXXXXX");
     if (!mkdtemp(dir)) {
         test_fail(__FILE__, __LINE__, "cannot make %s", dir);
         return false;

@@ -348,7 +348,8 @@ static void remove_tree(const char *path) {
 }
 
 TEST(review_against_a_branch) {
-    char dir[] = "/tmp/rev-review-XXXXXX";
+    char dir[TEST_TEMP_PATH_MAX];
+    test_temp_path(dir, "rev-review-XXXXXX");
     CHECK(mkdtemp(dir) != NULL);
     Arena *a = arena_new(0);
     if (!git_in(dir, (const char *[]){"init", "-q", "-b", "main", NULL})) {

@@ -20,7 +20,8 @@ static void app_begin(void) {
     static bool made;
     if (!made) {
         made = true;
-        static char dir[] = "/tmp/rev-tests-XXXXXX";
+        static char dir[TEST_TEMP_PATH_MAX];
+        test_temp_path(dir, "data-XXXXXX");
         if (!mkdtemp(dir)) {
             fprintf(stderr, "rev_tests: no temporary folder\n");
             exit(2);
@@ -2062,9 +2063,12 @@ static bool repo_make(char *dir) {
 
 // A repository made once and committed to again by each case.
 static const char *diff_repo(void) {
-    static char dir[] = "/tmp/rev-tests-repo-XXXXXX";
+    static char dir[TEST_TEMP_PATH_MAX];
     static bool made, ok;
-    if (!made) ok = repo_make(dir);
+    if (!made) {
+        test_temp_path(dir, "rev-tests-repo-XXXXXX");
+        ok = repo_make(dir);
+    }
     made = true;
     return ok ? dir : NULL;
 }
@@ -2091,7 +2095,8 @@ static const DFile *diff_file(const Diff *d, Str path) {
 
 // A hunk alone is a patch that takes its change back out of the worktree, as Revert does.
 static bool hunk_reverts(const char *dir, const DFile *f, const DHunk *h) {
-    char tmp[] = "/tmp/rev-tests-patch-XXXXXX";
+    char tmp[TEST_TEMP_PATH_MAX];
+    test_temp_path(tmp, "rev-tests-patch-XXXXXX");
     int fd = mkstemp(tmp);
     if (fd < 0) return false;
     close(fd);
@@ -2579,7 +2584,8 @@ TEST(diff_names_with_blanks_quotes_and_tabs) {
 // The person's git may be set to print other prefixes than a/ and b/, or none.
 TEST(diff_does_not_depend_on_the_prefixes_git_is_set_to) {
     app_begin();
-    char dir[] = "/tmp/rev-tests-prefix-XXXXXX";
+    char dir[TEST_TEMP_PATH_MAX];
+    test_temp_path(dir, "rev-tests-prefix-XXXXXX");
     CHECK(repo_make(dir));
     const char *mnemonic[] = {"config", "diff.mnemonicPrefix", "true", NULL};
     const char *none[] = {"config", "diff.noprefix", "true", NULL};
@@ -2765,7 +2771,8 @@ TEST(diff_patch_keeps_how_lines_end) {
 // Untracked files past the limit are not read, and are counted so that the review can say so.
 TEST(diff_counts_the_untracked_files_it_leaves_out) {
     app_begin();
-    char dir[] = "/tmp/rev-tests-many-XXXXXX";
+    char dir[TEST_TEMP_PATH_MAX];
+    test_temp_path(dir, "rev-tests-many-XXXXXX");
     CHECK(repo_make(dir));
     CHECK(os_write_file(fmt("%s/tracked.txt", dir), S("one\n")));
     CHECK(diff_repo_commit(dir));
@@ -2788,7 +2795,8 @@ TEST(diff_counts_the_untracked_files_it_leaves_out) {
 // did since: the revision compared with is where the two parted. Against HEAD it is HEAD.
 TEST(diff_old_rev_is_where_the_branch_left_the_base) {
     app_begin();
-    char dir[] = "/tmp/rev-tests-base-XXXXXX";
+    char dir[TEST_TEMP_PATH_MAX];
+    test_temp_path(dir, "rev-tests-base-XXXXXX");
     CHECK(repo_make(dir));
     Str parted, head, err = S("");
     const char *rev_head[] = {"rev-parse", "HEAD", NULL};

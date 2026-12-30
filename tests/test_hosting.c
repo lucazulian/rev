@@ -234,7 +234,7 @@ TEST(hosting_token_comes_from_the_environment_in_order) {
 
 // A program that answers as `gh auth token` does, or fails.
 static bool write_cli(char *path, const char *script) {
-    snprintf(path, 64, "/tmp/rev-hosting-cli-XXXXXX");
+    test_temp_path(path, "rev-hosting-cli-XXXXXX");
     if (!os_temp_file(path)) return false;
     return os_write_file(path, str_from_cstr(script)) && chmod(path, 0700) == 0;
 }
@@ -1594,12 +1594,12 @@ typedef struct Fake {
     Process *process;
     Arena *arena;
     HostClient client;
-    char log[64];
+    char log[TEST_TEMP_PATH_MAX];
 } Fake;
 
 static Fake fake_start(void) {
     Fake f = {.arena = arena_new(MB(1))};
-    snprintf(f.log, sizeof f.log, "/tmp/rev-hosting-log-XXXXXX");
+    test_temp_path(f.log, "rev-hosting-log-XXXXXX");
     CHECK(os_temp_file(f.log));
     char *argv[] = {REV_FAKE_GITHUB, "--log", f.log, NULL};
     f.process = process_start(argv, NULL, NULL, NULL, NULL);

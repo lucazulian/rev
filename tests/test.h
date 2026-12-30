@@ -11,6 +11,11 @@ typedef void (*TestFn)(void);
 void test_register(const char *name, TestFn fn);
 void test_fail(const char *file, int line, const char *fmt, ...) REV_PRINTF(3, 4);
 
+// The path of `name` in the folder of this run, which the runner removes when it ends, however
+// it ends. Whatever a test writes goes there; a name may be a template for mkdtemp.
+#define TEST_TEMP_PATH_MAX 64
+void test_temp_path(char path[TEST_TEMP_PATH_MAX], const char *name);
+
 #define TEST(name)                                                                                 \
     static void test_##name(void);                                                                 \
     __attribute__((constructor)) static void register_##name(void) {                               \
