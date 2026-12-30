@@ -1450,6 +1450,7 @@ enum {
 // --- when things were said ---------------------------------------------------------------------
 
 static bool flat_button(RectF box, const char *label, Color color, bool dropdown);
+static f32 flat_width(const char *label, bool dropdown);
 
 static void local_time(i64 ms, struct tm *out) {
     time_t s = (time_t)(ms / 1000);
@@ -1492,7 +1493,7 @@ static const char *length_text(i64 ms) {
 static bool rule_line(const char *text, const char *tip, bool undo, f32 x, f32 y, f32 w) {
     f32 line = fm(F_SMALL).line_height, air = px(10), cy = roundf(y + line * 0.5f);
     f32 tw = text_w(F_SMALL, CS(text));
-    f32 uw = undo ? text_w(F_SMALL, S("Undo")) + px(12) : 0;
+    f32 uw = undo ? flat_width("Undo", false) : 0;
     f32 all = tw + (undo ? px(6) + uw : 0);
     f32 tx = roundf(x + MAX((w - all) * 0.5f, 0));
     if (tx - air > x) draw_rect((RectF){x, cy, tx - air - x, MAX(1, px(1))}, T.border);
