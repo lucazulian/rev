@@ -112,7 +112,7 @@ Everything goes through the Makefile, a thin wrapper around CMake.
 | `make properties` | Every property test with `PROP_SCALE` times its cases (default 20), on `build/sanopt` |
 | `make mutate SRC=... FILTER=...` | Mutation testing of a source file against the tests matching `FILTER` (`tools/mutate.py`) |
 | `make werror` | The debug build with `-Werror`, in `build/werror` |
-| `make format` / `make format-check` | `clang-format` on `src/app`, applied or only checked |
+| `make format` / `make format-check` | `clang-format` on `src/app` and `tests`, applied or only checked |
 | `make check` | `format-check`, `werror`, `test`, in turn, stopping at the first failure |
 | `make ci-linux` | The Linux jobs of GitHub in a container of Ubuntu 24.04 (`packaging/ci/Dockerfile`): `make headless` with clang and `-Werror`, then with gcc, each in `build/ci-linux/<compiler>`. Needs Docker running. `CI_CC=gcc` runs one; `make ci-linux-shell` opens a shell there |
 | `make release` / `make run ARGS="review ."` | Optimised build without sanitizers, `build/release/rev`, and running it |
@@ -282,8 +282,9 @@ Breaking one of these is a design error, not a style issue.
 ## C conventions
 
 Formatting is `.clang-format` (LLVM base, 4 spaces, 100 columns, includes not sorted).
-`src/app` is formatted uniformly: `make format` rewrites only that folder and is safe to run.
-Never run `clang-format` on the other source folders: they are not formatted uniformly.
+`src/app` and `tests` are formatted uniformly: `make format` rewrites only those two folders
+and is safe to run. Never run `clang-format` on the other source folders: they are not
+formatted uniformly.
 
 - **Standard**: C11, with `_POSIX_C_SOURCE=200809L`, `_DARWIN_C_SOURCE` and `_DEFAULT_SOURCE`
   defined globally. Must build with clang on macOS; keep it buildable on Linux.
@@ -505,8 +506,10 @@ The one secret Rev handles is the GitHub token.
 - Never write a real token into a file, a script, a test or a log. Tests use a placeholder
   (`ghp_testtoken`) against the stand-in. The same holds for the key of a model: tests use
   `test-key` against `tests/fake_model.c`, and never ask a real service.
-- The token reaches git through the environment (`GIT_CONFIG_*`, set in `sync.c`), never the
-  command line, and reaches GitHub only over HTTPS (`hosting_token_allowed`). Keep both.
+- The token reaches git through the environment of that one git (`GIT_CONFIG_*`, given by
+  `repo_git_auth` in `repo.c`), never the command line and never Rev's own environment, which
+  every program Rev starts inherits. It reaches GitHub only over HTTPS
+  (`hosting_token_allowed`). Keep all three.
 - Never print the token, and never put it in an error shown to the person.
 - The saved token is the file `token` in the data folder, mode 0600. Do not read the person's
   data folder from a test or a script.

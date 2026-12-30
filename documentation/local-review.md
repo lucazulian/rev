@@ -34,8 +34,14 @@ Untracked files are part of the review, as added files; ignored files are not. T
 are: past them the review says "N more untracked files are not shown" under the last file, and
 Unreviewed says that instead of "All changes reviewed" when nothing else is left.
 
-Files are found under any name git allows: with blanks, quotes, backslashes, tabs, or letters
-outside ASCII.
+An untracked symbolic link is shown as git would keep it: one line, the path it names. What
+it leads to is not read, whether a file, a folder or nothing.
+
+Files are found under any name git allows: with blanks, quotes, colons, backslashes, tabs, or
+letters outside ASCII. That holds for the review, for the Files tree and for the search.
+
+Before the first commit the review compares with nothing: every file is new, whether added to
+git or not, and the tab names the branch the first commit will be on.
 
 When the tab opens, the base is the repository's main branch (`origin/HEAD`, else `main`,
 `master` or `develop`) when you are on another branch, and the last commit when you are on the
@@ -182,10 +188,17 @@ them until you push.
   labels or a template. Creating it was checked against the stand-in for GitHub only, never
   against github.com.
 - The editor inside Rev is plain: no syntax colors, no undo history beyond the text field's,
-  files up to 512 KB, text only.
+  files up to 512 KB, text only. Only a regular file is opened: for a symbolic link Rev says
+  "This file cannot be edited here", since its target may be outside the repository and
+  saving would put a file in place of the link.
 - Comments are kept per worktree, outside the repository: they are not shared with other
   people or machines, and deleting the data folder deletes them.
 - Comments cannot be edited or deleted, only resolved.
 - A comment, a reply or a Resolve that cannot be saved is not kept: Rev says why, a comment
   or a reply stays in its field, and the threads are shown as their file has them.
-- A repository with no commits yet cannot be reviewed.
+- A repository with no commits yet has no Commits, and its base cannot be chosen: there is
+  nothing to compare with but the empty tree. A unit test reads its diff; no scripted check
+  opens one.
+- The diff is the text git keeps: a program set in git to convert a file before comparing it
+  (`textconv`) is not run, and a submodule is shown as the change of its commit, whatever
+  `diff.submodule` says.

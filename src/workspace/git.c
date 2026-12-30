@@ -11,6 +11,11 @@
 #include <unistd.h>
 
 GitResult git_run(Arena *arena, const char *dir, const char *const *args) {
+    return git_run_env(arena, dir, args, NULL);
+}
+
+GitResult git_run_env(Arena *arena, const char *dir, const char *const *args,
+                      const char *const *env) {
     u32 n = 0;
     while (args[n]) n++;
     const char **argv = arena_alloc_n(arena, const char *, n + 6);
@@ -26,7 +31,8 @@ GitResult git_run(Arena *arena, const char *dir, const char *const *args) {
     int fd = mkstemp(errors);
     if (fd >= 0) close(fd);
     GitResult r = {.code = -1};
-    Process *p = process_start((char *const *)argv, dir, fd >= 0 ? errors : NULL, NULL, NULL);
+    Process *p = process_start_env((char *const *)argv, dir, fd >= 0 ? errors : NULL, NULL, NULL,
+                                   (char *const *)env);
     if (p) {
         ByteBuf out = {0};
         while (channel_receive(process_channel(p), &out)) os_sleep_ms(1);

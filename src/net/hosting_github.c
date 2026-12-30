@@ -1269,11 +1269,22 @@ static bool exchange(Arena *arena, const HttpRequest *req, u32 timeout_ms, Sink 
     return !problem;
 }
 
+// Whether an address is of the service the client talks to: the same scheme, host and port
+// as its API, which is where its GraphQL address is too.
+static bool same_service(Str api_base, Str url) {
+    HttpUrl a, b;
+    return http_parse_url(api_base, &a) && http_parse_url(url, &b) && a.https == b.https &&
+           a.port == b.port && eq_nocase(str_from_cstr(a.host), str_from_cstr(b.host));
+}
+
 bool hosting_send(Arena *arena, const HostClient *c, const HostRequest *req, HostResponse *out,
                   Str *error) {
     *out = (HostResponse){0};
     if (c->token.len && !hosting_token_allowed(req->url))
         return fail(arena, error, "the token is only sent over https");
+    // An address taken from an answer could name any host: the token does not go there.
+    if (c->token.len && !same_service(c->api_base, req->url))
+        return fail(arena, error, "the token is only sent to the service it is for");
     if (c->token.len && !token_ok(c->token)) return fail(arena, error, "the token is not one");
     ArenaMark scratch = scratch_begin(arena);
     HttpHeader headers[5];

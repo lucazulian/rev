@@ -90,7 +90,8 @@ section, or click it.
 | A local repository | Review `R`, Files `F`, Commits `C`, Discussion `D` |
 
 `G` a second time switches the menu to "in a new tab": `G` `F` shows the files here, `G` `G`
-`F` in a new tab. Cmd Click on a row does the same.
+`F` in a new tab. Cmd Click on a row does the same. A local repository has one tab: its
+sections always open in it.
 
 ### Scrolling
 
@@ -102,6 +103,8 @@ lines wider than the view (see [changes.md](changes.md)).
 ## Limits
 
 - Tabs cannot be reordered or pinned.
+- Only the last 20 closed tabs can be reopened, each on the page it showed, without its
+  history. A local repository that is open again is switched to instead.
 - A click on a scrollbar outside its thumb does nothing: it does not jump there, nor move by a
   page. Dragging a thumb is checked by unit tests of the scrolling itself; in the application it
   was looked at in pictures of the two bars of a local review's diff, and on no other list.

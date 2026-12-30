@@ -44,6 +44,11 @@ void rpc_peer_respond(RpcPeer *p, const JsonValue *id, Str result);
 void rpc_peer_fail(RpcPeer *p, const JsonValue *id, int code, const char *message);
 void rpc_peer_stop(RpcPeer *p);
 
+// The version of the program, as it tells it to a server or an agent ("clientInfo"). Set once
+// at the start, before any is started; "0" until then.
+void rpc_set_client_version(const char *version);
+const char *rpc_client_version(void);
+
 // --- the Model Context Protocol ---------------------------------------------------------
 
 typedef enum McpState { MCP_STARTING, MCP_READY, MCP_FAILED } McpState;
@@ -72,9 +77,12 @@ const McpTool *mcp_tool(const McpServer *s, u32 index);
 u64 mcp_call(McpServer *s, Str tool, Str arguments);
 // True once the call is over, one way or another; the text is in arena.
 bool mcp_result(McpServer *s, u64 call, Arena *arena, Str *text, bool *is_error);
+// Nobody waits for the call any more: the server is told to give it up
+// ("notifications/cancelled") and what it still answers is dropped.
+void mcp_cancel(McpServer *s, u64 call);
 void mcp_stop(McpServer *s);
 
-// The reading of answers, apart (also for the fuzzer).
+// The reading of answers, apart (also for the property tests).
 u32 mcp_parse_tools(const JsonValue *result, McpTool *out, u32 max);
 void mcp_tool_free(McpTool *t);
 Str mcp_parse_result(const JsonValue *result, Arena *arena, bool *is_error);

@@ -32,6 +32,9 @@ echo "== command line"
 check "--help names the commands" sh -c "'$REV' --help | grep -q 'rev review'"
 check "--version" sh -c "'$REV' --version | grep -q '^rev [0-9]'"
 check "an unknown command fails" sh -c "! '$REV' frobnicate"
+check "an unknown option fails, after a command too" sh -c "! '$REV' review . --frobnicate 2>/dev/null"
+check "--script without a file fails" sh -c "! '$REV' review . --script 2>/dev/null"
+check "a --size that is not one fails" sh -c "! '$REV' --size 10x-4 2>/dev/null"
 check "agent instructions" sh -c "'$REV' agent | grep -q 'rev agent wait'"
 check "the icon as a PNG" sh -c "'$REV' --write-icon '$OUT/icon.png' 64 && file '$OUT/icon.png' | grep -q '64 x 64'"
 
@@ -65,7 +68,8 @@ check "the launcher's results were drawn" picture launcher-search.bmp
 check "with its summary" grep -q '"body": "Looks good overall."' "$LOG"
 check "with the comment on src/main.c:4" grep -q '"path": "src/main.c", "line": 4, "side": "RIGHT", "body": "This needs a test."' "$LOG"
 check "as a comment, not an approval" grep -q '"event": "COMMENT"' "$LOG"
-check "Done, by a key of keymap.json, reached GitHub" grep -q 'DELETE /notifications/threads/102' "$LOG"
+check "submitting the review marked the pull request Done on GitHub" grep -q 'DELETE /notifications/threads/101' "$LOG"
+check "and a picture of the inbox was taken then" picture done.bmp
 if [ "$(uname)" = Darwin ]; then
     check "an item of the menu bar was chosen" grep -q '^menu Rev > About Rev: chosen' "$OUT/github.log"
     check "Back is grey with no history" grep -q '^menu Go > Back: disabled' "$OUT/github.log"
@@ -76,13 +80,14 @@ if [ "$(uname)" = Darwin ]; then
 fi
 check "Later, from the row under the pointer, marked the item" grep -q '"later_at": [1-9]' "$FIX/data/inbox.json"
 check "and the row was drawn with its buttons" picture row-later.bmp
-check "the second Done, from the row under the pointer, emptied the inbox" grep -q 'DELETE /notifications/threads/101' "$LOG"
+check "Done, from the row under the pointer, emptied the inbox" grep -q 'DELETE /notifications/threads/102' "$LOG"
 check "the empty inbox was drawn" picture empty.bmp
+check "and neither the pull request reviewed nor the issue is left in it" sh -c "test -f '$FIX/data/inbox.json' && ! grep -q '\"in_inbox\": true' '$FIX/data/inbox.json'"
 check "its Open Settings opened settings.json in a tab" picture settings-file.bmp
 check "in the dark theme" dark settings-file.bmp
 check "Save wrote what was typed" grep -q '^{"theme": "rev-light", "editor": "vi {file}"}' "$FIX/data/config/settings.json"
 check "and the light theme was applied at once" light settings-saved.bmp
-check "the outbox is empty" sh -c "! grep -q '\"kind\"' '$FIX/data/outbox.json'"
+check "the outbox is empty" sh -c "test -f '$FIX/data/outbox.json' && ! grep -q '\"kind\"' '$FIX/data/outbox.json'"
 check "the repository was cloned" test -f "$FIX/data/repos/acme/widgets.git/HEAD"
 check "what was reviewed is kept" sh -c "cat '$FIX'/data/review/*.json | grep -q '[0-9a-f]\{16\}'"
 
@@ -120,7 +125,7 @@ check "a heart was given to a comment on a line" grep -q 'addReaction.*"s": "PRR
 check "the menu of the face was drawn" picture reactions-menu.bmp
 check "and its rocket given to the review" grep -q 'addReaction.*"s": "PRR_801", "c": "ROCKET"' "$RLOG"
 check "each was sent once" sh -c "[ \$(grep -c 'Reaction(input' '$RLOG') -eq 4 ]"
-check "the outbox is empty" sh -c "! grep -q '\"kind\"' '$RFIX/data/outbox.json'"
+check "the outbox is empty" sh -c "test -f '$RFIX/data/outbox.json' && ! grep -q '\"kind\"' '$RFIX/data/outbox.json'"
 check "what GitHub then held was drawn" picture reactions-sent.bmp
 
 echo "== GitHub: comments, title, description, labels, assignees, auto-merge, the branch updated"
@@ -143,7 +148,7 @@ check "and an assignee" grep -q '^POST /repos/acme/widgets/issues/7/assignees {"
 check "the title was edited" grep -q '^PATCH /repos/acme/widgets/issues/7 {"title": "Own the name and scale it"}' "$ELOG"
 check "and the description" grep -q '^PATCH /repos/acme/widgets/issues/7 {"body": "A new description."}' "$ELOG"
 check "each was sent once" sh -c "[ \$(grep -c '^PATCH\|^PUT\|^DELETE\|^POST /repos\|Merge(input' '$ELOG') -eq 9 ]"
-check "the outbox is empty" sh -c "! grep -q '\"kind\"' '$EFIX/data/outbox.json'"
+check "the outbox is empty" sh -c "test -f '$EFIX/data/outbox.json' && ! grep -q '\"kind\"' '$EFIX/data/outbox.json'"
 check "what GitHub then held was drawn" picture edit-after.bmp
 
 echo "== GitHub: the outbox when a request goes wrong"
@@ -154,22 +159,25 @@ check "the run ended well" test $? -eq 0
 OLOG=$OFIX/requests.log
 check "a title refused by a server error was sent again, and the title after it waited for it" sh -c "[ \"\$(grep '^PATCH /repos/acme/widgets/issues/7 ' '$OLOG' | cut -d' ' -f4-5 | tr '\n' ' ')\" = '\"First title\"} \"First title\"} \"Second title\"} ' ]"
 check "a comment still being sent at Quit was sent once" sh -c "[ \$(grep -c '\"Slow answer\"' '$OLOG') -eq 1 ]"
-check "and is not left in the outbox to be sent again" sh -c "! grep -q '\"kind\"' '$OFIX/data/outbox.json'"
+check "and is not left in the outbox to be sent again" sh -c "test -f '$OFIX/data/outbox.json' && ! grep -q '\"kind\"' '$OFIX/data/outbox.json'"
 FAKE_OUTBOX=1 "$HERE/run.sh" "$OFIX" "$(script outbox-lost.script)" </dev/null >"$OUT/outbox-lost.log" 2>&1
 check "the run ended well" test $? -eq 0
 check "a comment answered with a server error was not sent a second time" sh -c "[ \$(grep -c '\"Lost answer\"' '$OLOG') -eq 1 ]"
 check "it is kept as failed, saying GitHub may have taken it" grep -q '"error": "GitHub may have taken it' "$OFIX/data/outbox.json"
 check "with the account that made it" grep -q '"login": "tester"' "$OFIX/data/outbox.json"
+check "the pull request was drawn with it" picture outbox-lost.bmp
 
 echo "== GitHub: a pull request merged without a notification"
 MFIX=$WORK/merged-fixture
 "$HERE/make_fixture.sh" "$MFIX" >/dev/null || { echo "the fixture could not be made"; exit 1; }
+mkdir -p "$MFIX/data/config"
+printf '[{"context": "inbox", "bindings": {"x": "done"}}]\n' > "$MFIX/data/config/keymap.json"
 FAKE_MERGED=1 "$HERE/run.sh" "$MFIX" "$(script merged.script)" </dev/null >"$OUT/merged.log" 2>&1
 check "the run ended well" test $? -eq 0
+check "Done, by a key of keymap.json, reached GitHub" grep -q 'DELETE /notifications/threads/102' "$MFIX/requests.log"
 check "the states of the inbox's items were asked in one request" grep -q '^POST /graphql .*i0:repository(owner:.*isDraft' "$MFIX/requests.log"
 check "the pull request merged meanwhile was fetched again" grep -q '"merged": *true' "$MFIX/data/cache/acme_widgets_7.json"
 check "and the inbox was drawn" picture merged.bmp
-check "the pull request was drawn with it" picture outbox-lost.bmp
 
 echo "== GitHub: the checks of a pull request, while one runs"
 CFIX=$WORK/checks-fixture
@@ -180,6 +188,8 @@ check "the log of the job that failed was asked for" grep -q '^GET /repos/acme/w
 check "and the section was drawn with it" picture checks-log.bmp
 check "the checks were asked again by themselves" sh -c "[ \$(grep -c '^GET /repos/acme/widgets/commits/.*/check-runs' '$CFIX/requests.log') -ge 3 ]"
 check "the pull request was fetched again when the last check ended" sh -c "! grep -q in_progress '$CFIX/data/cache/acme_widgets_7.json'"
+check "Done, pressed on the pull request's own page, reached GitHub" grep -q 'DELETE /notifications/threads/101' "$CFIX/requests.log"
+check "and took it out of the inbox" sh -c "! grep -A12 '\"number\": 7' '$CFIX/data/inbox.json' | grep -q '\"in_inbox\": true'"
 
 echo "== a pull request created from a local review"
 # The branch is on GitHub: origin names github.com, and its remote branch is written by hand.
@@ -284,6 +294,8 @@ check "what was said about the second went to the model" grep -q '"text": "On pr
 check "and the proposal, written again, was sent on its two lines" grep -q '"line": 2, "side": "RIGHT", "start_line": 1, "start_side": "RIGHT", "body": "Please add a test for this line."' "$ALOG"
 check "the proposed summary is the text of the review" grep -q '"event": "COMMENT", "body": "Good, with two remarks."' "$ALOG"
 check "nothing else was sent: one review" test "$(grep -c 'POST /repos/acme/widgets/pulls/7/reviews' "$ALOG")" -eq 1
+check "a changed setting was drawn in the conversation, with Undo" picture agent-undo.bmp
+check "and Undo took its mark away" sh -c "! grep -q '\"text\": \"Follow o' '$TALK'"
 check "the key of the model is in no file" sh -c "! grep -rq 'test-key' '$AFIX/data'"
 git -C "$AFIX/work" status --short > "$OUT/agent-before.txt"
 "$HERE/run.sh" "$AFIX" "$(script agent-local.script)" review "$AFIX/work" </dev/null >"$OUT/agent-local.log" 2>&1
@@ -341,7 +353,7 @@ check "and the requests to the server" sh -c "grep -q '\"github\"' '$TFIX'/data/
 check "a session that ended well leaves no lock" sh -c "test -d '$TFIX/data/diagnostics' && ! ls '$TFIX'/data/diagnostics/session-*.lock >/dev/null 2>&1"
 check "without telemetry in the settings nothing is written" sh -c "! test -e '$FIX/data/diagnostics' && ! test -e '$FIX/data/telemetry'"
 
-for log in "$OUT/github.log" "$OUT/drafts.log" "$OUT/local.log" "$OUT/revert.log" "$OUT/agent-panel.log" "$OUT/agent-local.log" "$OUT/agent-compose.log" "$OUT/telemetry.log"; do
+for log in "$OUT"/*.log; do
     if grep -q "ERROR: \(Address\|UndefinedBehavior\)Sanitizer\|runtime error:" "$log"; then
         echo "  FAIL  sanitizer report in $log"; FAILED=1
     fi

@@ -98,24 +98,27 @@ bool ai_spawn(const AiSpawn *spec, AiChild *out) {
     return true;
 }
 
-static bool wait_exit(pid_t pid, u32 ms, int *status) {
+// Whether the child has ended, without taking its status: until that is taken its process
+// group keeps its number, so a signal to the group cannot reach a stranger's.
+static bool wait_ended(pid_t pid, u32 ms) {
     for (u32 waited = 0;; waited += 5) {
-        pid_t r = waitpid(pid, status, WNOHANG);
-        if (r == pid || (r < 0 && errno == ECHILD)) return true;
+        siginfo_t info = {0};
+        int r = waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT);
+        if ((r == 0 && info.si_pid == pid) || (r < 0 && errno == ECHILD)) return true;
         if (waited >= ms) return false;
         os_sleep_ms(5);
     }
 }
 
 int ai_reap(pid_t pid, u32 grace_ms) {
-    int status = -1, ignored;
-    bool gone = wait_exit(pid, grace_ms, &status);
+    bool gone = wait_ended(pid, grace_ms);
     kill(-pid, SIGTERM); // also whatever it left behind
-    if (!gone && !wait_exit(pid, 200, &ignored)) {
-        kill(-pid, SIGKILL);
-        waitpid(pid, NULL, 0);
-    }
-    return gone && status != -1 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    if (!gone && !wait_ended(pid, 200)) kill(-pid, SIGKILL);
+    int status = -1;
+    pid_t r;
+    do r = waitpid(pid, &status, 0);
+    while (r < 0 && errno == EINTR);
+    return gone && r == pid && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
 struct AiProcess {

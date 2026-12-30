@@ -11,6 +11,12 @@ signed one GraphQL's bodyHTML gives, as GitHub does. Reactions are read and give
 GraphQL, by the node ids REST names. Titles, descriptions, comments, labels and assignees can be
 changed, auto-merge turned on and off, the branch of #7 updated and pull requests created.
 
+It is strict where GitHub is, so that a wrong request fails a test: 401 for anything but a
+picture asked without the token of the tests, 400 for a body that is not a JSON object, 405 for
+the wrong method on a review, a merge or a notification, 422 for a review with nothing in it or
+with a comment on a line the diff of #7 does not have. A picture asked for with the token is
+refused and written to images.log as TOKEN.
+
 With FAKE_EDIT=1 in its environment, the person has a comment on #7 and a reply in its first
 thread, and the branch of #7 is behind its base.
 
@@ -20,6 +26,8 @@ answered 502; the comment "Slow answer" is answered after a second.
 
 With FAKE_MERGED=1, #7 is merged by someone else when the notifications are asked for the
 second time, and no notification says so: only the states asked over GraphQL do.
+
+With FAKE_DRAFT=1, #7 is a draft, until it is marked ready for review.
 
 With FAKE_CHECKS=1, the check "lint" of #7, which runs, has passed eight seconds after the checks
 were first asked for.
@@ -76,6 +84,34 @@ EDIT = bool(os.environ.get("FAKE_EDIT"))
 OUTBOX = bool(os.environ.get("FAKE_OUTBOX"))
 MERGED = bool(os.environ.get("FAKE_MERGED"))
 CHECKS = bool(os.environ.get("FAKE_CHECKS"))
+DRAFT = bool(os.environ.get("FAKE_DRAFT"))
+# The tokens of the tests and of `make demo`.
+TOKENS = ("Bearer ghp_testtoken", "Bearer ghp_demotoken")
+
+
+def diff_lines():
+    """The lines a review may comment on: (path, side, line) for every line of the diff of #7."""
+    out, path, old, new = set(), None, 0, 0
+    for line in git("diff", "--no-color", "--no-ext-diff", "-U3", BASE + "..." + HEAD).split("\n"):
+        if line.startswith("+++ "):
+            path = line[6:] if line.startswith("+++ b/") else None
+        elif line.startswith("@@"):
+            m = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)", line)
+            old, new = int(m.group(1)), int(m.group(2))
+        elif path and line.startswith("+") and not line.startswith("+++"):
+            out.add((path, "RIGHT", new))
+            new += 1
+        elif path and line.startswith("-") and not line.startswith("---"):
+            out.add((path, "LEFT", old))
+            old += 1
+        elif path and line.startswith(" "):
+            out.add((path, "RIGHT", new))
+            out.add((path, "LEFT", old))
+            old, new = old + 1, new + 1
+    return out
+
+
+DIFF_LINES = diff_lines()
 # What GitHub keeps of the job "test (linux)": a time before each line, the markers of groups
 # and of an error, and colours.
 JOB_LOG = "".join("2026-01-31T12:00:%02d.1234567Z %s\n" % (i, line) for i, line in enumerate([
@@ -96,7 +132,7 @@ state = {
     "polls": 0,
     "checks_first_asked": 0,
     "refused": False,
-    "pull_state": "open", "merged": False, "issue_state": "open",
+    "pull_state": "open", "merged": False, "issue_state": "open", "draft": DRAFT,
     "issue_comments": {
         7: [{"id": 501, "node_id": "IC_501", "user": user("grace"), "created_at": iso(20 * H),
              "body": "Could @tester take a look? The `strdup` needs a matching `free`."}],
@@ -205,7 +241,7 @@ def base_issue(n):
                 "state": state["pull_state"], "node_id": "PR_7", "created_at": iso(D),
                 "updated_at": iso(H), "comments": len(state["issue_comments"][7]),
                 "labels": [{"name": "enhancement"}], "html_url": "https://github.com/acme/widgets/pull/7",
-                "pull_request": {"url": "x"}, "draft": False,
+                "pull_request": {"url": "x"}, "draft": state["draft"],
                 "body": "The widget now **owns** its name, and there is `widget_scale`.\n\n- [x] copy the name\n- [x] free it\n- [ ] tests\n\n"
                         "Build <img src=\"http://127.0.0.1:%d/images/badge.png\" alt=\"passing\">\n\n"
                         "![How the name is owned](http://127.0.0.1:%d/images/diagram.png)\n\n"
@@ -232,7 +268,7 @@ def pull_json(n=7):
                 "html_url": "https://github.com/acme/widgets/pull/%d" % n}
     am = state["auto_merge"]
     return {"number": 7, "node_id": "PR_7", "state": state["pull_state"], "merged": state["merged"],
-            "draft": False, "title": issue_json(7)["title"], "user": user("grace"),
+            "draft": state["draft"], "title": issue_json(7)["title"], "user": user("grace"),
             "head": {"ref": "feature/scale", "sha": HEAD, "repo": {"full_name": "acme/widgets"}},
             "base": {"ref": "main", "sha": BASE, "repo": {"full_name": "acme/widgets"}},
             "mergeable": True, "mergeable_state": "behind" if state["behind"] else "blocked",
@@ -270,7 +306,8 @@ def states_answer(query):
         item = None
         if (owner, repo, number) == ("acme", "widgets", "7"):
             merged = state["merged"]
-            item = {"pull": "MERGED" if merged else state["pull_state"].upper(), "isDraft": False}
+            item = {"pull": "MERGED" if merged else state["pull_state"].upper(),
+                    "isDraft": state["draft"]}
         elif (owner, repo, number) == ("acme", "widgets", "3"):
             item = {"issue": state["issue_state"].upper()}
         out[alias] = {"item": item}
@@ -313,15 +350,34 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n) if n else b""
         try:
-            return json.loads(raw) if raw else {}
+            out = json.loads(raw) if raw else {}
         except ValueError:
-            return {}
+            return None
+        return out if isinstance(out, dict) else None
+
+    def authorized(self):
+        return self.headers.get("Authorization") in TOKENS
+
+    def picture_without_token(self, path):
+        """Whether a picture is asked as it must be: the token is never sent with one."""
+        if self.headers.get("Authorization") is None:
+            return True
+        with open(FIX + "/images.log", "a") as f:
+            f.write("TOKEN %s\n" % path)
+        self.send(400, {"message": "A picture was asked for with the token"})
+        return False
 
     def do_GET(self):
         u = urlparse(self.path)
         p, q = u.path.rstrip("/"), parse_qs(u.query)
         page = int(q.get("page", ["1"])[0])
         parts = p.split("/")[1:]
+        picture = (parts[:2] in (["user-attachments", "assets"], ["private-user-images", "1"])
+                   or (p.endswith(".png") and len(parts) in (1, 2)))
+        if picture and not self.picture_without_token(self.path):
+            return
+        if not picture and not self.authorized():
+            return self.send(401, {"message": "Bad credentials"})
         if p == "/user":
             return self.send(200, user(ME))
         if parts[:2] in (["user-attachments", "assets"], ["private-user-images", "1"]):
@@ -434,6 +490,11 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         p = u.path.rstrip("/")
         b = self.body()
+        if not self.authorized():
+            return self.send(401, {"message": "Bad credentials"})
+        if b is None:
+            log(method, p, "not JSON")
+            return self.send(400, {"message": "Problems parsing JSON"})
         log(method, p, b)
         parts = p.split("/")[1:]
         if OUTBOX and b.get("title") == "First title" and not state["refused"]:
@@ -463,6 +524,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(200, {"data": None, "errors": [{"message": "Bad pull request"}]})
                 state["auto_merge"] = vs["m"].lower()
                 return self.send(200, {"data": {"enablePullRequestAutoMerge": {"clientMutationId": None}}})
+            if "markPullRequestReadyForReview(" in query:
+                named = vs.get("p") or "".join(re.findall(r'pullRequestId:\s*"([^"]*)"', query))
+                if named != "PR_7":
+                    return self.send(200, {"data": None, "errors": [{"message": "Bad pull request"}]})
+                state["draft"] = False
+                return self.send(200, {"data": {"markPullRequestReadyForReview": {"clientMutationId": None}}})
             if "disablePullRequestAutoMerge(" in query:
                 state["auto_merge"] = None
                 return self.send(200, {"data": {"disablePullRequestAutoMerge": {"clientMutationId": None}}})
@@ -483,6 +550,9 @@ class Handler(BaseHTTPRequestHandler):
                 state["resolved"][tid] = True
             return self.send(200, {"data": {"ok": {"thread": {"id": "T_" + tid}}}})
         if parts[:2] == ["notifications", "threads"]:
+            # DELETE marks as done, PATCH as read; Rev only ever asks the first.
+            if method != "DELETE" or len(parts) != 3:
+                return self.send(405, {"message": "Method Not Allowed"})
             state["notifications"][parts[2]] = False
             return self.send(204, {})
         if parts[:3] == ["repos", "acme", "widgets"]:
@@ -572,6 +642,18 @@ class Handler(BaseHTTPRequestHandler):
                 state["review_comments"].append(c)
                 return self.send(201, c)
             if rest == ["pulls", "7", "reviews"]:
+                if method != "POST":
+                    return self.send(405, {"message": "Method Not Allowed"})
+                comments = b.get("comments") or []
+                if not comments and not b.get("body") and b.get("event") != "APPROVE":
+                    return self.send(422, {"message": "Unprocessable Entity: the review is empty"})
+                for c in comments:
+                    side = c.get("side", "RIGHT")
+                    start = c.get("start_line")
+                    if ((c.get("path"), side, c.get("line")) not in DIFF_LINES or not c.get("body")
+                            or (start is not None and (c.get("path"), c.get("start_side", side), start)
+                                not in DIFF_LINES)):
+                        return self.send(422, {"message": "Unprocessable Entity: pull_request_review_thread.line must be part of the diff"})
                 ev = {"APPROVE": "APPROVED", "REQUEST_CHANGES": "CHANGES_REQUESTED"}.get(b.get("event"), "COMMENTED")
                 r = {"id": nid, "node_id": "PRR_%d" % nid, "user": user(ME), "state": ev,
                      "submitted_at": iso(0),
@@ -587,6 +669,12 @@ class Handler(BaseHTTPRequestHandler):
                         "diff_hunk": "@@", "body": c.get("body", "")})
                 return self.send(200, r)
             if rest == ["pulls", "7", "merge"]:
+                if method != "PUT":
+                    return self.send(405, {"message": "Method Not Allowed"})
+                if state["draft"] or state["pull_state"] != "open":
+                    return self.send(405, {"message": "Pull Request is not mergeable"})
+                if b.get("merge_method") not in ("squash", "merge", "rebase"):
+                    return self.send(422, {"message": "Invalid merge method"})
                 state["pull_state"], state["merged"] = "closed", True
                 return self.send(200, {"merged": True, "sha": HEAD})
         self.send(404, {"message": "Not Found"})
@@ -605,5 +693,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     print("fake GitHub on http://127.0.0.1:%d (repository acme/widgets)" % PORT, flush=True)
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    # For tests/run.sh: the port is held, by this server and no other.
+    open(FIX + "/server.ready", "w").close()
+    server.serve_forever()

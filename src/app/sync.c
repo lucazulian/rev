@@ -2,7 +2,6 @@
 // belongs to, the notifications, the items, the clones, and the outbox of what the person did.
 #include "app/app.h"
 
-#include "base/base64.h"
 #include "platform/os.h"
 
 #include <ctype.h>
@@ -62,17 +61,6 @@ static void connect_run(void *arg) {
     arena_free(a);
 }
 
-static void git_auth_env(void) {
-    Arena *a = arena_new(KB(8));
-    Str pair = str_fmt(a, "x-access-token:%s", g.token);
-    Str b64 = base64_encode(a, pair);
-    setenv("GIT_CONFIG_COUNT", "1", 1);
-    setenv("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader", 1);
-    setenv("GIT_CONFIG_VALUE_0", str_fmt(a, "Authorization: Basic %.*s", STR_ARG(b64)).ptr, 1);
-    setenv("GIT_TERMINAL_PROMPT", "0", 1);
-    arena_free(a);
-}
-
 static void connect_done(void *arg) {
     ConnectJob *j = arg;
     g.connecting = false;
@@ -81,8 +69,12 @@ static void connect_done(void *arg) {
         snprintf(g.login, sizeof g.login, "%s", j->login);
         g.connected = true;
         g.connect_error[0] = 0;
-        if (!j->from_cli && !getenv("REV_TOKEN")) token_save();
-        git_auth_env();
+        // The token the command line gives is asked of it again at each start: one saved
+        // before, which no longer works, would be tried first and fail every time.
+        if (j->from_cli)
+            token_forget();
+        else if (!getenv("REV_TOKEN"))
+            token_save();
         g.next_poll_ns = 0;
         // The person is known now: which of the items seen they reviewed.
         history_start();
@@ -121,6 +113,7 @@ static void cache_path(const char *owner, const char *repo, u32 number, char *ou
 typedef struct ItemJob {
     Item *it;
     char owner[64], repo[104], login[64];
+    char token[HOST_MAX_TOKEN + 1];
     u32 number;
     ItemKind kind;
     i64 done_at;
@@ -183,7 +176,7 @@ static void item_job_run(void *arg) {
     Arena *a = arena_new(MB(1));
     Str doc, error = S("");
     ItemKind kind = j->kind;
-    if (gh_fetch_item(a, j->owner, j->repo, j->number, &kind, &doc, &error)) {
+    if (gh_fetch_item(a, j->token, j->owner, j->repo, j->number, &kind, &doc, &error)) {
         char path[1200];
         cache_path(j->owner, j->repo, j->number, path, sizeof path);
         os_write_file(path, doc);
@@ -205,6 +198,7 @@ void sync_item(Item *it) {
     snprintf(j->owner, sizeof j->owner, "%s", it->owner);
     snprintf(j->repo, sizeof j->repo, "%s", it->repo);
     snprintf(j->login, sizeof j->login, "%s", g.login);
+    snprintf(j->token, sizeof j->token, "%s", g.token);
     j->number = it->number;
     j->kind = it->kind;
     j->done_at = it->done_at;
@@ -212,21 +206,40 @@ void sync_item(Item *it) {
     run_job("Item", item_job_run, j);
 }
 
-void sync_item_cached(Item *it) {
+// The item as the cache has it, read against its done_at of now; NULL when it is not there.
+static ItemData *item_read_cache(const Item *it, ItemKind *kind) {
     char path[1200];
     cache_path(it->owner, it->repo, it->number, path, sizeof path);
     Arena *a = arena_new(MB(1));
     Str doc;
+    ItemData *d = NULL;
     if (os_read_file(a, path, &doc)) {
-        ItemKind kind = it->kind;
-        ItemData *d = gh_parse_item(doc, &kind, it->done_at, g.login);
-        if (d) {
-            i64 fetched = os_file_info(path).mtime_ns / 1000000000ll;
-            item_apply(it, d, kind);
-            d->fetched = fetched;
-        }
+        *kind = it->kind;
+        d = gh_parse_item(doc, kind, it->done_at, g.login);
+        if (d) d->fetched = os_file_info(path).mtime_ns / 1000000000ll;
     }
     arena_free(a);
+    return d;
+}
+
+void sync_item_cached(Item *it) {
+    ItemKind kind;
+    ItemData *d = item_read_cache(it, &kind);
+    if (!d) return;
+    i64 fetched = d->fetched;
+    item_apply(it, d, kind);
+    d->fetched = fetched;
+}
+
+// The same data counted again from another done_at: nothing was fetched, so the generation
+// stays, and with it what is shown over the data until a fetch (g.applied, g.reacted), and
+// the checks stay too.
+static void item_recount(Item *it) {
+    ItemKind kind;
+    ItemData *d = item_read_cache(it, &kind);
+    if (!d) return;
+    item_data_free(it->d);
+    it->d = d;
 }
 
 // --- the checks of a pull request on screen
@@ -235,6 +248,7 @@ void sync_item_cached(Item *it) {
 typedef struct ChecksJob {
     Item *it;
     char owner[64], repo[104], head[72];
+    char token[HOST_MAX_TOKEN + 1];
     CheckSet *set;
     char error[160];
 } ChecksJob;
@@ -270,7 +284,7 @@ static void checks_job_run(void *arg) {
     ByteBuf pages = {0};
     Str error = S("");
     Str url = str_fmt(a, "/repos/%s/%s/commits/%s/check-runs", j->owner, j->repo, j->head);
-    if (!gh_pages(a, url, 3, &pages, &error)) {
+    if (!gh_pages(a, j->token, url, 3, &pages, &error)) {
         copy_str(j->error, sizeof j->error, error);
     } else {
         j->set = gh_parse_checks((Str){(char *)pages.items, pages.len}, CS(j->head));
@@ -289,6 +303,7 @@ void sync_checks(Item *it) {
     snprintf(j->owner, sizeof j->owner, "%s", it->owner);
     snprintf(j->repo, sizeof j->repo, "%s", it->repo);
     copy_str(j->head, sizeof j->head, it->d->head_sha);
+    snprintf(j->token, sizeof j->token, "%s", g.token);
     it->checks_loading = true;
     it->checks_asked = (i64)time(NULL);
     run_job("Checks", checks_job_run, j);
@@ -311,6 +326,8 @@ typedef struct RepoTask {
     char owner[64], repo[104];
     u32 number; // a pull request whose commits are wanted; 0: the branches
     char base_ref[200];
+    // Of the account connected when the task starts: none after Disconnect.
+    char token[HOST_MAX_TOKEN + 1];
     bool ok;
     char error[240];
 } RepoTask;
@@ -346,8 +363,8 @@ static void remote_url(const char *owner, const char *repo, char *out, usize cap
         snprintf(out, cap, "https://github.com/%s/%s.git", owner, repo);
 }
 
-bool sync_fetch_pull_refs(Arena *arena, const char *owner, const char *repo, u32 number,
-                          const char *base_ref, Str *error) {
+bool sync_fetch_pull_refs(Arena *arena, const char *token, const char *owner, const char *repo,
+                          u32 number, const char *base_ref, Str *error) {
     char dir[1024];
     repo_clone_dir(owner, repo, dir, sizeof dir);
     Str out, err;
@@ -365,7 +382,7 @@ bool sync_fetch_pull_refs(Arena *arena, const char *owner, const char *repo, u32
         args[n++] = "+refs/heads/*:refs/heads/*";
     }
     args[n] = NULL;
-    if (!repo_git_auth(arena, dir, &out, &err, args)) {
+    if (!repo_git_auth(arena, token, dir, &out, &err, args)) {
         *error = err.len ? err : S("git fetch failed");
         return false;
     }
@@ -401,14 +418,14 @@ static void task_run(void *arg) {
         if (slash) *slash = 0;
         mkdir(parent, 0700);
         const char *args[] = {"clone", "--bare", "--quiet", url, dir, NULL};
-        if (!repo_git_auth(a, parent, &out, &err, args)) {
+        if (!repo_git_auth(a, t->token, parent, &out, &err, args)) {
             t->ok = false;
             copy_str(t->error, sizeof t->error, err.len ? err : S("git clone failed"));
         }
     }
     if (t->ok) {
         Str error = S("");
-        if (!sync_fetch_pull_refs(a, t->owner, t->repo, t->number, t->base_ref, &error)) {
+        if (!sync_fetch_pull_refs(a, t->token, t->owner, t->repo, t->number, t->base_ref, &error)) {
             t->ok = false;
             copy_str(t->error, sizeof t->error, error);
         }
@@ -422,6 +439,7 @@ static void task_start_next(void) {
     RepoTask *t = g_tasks.items[0];
     array_remove(&g_tasks, 0);
     g_task_running = true;
+    snprintf(t->token, sizeof t->token, "%s", g.connected ? g.token : "");
     snprintf(g_running_owner, sizeof g_running_owner, "%s", t->owner);
     snprintf(g_running_repo, sizeof g_running_repo, "%s", t->repo);
     run_job("Git", task_run, t);
@@ -514,6 +532,7 @@ typedef struct PollJob {
     StateRef states[STATE_REFS_MAX];
     u32 state_count;
     char login[64];
+    char token[HOST_MAX_TOKEN + 1];
     bool own_pulls, own_issues;
     bool ok;
     char error[300];
@@ -530,16 +549,19 @@ static u32 trailing_number(Str url) {
 static bool split_full_name(Str full, char *owner, usize ocap, char *repo, usize rcap) {
     usize slash = str_find_char(full, '/');
     if (slash == STR_NPOS) return false;
-    copy_str(owner, ocap, str_sub(full, 0, slash));
-    copy_str(repo, rcap, str_sub(full, slash + 1, full.len));
-    return owner[0] && repo[0];
+    Str o = str_sub(full, 0, slash), r = str_sub(full, slash + 1, full.len);
+    // What GitHub names them, and nothing a path could be made of: they name files here.
+    if (!gh_name_ok(o) || !gh_name_ok(r) || o.len >= ocap || r.len >= rcap) return false;
+    copy_str(owner, ocap, o);
+    copy_str(repo, rcap, r);
+    return true;
 }
 
 static void poll_own(PollJob *j, Arena *a, const char *what, ItemKind kind) {
     Str body, error;
     Str url = str_fmt(a, "/search/issues?q=is:open+is:%s+author:%s+archived:false&per_page=50",
                       what, j->login);
-    if (!gh_call(a, "GET", url, S(""), &body, NULL, &error)) return;
+    if (!gh_call_as(a, j->token, "GET", url, S(""), &body, NULL, &error)) return;
     JsonValue *v = json_parse(a, body, NULL);
     JsonValue *items = json_get(v, "items");
     for (u32 i = 0; items && i < items->item_count; i++) {
@@ -563,7 +585,7 @@ static void poll_run(void *arg) {
     Arena *a = arena_new(MB(1));
     ByteBuf pages = {0};
     Str error = S("");
-    if (gh_pages(a, S("/notifications?all=false"), 4, &pages, &error)) {
+    if (gh_pages(a, j->token, S("/notifications?all=false"), 4, &pages, &error)) {
         j->ok = true;
         JsonValue *v = json_parse(a, (Str){(char *)pages.items, pages.len}, NULL);
         for (u32 p = 0; v && p < v->item_count; p++) {
@@ -596,8 +618,8 @@ static void poll_run(void *arg) {
         // Without an answer the states stay unknown, and are asked again at the next poll.
         Str body;
         if (j->state_count &&
-            gh_call(a, "POST", S("/graphql"), gh_states_request(a, j->states, j->state_count),
-                    &body, NULL, &error))
+            gh_call_as(a, j->token, "POST", S("/graphql"),
+                       gh_states_request(a, j->states, j->state_count), &body, NULL, &error))
             gh_states_parse(a, body, j->states, j->state_count);
     } else {
         copy_str(j->error, sizeof j->error, error);
@@ -606,9 +628,12 @@ static void poll_run(void *arg) {
     arena_free(a);
 }
 
+static void applied_purge(void);
+
 static void poll_done(void *arg) {
     PollJob *j = arg;
     g.syncing = false;
+    applied_purge();
     g.last_sync = (i64)time(NULL);
     if (j->ok) {
         g.last_sync_ok = g.last_sync;
@@ -671,6 +696,7 @@ static void poll_start(void) {
     PollJob *j = calloc(1, sizeof *j);
     ASSERT(j);
     snprintf(j->login, sizeof j->login, "%s", g.login);
+    snprintf(j->token, sizeof j->token, "%s", g.token);
     j->own_pulls = g.settings.own_pulls;
     j->own_issues = g.settings.own_issues;
     // What is merged stays merged; what is not yet read is fetched whole anyway.
@@ -768,31 +794,42 @@ static void out_free(OutEntry *e) {
     free(e);
 }
 
-const OutEntry *out_next_shown(const Item *it, usize *i) {
-    if (*i == 0) {
-        // What GitHub took and the item's data now has, or that is too old to matter.
-        u64 now = os_now_ns();
-        for (usize k = 0; k < g.applied.len;) {
-            OutEntry *e = g.applied.items[k];
-            Item *of = item_find(e->owner, e->repo, e->number);
-            if (now >= e->until_ns || !of || of->generation >= e->until_generation) {
-                array_remove(&g.applied, k);
-                out_free(e);
-                continue;
-            }
+// Whether a change GitHub took is no longer shown over the item's data: the data now has it,
+// or it is too old to matter.
+static bool applied_over(const OutEntry *e, u64 now) {
+    const Item *of = item_find(e->owner, e->repo, e->number);
+    return now >= e->until_ns || !of || of->generation >= e->until_generation;
+}
+
+// Frees the applied changes that are over. Called between passes, from the completions of the
+// jobs: a view walking them with out_next_shown may hold one of them.
+static void applied_purge(void) {
+    u64 now = os_now_ns();
+    for (usize k = 0; k < g.applied.len;) {
+        OutEntry *e = g.applied.items[k];
+        if (!applied_over(e, now)) {
             k++;
+            continue;
         }
+        array_remove(&g.applied, k);
+        out_free(e);
     }
+}
+
+const OutEntry *out_next_shown(const Item *it, usize *i) {
+    u64 now = os_now_ns();
     for (;;) {
         const OutEntry *e;
         // GitHub took the applied ones first: they come before what still waits.
-        if (*i < g.applied.len)
+        bool applied = *i < g.applied.len;
+        if (applied)
             e = g.applied.items[*i];
         else if (*i < g.applied.len + g.outbox.len)
             e = g.outbox.items[*i - g.applied.len];
         else
             return NULL;
         (*i)++;
+        if (applied && applied_over(e, now)) continue;
         if (e->number == it->number && strcasecmp(e->owner, it->owner) == 0 &&
             strcasecmp(e->repo, it->repo) == 0)
             return e;
@@ -811,6 +848,7 @@ static void out_remove(OutEntry *e) {
 
 void outbox_retry(OutEntry *e) {
     e->failed = false;
+    e->tries = 0; // the person asks: it is tried as many times as the first time
     e->retry_at_ns = 0;
     e->error[0] = 0;
     outbox_save();
@@ -855,8 +893,16 @@ static bool never_left(Str error) {
     return false;
 }
 
+// GitHub answers its rate limits with 403 as well as 429, and says so in the message.
+static bool names_rate_limit(Str error) {
+    for (usize i = 0; i + 10 <= error.len; i++)
+        if (strncasecmp(error.ptr + i, "rate limit", 10) == 0) return true;
+    return false;
+}
+
 bool out_tries_again(OutKind kind, int status, Str error) {
     if (status == 429) return true; // a rate limit: nothing was done
+    if (status == 403 && names_rate_limit(error)) return true;
     if (status != 0 && status < 500) return false;
     if (status == 0 && never_left(error)) return true;
     // No answer, or a server error: whether it was done is not known.
@@ -1007,8 +1053,7 @@ static void out_run(void *arg) {
     Str body = S(""), error = S("");
     int status = 0;
     bool ok = false;
-    HostClient c = gh_client(a, e->owner, e->repo);
-    c.token = str_from_cstr(j->token);
+    HostClient c = gh_client(a, j->token, e->owner, e->repo);
     switch (e->kind) {
     case OUT_COMMENT:
         ok = gh_call_as(a, j->token, "POST",
@@ -1074,23 +1119,29 @@ static void out_run(void *arg) {
         break;
     }
     case OUT_DONE:
+        // The id comes from the outbox file and goes into the address.
+        if (!e->thread_id[0] || strspn(e->thread_id, "0123456789") != strlen(e->thread_id)) {
+            status = 422;
+            error = S("not a notification of GitHub");
+            break;
+        }
         ok =
             gh_call_as(a, j->token, "DELETE", str_fmt(a, "/notifications/threads/%s", e->thread_id),
                        S(""), &body, &status, &error);
         if (status == 404) ok = true; // already gone
         break;
     case OUT_READY: {
-        Str query = str_fmt(a,
-                            "mutation{markPullRequestReadyForReview(input:{pullRequestId:\"%s\"})"
-                            "{clientMutationId}}",
-                            e->node_id);
-        ok = gh_call_as(a, j->token, "POST", S("/graphql"), json_body1(a, "query", query.ptr),
-                        &body, &status, &error);
-        if (ok && str_find(body, S("\"errors\"")) != STR_NPOS) {
-            ok = false;
+        if (!e->node_id[0]) {
             status = 422;
-            error = S("GitHub refused to mark the pull request as ready");
+            error = S("not a pull request GitHub can mark as ready");
+            break;
         }
+        Str req = pull_mutation(a,
+                                "mutation($p:ID!){markPullRequestReadyForReview(input:{"
+                                "pullRequestId:$p}){clientMutationId}}",
+                                e->node_id, NULL);
+        ok = gh_call_as(a, j->token, "POST", S("/graphql"), req, &body, &status, &error) &&
+             graphql_ok(body, &status, &error, "GitHub refused to mark the pull request as ready");
         break;
     }
     case OUT_REACT:
@@ -1216,6 +1267,7 @@ static void out_done(void *arg) {
     OutEntry *e = j->e;
     e->sending = false;
     g.out_busy = false;
+    applied_purge();
     if (j->ok) {
         Item *it = e->number ? item_find(e->owner, e->repo, e->number) : NULL;
         bool refresh = e->kind != OUT_DONE;
@@ -1319,20 +1371,24 @@ void sync_tick(void) {
 // --- what the person does to an inbox item
 // --------------------------------------------------------------------
 
-void item_done(Item *it) {
+bool item_done(Item *it) {
+    if (it->thread_id[0]) {
+        OutEntry *e = outbox_add(OUT_DONE, it);
+        snprintf(e->thread_id, sizeof e->thread_id, "%s", it->thread_id);
+        // Not queued: the item stays, or its notification would stay on GitHub with no row
+        // left here to press Done on. outbox_push said why.
+        if (!outbox_push(e)) return false;
+    }
     it->in_inbox = false;
     it->later = false;
     it->unread = false;
     it->done_at = (i64)time(NULL);
     if (it->d) copy_str(it->done_sha, sizeof it->done_sha, it->d->head_sha);
-    if (it->thread_id[0]) {
-        OutEntry *e = outbox_add(OUT_DONE, it);
-        snprintf(e->thread_id, sizeof e->thread_id, "%s", it->thread_id);
-        outbox_push(e);
-    }
-    // What is new is counted from now on.
-    if (it->d) sync_item_cached(it);
+    // What is new is counted from now on: a fetch on its way counts from the time before.
+    if (it->loading) it->refetch = true;
+    if (it->d) item_recount(it);
     inbox_save();
+    return true;
 }
 
 void item_later(Item *it) {

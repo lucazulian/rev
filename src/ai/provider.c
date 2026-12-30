@@ -7,6 +7,8 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <strings.h>
 
 // The version of the Messages API these requests are written for.
 #define ANTHROPIC_VERSION "2026-10-21"
@@ -108,10 +110,17 @@ void ai_config_free(AiConfig *c) {
     c->api_key = NULL;
 }
 
+bool ai_key_allowed(const AiConfig *c) {
+    HttpUrl url;
+    if (!c->api_key) return true;
+    if (!http_parse_url(str_from_cstr(c->base_url), &url)) return false;
+    return url.https || !strcmp(url.host, "127.0.0.1") || !strcasecmp(url.host, "localhost");
+}
+
 bool ai_config_usable(const AiConfig *c) {
     HttpUrl url;
     if (!c->model[0] || !http_parse_url(str_from_cstr(c->base_url), &url)) return false;
-    return c->provider == AI_OPENAI || c->api_key != NULL;
+    return c->provider == AI_OPENAI || (c->api_key != NULL && ai_key_allowed(c));
 }
 
 // --- conversations -----------------------------------------------------------------------
@@ -406,13 +415,15 @@ u32 ai_request_headers(const AiConfig *c, const char *model, bool completion, Ar
     ASSERT(max >= 5);
     out[n++] = (HttpHeader){S("Content-Type"), S("application/json")};
     out[n++] = (HttpHeader){S("Accept"), S("text/event-stream")};
+    // A key that may not travel to this address is left out: the request then fails there.
+    const char *key = ai_key_allowed(c) ? c->api_key : NULL;
     if (c->provider == AI_ANTHROPIC) {
         out[n++] = (HttpHeader){S("anthropic-version"), S(ANTHROPIC_VERSION)};
-        if (c->api_key) out[n++] = (HttpHeader){S("x-api-key"), str_from_cstr(c->api_key)};
+        if (key) out[n++] = (HttpHeader){S("x-api-key"), str_from_cstr(key)};
         if (!completion && wants_fallback(c, model))
             out[n++] = (HttpHeader){S("anthropic-beta"), S(ANTHROPIC_FALLBACK_BETA)};
-    } else if (c->api_key) {
-        out[n++] = (HttpHeader){S("Authorization"), str_fmt(arena, "Bearer %s", c->api_key)};
+    } else if (key) {
+        out[n++] = (HttpHeader){S("Authorization"), str_fmt(arena, "Bearer %s", key)};
     }
     return n;
 }

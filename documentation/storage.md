@@ -16,7 +16,7 @@ Settings > About shows the folder in use.
 | --- | --- |
 | `state.json` | What Rev remembers by itself: the inbox's preview, the width of the agent's panel, recent repositories, the large repositories you agreed to copy |
 | `config/` | `settings.json` and `keymap.json`, only when `REV_DATA_DIR` is set; otherwise they are in `~/.config/rev` (see [settings.md](settings.md)) |
-| `token` | The personal access token, when you pasted one. Readable by you only. Absent when Rev uses the GitHub CLI |
+| `token` | The personal access token, when you pasted one. Readable by you only. Absent when Rev uses the GitHub CLI: a token saved before is removed when a connection through the CLI succeeds |
 | `inbox.json` | The items of the inbox: which are in it, marked later, when each was marked Done and at which commit |
 | `outbox.json` | What is waiting to be sent to GitHub. See [sync.md](sync.md) |
 | `cache/<owner>_<repo>_<number>.json` | A pull request or issue as GitHub last described it: the discussion, threads, checks. The launcher reads them all to find a pull request seen before |
@@ -90,3 +90,9 @@ Close Rev and delete the folder. At the next start Rev asks to connect again.
   one write, and the system releases it when its holder ends.
 - Reviewed marks of a deleted branch or a closed pull request are not cleaned up.
 - `images/` is never emptied by Rev: it grows with every picture seen.
+- `cache/` is never emptied either: one file stays for every pull request and issue ever
+  opened, and the launcher reads them all at each start and each connection.
+- The files of `cache/` and `drafts/` are named with the owner and the repository as first
+  seen, capitals included, while Rev otherwise takes those names in either case. On a file
+  system that tells capitals apart, the same item reached under another spelling gets a second
+  cache file and does not find its drafts.

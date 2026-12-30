@@ -23,6 +23,19 @@ if(REV_SANITIZE)
   add_link_options(-fsanitize=${REV_SANITIZE})
 endif()
 
+# An optimised build without sanitizers is the one people run, on input from outside: the
+# checks the compiler and the linker give for nothing. _FORTIFY_SOURCE needs optimisation;
+# some compilers define it themselves, hence the -U.
+if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$" AND NOT REV_SANITIZE)
+  add_compile_options(-fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2)
+  set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+  include(CheckPIESupported)
+  check_pie_supported(LANGUAGES C)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_link_options(-Wl,-z,relro,-z,now)
+  endif()
+endif()
+
 find_package(Threads REQUIRED)
 include_directories(src)
 

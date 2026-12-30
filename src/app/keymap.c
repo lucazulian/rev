@@ -253,8 +253,18 @@ void keymap_load(void) {
     arena_free(a);
 }
 
+// The key last pressed that became another: its release becomes the release of that one, so
+// that what is held (the lines selected for a comment) ends when the key is let go.
+static u32 g_held_from, g_held_to;
+
 bool keymap_translate(Event *ev) {
     defaults_init();
+    if (ev->kind == EV_KEY_UP && g_held_from && ev->key == g_held_from) {
+        ev->key = g_held_to;
+        ev->key_char = 0;
+        g_held_from = 0;
+        return true;
+    }
     if (ev->kind != EV_KEY_DOWN || !g.connected || g.overlay != OV_NONE) return true;
     // A text field takes the plain keys: they are text, not actions.
     if (g.focus && !(ev->mods & (MOD_CMD | MOD_CTRL))) return true;
@@ -276,6 +286,8 @@ bool keymap_translate(Event *ev) {
             if (!action_exists(b->action)) ui_toast("unknown action \"%s\"", b->action);
             return false;
         }
+        g_held_from = ev->key;
+        g_held_to = d->key;
         ev->key = d->key;
         ev->mods = d->mods;
         ev->key_char = 0;

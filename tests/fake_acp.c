@@ -132,6 +132,37 @@ static Str file_params(const char *name, Str content, bool with_content) {
 
 static void prompt(const JsonValue *id, Str text) {
     bool cancelled = false;
+    if (str_find(text, S("permissions")) != STR_NPOS) {
+        // Asks leave for a command it announced, then for a call it never spoke of, and says
+        // what it was answered.
+        static const char options[] =
+            "\"options\":[{\"optionId\":\"allow-always\",\"name\":\"Always allow\",\"kind\":"
+            "\"allow_always\"},{\"optionId\":\"allow-once\",\"name\":\"Allow once\",\"kind\":"
+            "\"allow_once\"},{\"optionId\":\"reject-once\",\"name\":\"Reject\",\"kind\":"
+            "\"reject_once\"}]";
+        update("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"p1\",\"title\":\"Run make\","
+               "\"kind\":\"execute\",\"status\":\"pending\"}");
+        request(300, "session/request_permission",
+                str_fmt(g_arena,
+                        "{\"sessionId\":\"sess_1\",\"toolCall\":{\"toolCallId\":\"p1\"},%s}",
+                        options));
+        Str first = json_str(json_path(wait_reply(300, &cancelled), "result.outcome.optionId"),
+                             S("cancelled"));
+        request(301, "session/request_permission",
+                str_fmt(g_arena,
+                        "{\"sessionId\":\"sess_1\",\"toolCall\":{\"toolCallId\":\"p2\",\"title\":"
+                        "\"Something\"},%s}",
+                        options));
+        Str second = json_str(json_path(wait_reply(301, &cancelled), "result.outcome.optionId"),
+                              S("cancelled"));
+        update(str_cstr(g_arena,
+                        str_fmt(g_arena,
+                                "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":"
+                                "\"text\",\"text\":\"answers: %.*s, %.*s\"}}",
+                                STR_ARG(first), STR_ARG(second))));
+        respond(id, "{\"stopReason\":\"end_turn\"}");
+        return;
+    }
     if (str_find(text, S("terminal")) != STR_NPOS) {
         // A command through the client's terminal: create, show, wait, read, release.
         request(200, "terminal/create",
@@ -239,7 +270,9 @@ static void prompt(const JsonValue *id, Str text) {
         "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"t1\",\"status\":\"completed\"}");
     request(101, "session/request_permission",
             S("{\"sessionId\":\"sess_1\",\"toolCall\":{\"toolCallId\":\"t2\",\"title\":"
-              "\"Edit a.txt\"},\"options\":[{\"optionId\":\"allow-once\",\"name\":\"Allow once\","
+              "\"Read a.txt "
+              "again\",\"kind\":\"read\"},\"options\":[{\"optionId\":\"allow-once\",\"name\":"
+              "\"Allow once\","
               "\"kind\":\"allow_once\"},{\"optionId\":\"reject-once\",\"name\":\"Reject\","
               "\"kind\":\"reject_once\"}]}"));
     const JsonValue *answer = wait_reply(101, &cancelled);

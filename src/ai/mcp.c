@@ -1,5 +1,6 @@
 #include "ai/mcp.h"
 
+#include "base/utf8.h"
 #include "platform/os.h"
 
 #include <stdio.h>
@@ -138,6 +139,16 @@ void rpc_peer_fail(RpcPeer *p, const JsonValue *id, int code, const char *messag
     send_line(p, &out);
 }
 
+static char g_client_version[32] = "0";
+
+void rpc_set_client_version(const char *version) {
+    snprintf(g_client_version, sizeof g_client_version, "%s", version);
+}
+
+const char *rpc_client_version(void) {
+    return g_client_version;
+}
+
 void rpc_peer_stop(RpcPeer *p) {
     ai_process_stop(p->process, 300);
     p->process = NULL;
@@ -198,7 +209,9 @@ Str mcp_parse_result(const JsonValue *result, Arena *arena, bool *is_error) {
                                            : S("[content that is not text was left out]");
         if (out.len) array_push(&out, '\n');
         usize room = MCP_MAX_RESULT > out.len ? MCP_MAX_RESULT - out.len : 0;
-        array_append(&out, (const u8 *)text.ptr, MIN(text.len, room));
+        usize keep = MIN(text.len, room);
+        while (keep && keep < text.len && !utf8_is_boundary((u8)text.ptr[keep])) keep--;
+        array_append(&out, (const u8 *)text.ptr, keep);
         if (text.len > room) {
             static const char cut[] = "\n[cut: the result was too long]";
             array_append(&out, (const u8 *)cut, sizeof cut - 1);
@@ -283,9 +296,14 @@ McpServer *mcp_start(const char *name, char *const argv[], char *const env[], co
     char named[64];
     snprintf(named, sizeof named, "MCP: %s", name);
     os_child_named(ai_process_pid(s->peer.process), named);
-    s->init_id = rpc_peer_request(&s->peer, "initialize",
-                                  S("{\"protocolVersion\":\"" MCP_VERSION "\",\"capabilities\":{},"
-                                    "\"clientInfo\":{\"name\":\"rev\",\"version\":\"0.9\"}}"));
+    ArenaMark scratch = scratch_begin(NULL);
+    s->init_id = rpc_peer_request(
+        &s->peer, "initialize",
+        str_fmt(scratch.arena,
+                "{\"protocolVersion\":\"" MCP_VERSION "\",\"capabilities\":{},"
+                "\"clientInfo\":{\"name\":\"rev\",\"version\":\"%s\"}}",
+                rpc_client_version()));
+    scratch_end(scratch);
     return s;
 }
 
@@ -430,6 +448,22 @@ bool mcp_result(McpServer *s, u64 call, Arena *arena, Str *text, bool *is_error)
     *text = S("no such call");
     *is_error = true;
     return true;
+}
+
+void mcp_cancel(McpServer *s, u64 call) {
+    for (usize i = 0; i < s->calls.len; i++) {
+        McpCall *c = &s->calls.items[i];
+        if (c->number != call) continue;
+        if (!c->done && c->id && s->state == MCP_READY) {
+            char params[96];
+            snprintf(params, sizeof params,
+                     "{\"requestId\":%lld,\"reason\":\"the person stopped it\"}", (long long)c->id);
+            rpc_peer_notify(&s->peer, "notifications/cancelled", str_from_cstr(params));
+        }
+        free(c->text);
+        array_remove(&s->calls, i);
+        return;
+    }
 }
 
 void mcp_stop(McpServer *s) {

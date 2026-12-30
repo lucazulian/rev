@@ -254,6 +254,40 @@ static f32 chip_w(const RowChip *c, bool named) {
     return named ? px(22) + text_w(F_SMALL, CS(c->name)) + px(8) : px(24);
 }
 
+// What a cell does, with the key that does it as the keymap now has it.
+static const char *tip_with_key(const char *what, u32 key, u32 mods) {
+    const char *shown = ui_key_text(key, mods);
+    return shown[0] ? fmt("%s (%s)", what, shown) : what;
+}
+
+// The keys of the list, which have no button of their own: shown with the other hints, in a
+// strip at its bottom.
+static void list_hints(RectF list, bool preview, const Item *sel) {
+    if (!g.hints) return;
+    static const struct {
+        u32 key, mods;
+        const char *what;
+    } k_keys[] = {{'j', 0, "Down"},   {'k', 0, "Up"},      {'c', 0, "Changes"},   {'m', 0, "Menu"},
+                  {'f', 0, "Filter"}, {'s', 0, "Preview"}, {'w', 0, "Other pane"}};
+    f32 h = px(26);
+    RectF bar = {list.x, list.y + list.h - h, list.w, h};
+    draw_rect(bar, T.panel);
+    draw_rect((RectF){bar.x, bar.y, bar.w, MAX(1, px(1))}, T.border);
+    clip_push(bar);
+    f32 x = bar.x + px(10), y = bar.y + px(5);
+    for (u32 i = 0; i < ARRAY_LEN(k_keys); i++) {
+        // Only what the key does now: Changes on a pull request, the panes when there are two.
+        if (k_keys[i].key == 'c' && !(sel && sel->kind == IT_PULL)) continue;
+        if (k_keys[i].key == 'm' && !sel) continue;
+        if (k_keys[i].key == 'w' && !preview) continue;
+        x = ui_hint(x, y, k_keys[i].key, k_keys[i].mods) + px(3);
+        Str what = CS(k_keys[i].what);
+        draw_text(F_SMALL, what, x, y + px(1), T.dim);
+        x += text_w(F_SMALL, what) + px(12);
+    }
+    clip_pop();
+}
+
 // One cell of the strip a row shows under the pointer. True when it was clicked.
 static bool row_action(RectF r, Icon icon, const char *name, Color c, const char *tip) {
     draw_box(r, color_alpha(c, ui_hover(r) ? 0.38f : 0.2f), px(6), 0, c);
@@ -332,13 +366,14 @@ void inbox_view(RectF r) {
         sel = items[g.inbox_cursor];
     }
     if (sel) {
-        if (ui_key(KEY_ENTER, 0) || ui_key(KEY_ENTER, MOD_CMD))
+        if (ui_key(KEY_ENTER, 0) || ui_key(KEY_ENTER, MOD_CMD)) {
             nav_item(sel->owner, sel->repo, sel->number, sel->kind, SEC_DISCUSSION, true);
-        else if (sel->kind == IT_PULL && ui_key('c', 0))
+            return;
+        } else if (sel->kind == IT_PULL && ui_key('c', 0)) {
             nav_item(sel->owner, sel->repo, sel->number, sel->kind, SEC_CHANGES, true);
-        else if (ui_key('d', MOD_SHIFT)) {
-            item_done(sel);
-            ui_toast("Done");
+            return;
+        } else if (ui_key('d', MOD_SHIFT)) {
+            if (item_done(sel)) ui_toast("Done");
             return;
         } else if (ui_key('l', MOD_SHIFT)) {
             item_later(sel);
@@ -441,16 +476,17 @@ void inbox_view(RectF r) {
             RectF done_r = {later_r.x + cell_w + cell_gap, later_r.y, cell_w, later_r.h};
             f32 title_right = later_r.x - px(8);
             if (hover) {
-                if (row_action(done_r, IC_ARCHIVE, "Done", T.green, "Done (Shift D)")) {
-                    item_done(it);
-                    ui_toast("Done");
+                if (row_action(done_r, IC_ARCHIVE, "Done", T.green,
+                               tip_with_key("Done", 'd', MOD_SHIFT))) {
+                    if (item_done(it)) ui_toast("Done");
                     clip_pop();
                     return;
                 }
-                bool later =
-                    it->later ? row_action(later_r, IC_INBOX, "Unmark", T.yellow,
-                                           "Back in the inbox (Shift L)")
-                              : row_action(later_r, IC_MOON, "Later", T.yellow, "Later (Shift L)");
+                bool later = it->later
+                                 ? row_action(later_r, IC_INBOX, "Unmark", T.yellow,
+                                              tip_with_key("Back in the inbox", 'l', MOD_SHIFT))
+                                 : row_action(later_r, IC_MOON, "Later", T.yellow,
+                                              tip_with_key("Later", 'l', MOD_SHIFT));
                 if (later) {
                     item_later(it);
                     ui_toast(it->later ? "Saved for later" : "Back in the inbox");
@@ -524,6 +560,7 @@ void inbox_view(RectF r) {
     ui_scroll(list, content_h, &g.inbox_scroll);
     ui_scrollbar(list, content_h, g.inbox_scroll);
     clip_pop();
+    list_hints(list, preview, sel);
 
     if (!preview) return;
     draw_rect((RectF){pane.x, pane.y, MAX(1, px(1)), pane.h}, T.border);
@@ -534,8 +571,10 @@ void inbox_view(RectF r) {
     f32 bx = pane.x + pane.w - px(14);
     bx -= ui_button_w("Open", KEY_ENTER, 0);
     f32 t = bx;
-    if (ui_button(&t, hy - px(2), "Open", KEY_ENTER, 0, BTN_PLAIN))
+    if (ui_button(&t, hy - px(2), "Open", KEY_ENTER, 0, BTN_PLAIN)) {
         nav_item(sel->owner, sel->repo, sel->number, sel->kind, SEC_DISCUSSION, true);
+        return;
+    }
     bx -= ui_button_w("Later", 'l', MOD_SHIFT) + px(6);
     t = bx;
     if (ui_button(&t, hy - px(2), sel->later ? "Unmark" : "Later", 'l', MOD_SHIFT, BTN_PLAIN)) {

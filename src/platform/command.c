@@ -199,7 +199,11 @@ static void *reader(void *arg) {
             else if (n == 0 || (errno != EINTR && errno != EAGAIN))
                 eof = true;
         }
-        if (!exited && waitpid(c->pid, &st, WNOHANG) == c->pid) {
+        // Seen without taking its status: until then its group keeps its number, so the
+        // signals below cannot reach a stranger's.
+        siginfo_t info = {0};
+        if (!exited && waitid(P_PID, (id_t)c->pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0 &&
+            info.si_pid == c->pid) {
             exited = true;
             exited_ns = os_now_ns();
         }
@@ -213,6 +217,8 @@ static void *reader(void *arg) {
     }
     // What it started goes with it.
     kill(-c->pid, SIGKILL);
+    while (waitpid(c->pid, &st, 0) < 0 && errno == EINTR) {
+    }
     c->status = !c->timed_out && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
     atomic_store(&c->ended, true);
     if (c->wake) c->wake(c->user);

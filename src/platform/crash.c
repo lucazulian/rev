@@ -198,10 +198,17 @@ void os_crash_mark_main(void) {
 
 bool os_crash_dump_main(int fd, u32 timeout_ms) {
     if (!atomic_load(&g_main_known) || !atomic_load(&g_installed)) return false;
-    atomic_store(&g_dump_fd, fd);
+    // A handler that never came back from an earlier request is still writing.
+    if (atomic_load(&g_dump_state) == DUMP_WRITING) return false;
+    // The handler writes to a descriptor of its own: one it is left with when it does not
+    // come back, so that it never writes into whatever the caller's number names later.
+    int own = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    if (own < 0) return false;
+    atomic_store(&g_dump_fd, own);
     atomic_store(&g_dump_state, DUMP_ASKED);
     if (pthread_kill(g_main, DUMP_SIGNAL) != 0) {
         atomic_store(&g_dump_state, DUMP_IDLE);
+        close(own);
         return false;
     }
     for (u32 waited = 0;; waited += 5) {
@@ -209,12 +216,19 @@ bool os_crash_dump_main(int fd, u32 timeout_ms) {
         if (waited >= timeout_ms) {
             // Withdraw the request, unless the handler has already started writing.
             int expected = DUMP_ASKED;
-            if (atomic_compare_exchange_strong(&g_dump_state, &expected, DUMP_IDLE)) return false;
+            if (atomic_compare_exchange_strong(&g_dump_state, &expected, DUMP_IDLE)) {
+                close(own);
+                return false;
+            }
         }
+        // Writing a backtrace is not something a signal handler is sure to finish, where
+        // the thread was stopped: it is given as long again, and then left to it.
+        if (waited >= 2 * (u64)timeout_ms) return false;
         struct timespec ts = {0, 5000000};
         nanosleep(&ts, NULL);
     }
     atomic_store(&g_dump_state, DUMP_IDLE);
+    close(own);
     return true;
 }
 

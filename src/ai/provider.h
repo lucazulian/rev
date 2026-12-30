@@ -48,8 +48,12 @@ void ai_config_load(AiConfig *c, const JsonValue *ai);
 // Never the key: it has no place in a file.
 void ai_config_write(JsonWriter *w, const AiConfig *c);
 void ai_config_free(AiConfig *c);
-// Whether requests can be made: a hosted provider needs a key.
+// Whether requests can be made: a hosted provider needs a key, and one it may be sent.
 bool ai_config_usable(const AiConfig *c);
+// Whether the key may go to base_url: over https, or to this computer ("localhost",
+// "127.0.0.1"). Anywhere else over plain http it would cross the network readable, and no
+// request carries it. True also when there is no key.
+bool ai_key_allowed(const AiConfig *c);
 
 typedef enum AiBlockKind {
     AI_TEXT,

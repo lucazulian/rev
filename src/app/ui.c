@@ -41,6 +41,8 @@ void theme_set(bool dark) {
             .yellow = color_rgb(0xdec184),
             .blue = color_rgb(0x74ade8),
             .orange = color_rgb(0xbf956a),
+            .on_yellow = color_rgb(0x1a1300),
+            .knob = color_rgb(0xffffff),
             .add_bg = color_rgb(0x39413e),
             .del_bg = color_rgb(0x40363d),
             .add_word = color_rgb(0x52604e),
@@ -75,6 +77,8 @@ void theme_set(bool dark) {
             .yellow = color_rgb(0xb7791f),
             .blue = color_rgb(0x1d6fe0),
             .orange = color_rgb(0xe67700),
+            .on_yellow = color_rgb(0x1a1300),
+            .knob = color_rgb(0xffffff),
             .add_bg = color_rgb(0xe3f1e6),
             .del_bg = color_rgb(0xf8e3e3),
             .add_word = color_rgb(0xbbdec4),
@@ -715,7 +719,7 @@ f32 ui_hint(f32 x, f32 y, u32 key, u32 mods) {
     Str label = CS(key_label(key, mods));
     f32 w = text_w(F_SMALL, label) + px(8), h = fm(F_SMALL).line_height + px(2);
     draw_box((RectF){x, y, w, h}, T.yellow, px(4), 0, T.yellow);
-    draw_text_bold(F_SMALL, label, x + px(4), y + px(1), color_rgb(0x1a1300));
+    draw_text_bold(F_SMALL, label, x + px(4), y + px(1), T.on_yellow);
     return x + w + px(2);
 }
 
@@ -786,8 +790,8 @@ bool ui_switch(f32 x, f32 y, bool *on) {
     RectF r = {x, y, px(32), px(18)};
     draw_box(r, *on ? T.accent : T.border, r.h / 2, 0, T.border);
     f32 k = r.h - px(4);
-    draw_box((RectF){*on ? r.x + r.w - k - px(2) : r.x + px(2), r.y + px(2), k, k},
-             color_rgb(0xffffff), k / 2, 0, T.border);
+    draw_box((RectF){*on ? r.x + r.w - k - px(2) : r.x + px(2), r.y + px(2), k, k}, T.knob, k / 2,
+             0, T.border);
     if (ui_click(r)) {
         *on = !*on;
         return true;
@@ -1391,7 +1395,11 @@ f32 text_wrap(int font, Str s, f32 x, f32 y, f32 w, Color c) {
 // points, never wider than the column. One no taller than a line sits in the text like a word
 // (a badge); a taller one starts a line of its own, and what follows starts below it.
 // False when it has not arrived: the caller shows the link instead.
+// Set while text that did not come from the hosting service is drawn (md_draw_links_only).
+static bool g_md_links_only;
+
 static bool md_image(Wrap *wr, const MdSpan *sp) {
+    if (g_md_links_only) return false;
     const Image *im = image_find(sp->src);
     if (!im || im->width <= 0 || im->height <= 0) return false;
     f32 w = px(sp->width ? (f32)sp->width : (f32)im->width);
@@ -1486,7 +1494,7 @@ static void code_copy_button(RectF block, Str code) {
 static f32 md_flat(Str text, f32 x, f32 y, f32 w) {
     if (!text.len) return 0;
     w = MAX(w, px(60));
-    u64 key = (str_hash(text) ^ hash_u64((u64)(w * 8))) | 1;
+    u64 key = (str_hash(text) ^ hash_u64((u64)(w * 8) + (g_md_links_only ? 1u : 0u))) | 1;
     HeightSlot *slot = &g_heights[key % ARRAY_LEN(g_heights)];
     // Out of sight: only the height matters.
     if (slot->key == key && !clip_visible(y, slot->h)) return slot->h;
@@ -1788,36 +1796,53 @@ static void details_toggle(u64 key) {
 }
 
 static f32 md_parts(Str text, f32 x, f32 y, f32 w, u32 depth) {
-    Str before, summary, body, after;
-    if (depth >= 8 || !md_details(text, &before, &summary, &body, &after))
-        return md_flat(text, x, y, w);
     f32 cy = y;
-    if (str_trim(before).len) cy += md_flat(before, x, cy, w) + px(8);
-    u64 key = (str_hash(summary) * 31 ^ str_hash(body)) | 1;
-    bool open = details_open(key);
-    // The summary, with a chevron that says whether it is open, lit under the pointer; a click
-    // opens or closes it.
-    f32 isz = px(12), lh = fm(F_UI).line_height;
-    f32 sh = md_flat(summary, x + px(18), cy, w - px(18));
-    sh = MAX(sh, lh);
-    RectF row = {x - px(4), cy - px(2), w + px(4), sh + px(4)};
-    bool hot = ui_hover(row);
-    draw_icon(open ? IC_CHEV_DOWN : IC_CHEV_RIGHT, x, cy + roundf((lh + px(3) - isz) * 0.5f), isz,
-              hot ? T.text : T.dim);
-    if (ui_click(row)) {
-        details_toggle(key);
-        md_cache_clear();
-        g.dirty = true;
+    // Those that follow one another are walked here: only one inside another goes deeper, so
+    // a long list of them does not use up the depth.
+    for (bool first = true;; first = false) {
+        if (!first) {
+            if (!str_trim(text).len) break;
+            cy += px(8);
+        }
+        Str before, summary, body, after;
+        if (depth >= 8 || !md_details(text, &before, &summary, &body, &after)) {
+            cy += md_flat(text, x, cy, w);
+            break;
+        }
+        if (str_trim(before).len) cy += md_flat(before, x, cy, w) + px(8);
+        u64 key = (str_hash(summary) * 31 ^ str_hash(body)) | 1;
+        bool open = details_open(key);
+        // The summary, with a chevron that says whether it is open, lit under the pointer; a
+        // click opens or closes it.
+        f32 isz = px(12), lh = fm(F_UI).line_height;
+        f32 sh = md_flat(summary, x + px(18), cy, w - px(18));
+        sh = MAX(sh, lh);
+        RectF row = {x - px(4), cy - px(2), w + px(4), sh + px(4)};
+        bool hot = ui_hover(row);
+        draw_icon(open ? IC_CHEV_DOWN : IC_CHEV_RIGHT, x, cy + roundf((lh + px(3) - isz) * 0.5f),
+                  isz, hot ? T.text : T.dim);
+        if (ui_click(row)) {
+            details_toggle(key);
+            md_cache_clear();
+            g.dirty = true;
+        }
+        cy += sh;
+        if (open && str_trim(body).len) cy += px(8) + md_parts(body, x, cy, w, depth + 1);
+        text = after;
     }
-    cy += sh;
-    if (open && str_trim(body).len) cy += px(8) + md_parts(body, x, cy, w, depth + 1);
-    if (str_trim(after).len) cy += px(8) + md_parts(after, x, cy, w, depth + 1);
     return cy - y;
 }
 
 f32 md_draw(Str text, f32 x, f32 y, f32 w) {
     if (!text.len) return 0;
     return md_parts(md_prepare(g.frame, text, theme_dark()), x, y, w, 0);
+}
+
+f32 md_draw_links_only(Str text, f32 x, f32 y, f32 w) {
+    g_md_links_only = true;
+    f32 h = md_draw(text, x, y, w);
+    g_md_links_only = false;
+    return h;
 }
 
 static struct {

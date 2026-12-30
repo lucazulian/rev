@@ -12,8 +12,6 @@
 #include <stdlib.h>
 #include <time.h>
 
-#define EMPTY_TREE "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-
 // --- jobs: git or a request run off the main thread, their answer taken when it is there
 // ------------
 
@@ -23,6 +21,7 @@ typedef struct Job {
     char dir[1024];
     const char **args; // git; NULL: a GET of url
     Str url;
+    char token[HOST_MAX_TOKEN + 1]; // of the account connected when the url was asked for
     Str out, err;
     bool ok;
 } Job;
@@ -47,7 +46,7 @@ static void job_run(void *arg) {
     if (j->args)
         j->ok = repo_git(j->arena, j->dir, &j->out, &j->err, j->args);
     else
-        j->ok = gh_call(j->arena, "GET", j->url, S(""), &j->out, NULL, &j->err);
+        j->ok = gh_call_as(j->arena, j->token, "GET", j->url, S(""), &j->out, NULL, &j->err);
     pool_post_main(g.pool, job_done, j);
 }
 
@@ -75,6 +74,7 @@ static u64 job_git(const char *dir, const char *const *args) {
 static u64 job_get(const char *url) {
     Job *j = job_new();
     j->url = str_dup(j->arena, CS(url));
+    snprintf(j->token, sizeof j->token, "%s", g.token);
     g.jobs++;
     pool_submit_named(g.pool, "Request", job_run, j);
     return j->id;
@@ -111,6 +111,27 @@ static Str *split_lines(Arena *a, Str text, u32 *count) {
     }
     *count = k;
     return lines;
+}
+
+Str *files_split_names(Arena *a, Str text, u32 *count) {
+    u32 n = 0;
+    for (usize i = 0; i < text.len; i++)
+        if (text.ptr[i] == 0) n++;
+    Str *names = arena_alloc_n(a, Str, n + 2);
+    u32 k = 0;
+    while (text.len) {
+        usize z = MIN(str_find_char(text, '\0'), text.len);
+        if (z) names[k++] = str_sub(text, 0, z);
+        text = str_sub(text, MIN(z + 1, text.len), text.len);
+    }
+    *count = k;
+    return names;
+}
+
+// A revision comes from outside: one that begins with a dash would be read by git as an
+// option where "--end-of-options" cannot be given.
+static bool rev_is_option(const char *rev) {
+    return rev[0] == '-';
 }
 
 static void list_keys(u32 *cursor, u32 n, f32 *scroll, f32 row, f32 view_h) {
@@ -211,13 +232,14 @@ static void files_load(FilesView *fv, const char *dir, const char *rev, bool wor
     fv->worktree = worktree;
     Str out = S(""), err;
     if (worktree) {
-        const char *args[] = {"ls-files", "-co", "--exclude-standard", NULL};
+        const char *args[] = {"ls-files", "-co", "--exclude-standard", "-z", NULL};
         repo_git(fv->arena, dir, &out, &err, args);
     } else {
-        const char *args[] = {"ls-tree", "-r", "--name-only", rev, NULL};
+        const char *args[] = {"ls-tree", "-r", "--name-only", "-z", "--end-of-options", rev, NULL};
         repo_git(fv->arena, dir, &out, &err, args);
     }
-    fv->paths = split_lines(fv->arena, out, &fv->path_count);
+    // Ended by a NUL each, so that a name is the bytes git has, whatever they are.
+    fv->paths = files_split_names(fv->arena, out, &fv->path_count);
     // Untracked files are listed apart: the tree wants one order.
     qsort(fv->paths, fv->path_count, sizeof *fv->paths, path_cmp);
     fv->loaded = true;
@@ -234,16 +256,24 @@ static void file_open(FilesView *fv, Str path, u32 line) {
     fv->blame_count = 0;
     fv->blame_loading = false;
     fv->blame_job = 0;
-    bool ok;
+    // Its size is asked before it is read: a file too large to show is not brought to memory.
+    bool ok, large;
     if (fv->worktree) {
-        ok = os_read_file(fv->file_arena, fmt("%s/%s", fv->dir, fv->path), &fv->text);
+        const char *full = fmt("%s/%s", fv->dir, fv->path);
+        FileInfo info = os_file_info(full);
+        large = info.size > FILE_SHOWN_MAX;
+        ok = info.exists && !info.is_dir && !large && os_read_file(fv->file_arena, full, &fv->text);
     } else {
-        Str err;
-        const char *args[] = {"show", fmt("%s:%s", fv->rev, fv->path), NULL};
-        ok = repo_git(fv->file_arena, fv->dir, &fv->text, &err, args);
+        Str size = S(""), err;
+        const char *object = fmt("%s:%s", fv->rev, fv->path);
+        const char *sized[] = {"cat-file", "-s", "--end-of-options", object, NULL};
+        const char *args[] = {"show", "--end-of-options", object, NULL};
+        ok = repo_git(fv->file_arena, fv->dir, &size, &err, sized);
+        large = ok && strtoull(str_cstr(fv->file_arena, str_trim(size)), NULL, 10) > FILE_SHOWN_MAX;
+        ok = ok && !large && repo_git(fv->file_arena, fv->dir, &fv->text, &err, args);
     }
     if (!ok) fv->text = S("");
-    if (memchr(fv->text.ptr, 0, MIN(fv->text.len, 8000)) || fv->text.len > MB(8)) {
+    if (large || memchr(fv->text.ptr, 0, MIN(fv->text.len, 8000))) {
         fv->binary = true;
         fv->lines = NULL;
         fv->line_count = 0;
@@ -261,6 +291,10 @@ static void file_open(FilesView *fv, Str path, u32 line) {
 }
 
 static void blame_start(FilesView *fv) {
+    if (!fv->worktree && rev_is_option(fv->rev)) {
+        ui_toast("No blame for this file");
+        return;
+    }
     if (fv->worktree) {
         const char *args[] = {"blame", "--porcelain", "--", fv->path, NULL};
         fv->blame_job = job_git(fv->dir, args);
@@ -395,7 +429,7 @@ void files_view(Page *p, RectF r, const char *dir, const char *rev, bool worktre
     }
     if (hist_hit) {
         Page *np = page_like(p, LS_COMMITS, RS_COMMITS, fv->rev);
-        snprintf(np->goto_path, sizeof np->goto_path, "%s", fv->path);
+        snprintf(np->history_path, sizeof np->history_path, "%s", fv->path);
         nav_to(np, nav_new_tab_click());
         return;
     }
@@ -480,15 +514,16 @@ void commits_view(Page *p, RectF r, const char *dir, const char *range, bool pul
     }
     CommitsView *cv = p->cv;
     if (!cv->loaded || strcmp(cv->rev, range) != 0 || strcmp(cv->dir, dir) != 0 ||
-        strcmp(cv->path, p->goto_path) != 0) {
+        strcmp(cv->path, p->history_path) != 0) {
         if (cv->arena) arena_free(cv->arena);
         cv->arena = arena_new(KB(256));
         snprintf(cv->rev, sizeof cv->rev, "%s", range);
         snprintf(cv->dir, sizeof cv->dir, "%s", dir);
-        snprintf(cv->path, sizeof cv->path, "%s", p->goto_path);
+        snprintf(cv->path, sizeof cv->path, "%s", p->history_path);
         Str out = S(""), err;
-        const char *args[] = {"log", "--format=" GIT_LOG_FORMAT,    "-n", "300", range,
-                              "--",  cv->path[0] ? cv->path : NULL, NULL};
+        const char *args[] = {
+            "log", "--format=" GIT_LOG_FORMAT,    "-n", "300", "--end-of-options", range,
+            "--",  cv->path[0] ? cv->path : NULL, NULL};
         repo_git(cv->arena, dir, &out, &err, args);
         cv->count = git_parse_log(out, cv->arena, &cv->commits);
         cv->loaded = true;
@@ -558,16 +593,11 @@ void commits_view(Page *p, RectF r, const char *dir, const char *range, bool pul
 // --- search of all files
 // ---------------------------------------------------------------------------------------
 
-typedef struct Hit {
-    Str path, text;
-    u32 line;
-} Hit;
-
 struct SearchState {
     char dir[1024], rev[160];
     bool worktree;
     Arena *arena;
-    Hit *hits;
+    SearchHit *hits;
     u32 count;
     bool more, searched;
     u64 job;
@@ -583,9 +613,10 @@ void search_open(const char *dir, const char *rev, bool worktree) {
         Page *p = page_cur();
         if (!p) return;
         if (p->kind == PG_LOCAL) {
+            // Of the working tree, from the page of one commit too: a local page shows the
+            // files as they are on disk, and a result opens there.
             snprintf(cdir, sizeof cdir, "%s", p->path);
-            worktree = !p->range_new[0];
-            if (!worktree) snprintf(crev, sizeof crev, "%s", p->range_new);
+            worktree = true;
         } else if (p->kind == PG_REPO || p->kind == PG_ITEM) {
             if (!repo_is_cloned(p->owner, p->repo)) {
                 ui_toast("The repository is not fetched yet");
@@ -624,41 +655,64 @@ void search_open(const char *dir, const char *rev, bool worktree) {
 
 static void search_run(struct SearchState *s, Str q) {
     copy_str(s->query, sizeof s->query, q);
+    // The git of some systems does not take --end-of-options in grep: a revision that begins
+    // with a dash, which names no commit, is not given to it at all.
+    if (!s->worktree && s->rev[0] == '-') {
+        s->count = 0;
+        s->more = false;
+        s->searched = true;
+        return;
+    }
     if (s->worktree) {
-        const char *args[] = {"grep", "-n", "-I", "-F", "-i", "--untracked", "-e", s->query, NULL};
+        const char *args[] = {"grep",          "-n",          "-I", "-F",     "-i", "--null",
+                              SEARCH_PER_FILE, "--untracked", "-e", s->query, NULL};
         s->job = job_git(s->dir, args);
     } else {
-        const char *args[] = {"grep", "-n", "-I", "-F", "-i", "-e", s->query, s->rev, NULL};
+        const char *args[] = {"grep",          "-n",   "-I", "-F", "-i", "--null", "-e", s->query,
+                              SEARCH_PER_FILE, s->rev, NULL};
         s->job = job_git(s->dir, args);
     }
+}
+
+u32 search_parse(Arena *a, Str out, usize skip, SearchHit **hits, bool *more) {
+    *hits = arena_alloc_n(a, SearchHit, SEARCH_HITS_MAX + 1);
+    *more = false;
+    u32 n = 0;
+    // "name NUL line NUL text" and a line feed: a name holds any byte but the NUL.
+    while (out.len) {
+        usize z1 = str_find_char(out, '\0');
+        if (z1 == STR_NPOS) break;
+        Str rest = str_sub(out, z1 + 1, out.len);
+        usize z2 = str_find_char(rest, '\0');
+        if (z2 == STR_NPOS) break;
+        Str path = str_sub(out, 0, z1), number = str_sub(rest, 0, z2);
+        rest = str_sub(rest, z2 + 1, rest.len);
+        usize end = MIN(str_find_char(rest, '\n'), rest.len);
+        Str text = str_trim(str_sub(rest, 0, end));
+        out = str_sub(rest, MIN(end + 1, rest.len), rest.len);
+        u32 line = 0;
+        bool digits = number.len > 0 && number.len < 10;
+        for (usize k = 0; digits && k < number.len; k++) {
+            digits = number.ptr[k] >= '0' && number.ptr[k] <= '9';
+            line = line * 10 + (u32)(number.ptr[k] - '0');
+        }
+        if (!digits || path.len <= skip) continue;
+        if (n == SEARCH_HITS_MAX) {
+            *more = true;
+            break;
+        }
+        if (text.len > 240) text.len = 240;
+        (*hits)[n++] = (SearchHit){str_sub(path, skip, path.len), text, line};
+    }
+    return n;
 }
 
 static void search_answer(struct SearchState *s, Job *j) {
     if (s->arena) arena_free(s->arena);
     s->arena = j->arena;
-    u32 n;
-    Str *lines = split_lines(s->arena, j->out, &n);
-    enum { MAX_HITS = 500 };
-    s->more = n > MAX_HITS;
-    n = MIN(n, MAX_HITS);
-    s->hits = arena_alloc_n(s->arena, Hit, n + 1);
-    s->count = 0;
+    // At a revision each name comes after "revision:".
     usize skip = s->worktree ? 0 : strlen(s->rev) + 1;
-    for (u32 i = 0; i < n; i++) {
-        Str l = lines[i];
-        if (l.len <= skip) continue;
-        l = str_sub(l, skip, l.len);
-        usize c1 = str_find_char(l, ':');
-        if (c1 == STR_NPOS) continue;
-        Str rest = str_sub(l, c1 + 1, l.len);
-        usize c2 = str_find_char(rest, ':');
-        if (c2 == STR_NPOS) continue;
-        u32 line = 0;
-        for (usize k = 0; k < c2; k++) line = line * 10 + (u32)(rest.ptr[k] - '0');
-        Str text = str_trim(str_sub(rest, c2 + 1, rest.len));
-        if (text.len > 240) text.len = 240;
-        s->hits[s->count++] = (Hit){str_sub(l, 0, c1), text, line};
-    }
+    s->count = search_parse(s->arena, j->out, skip, &s->hits, &s->more);
     s->searched = true;
     s->cursor = 0;
     s->scroll = 0;
@@ -726,7 +780,7 @@ void search_overlay(void) {
         for (u32 i = (u32)MAX(0, s->scroll / row); i < s->count; i++) {
             f32 y = list.y + (f32)i * row - s->scroll;
             if (y > list.y + list.h) break;
-            const Hit *hit = &s->hits[i];
+            const SearchHit *hit = &s->hits[i];
             RectF rr = {list.x + px(6), y, w - px(12), row - px(2)};
             if (ui_hover(rr) && g.ev.kind == EV_MOUSE_MOVE) s->cursor = i;
             if (i == s->cursor) draw_box(rr, T.sel, px(6), 0, T.sel);
@@ -747,11 +801,10 @@ void search_overlay(void) {
         draw_text(F_SMALL, CS(note), r.x + px(18), r.y + h - px(24), T.faint);
     }
     if (open >= 0) {
-        const Hit *hit = &s->hits[open];
+        const SearchHit *hit = &s->hits[open];
         Page *np;
         if (p->kind == PG_LOCAL) {
             np = page_like(p, LS_FILES, RS_FILES, NULL);
-            if (!s->worktree) snprintf(np->range_new, sizeof np->range_new, "%s", s->rev);
         } else {
             np = page_new(PG_REPO);
             memcpy(np->owner, p->owner, sizeof np->owner);
@@ -904,7 +957,7 @@ static void readme_load(Page *p, const char *dir, const char *rev, bool worktree
         if (worktree) {
             ok = os_read_file(p->readme_arena, fmt("%s/%s", dir, names[i]), &out);
         } else {
-            const char *args[] = {"show", fmt("%s:%s", rev, names[i]), NULL};
+            const char *args[] = {"show", "--end-of-options", fmt("%s:%s", rev, names[i]), NULL};
             ok = repo_git(p->readme_arena, dir, &out, &err, args);
         }
         if (ok && out.len) {
@@ -1048,13 +1101,14 @@ static void new_pull_open(Page *p) {
                          : "This repository has no remote named origin.");
     } else {
         const char *ref = fmt("refs/remotes/origin/%s", p->branch);
-        const char *v[] = {"rev-parse", "--verify", "-q", ref, NULL};
+        const char *v[] = {"rev-parse", "--verify", "-q", "--end-of-options", ref, NULL};
         if (!git_line(p->path, v).len) {
             snprintf(np->problem, sizeof np->problem,
                      "The branch %s is not on GitHub yet. Push it first: git push -u origin %s",
                      p->branch, p->branch);
         } else {
-            const char *c[] = {"rev-list", "--count", fmt("%s..HEAD", ref), NULL};
+            const char *c[] = {"rev-list", "--count", "--end-of-options", fmt("%s..HEAD", ref),
+                               NULL};
             np->unpushed = (u32)strtoul(str_cstr(g.frame, git_line(p->path, c)), NULL, 10);
         }
     }
@@ -1064,7 +1118,7 @@ static void new_pull_open(Page *p) {
     if (str_eq(base, S("HEAD")) || !base.len) base = S("main");
     te_set(&np->base, base);
     // One commit gives its message; several, the branch's name.
-    const char *n[] = {"rev-list", "--count", fmt("%s..HEAD", p->base), NULL};
+    const char *n[] = {"rev-list", "--count", "--end-of-options", fmt("%s..HEAD", p->base), NULL};
     u32 commits = (u32)strtoul(str_cstr(g.frame, git_line(p->path, n)), NULL, 10);
     Str title = S(""), body = S("");
     if (commits == 1) {
@@ -1087,9 +1141,8 @@ static void new_pull_open(Page *p) {
 
 void new_pull_dialog(void) {
     NewPull *np = &g.new_pull;
-    static f32 last_h; // of the last pass: the box is drawn before what it holds
     f32 w = MIN(px(640), (f32)g.w - px(40));
-    f32 h = MAX(last_h, px(200));
+    f32 h = MAX(np->dialog_h, px(200));
     RectF r = {((f32)g.w - w) / 2, MAX(px(60), ((f32)g.h - h) / 2 - px(40)), w, h};
     draw_rect((RectF){0, 0, (f32)g.w, (f32)g.h}, T.shadow);
     draw_box(r, T.raised, px(10), px(1), T.border);
@@ -1154,7 +1207,7 @@ void new_pull_dialog(void) {
     if (!np->problem[0] && !ready)
         draw_text(F_SMALL, S("A title and a base are needed."), bx + px(4), y + px(6), T.faint);
     y += ui_button_h() + px(16);
-    last_h = y - r.y;
+    np->dialog_h = y - r.y;
     if (create && ready) {
         Item where = {0};
         snprintf(where.owner, sizeof where.owner, "%s", np->owner);
@@ -1176,7 +1229,13 @@ void new_pull_dialog(void) {
 
 static void local_refresh(Page *p) {
     const char *b[] = {"rev-parse", "--abbrev-ref", "HEAD", NULL};
-    copy_str(p->branch, sizeof p->branch, git_line(p->path, b));
+    Str branch = git_line(p->path, b);
+    if (!branch.len) {
+        // Before the first commit HEAD is no revision yet, and still names its branch.
+        const char *unborn[] = {"symbolic-ref", "--short", "-q", "HEAD", NULL};
+        branch = git_line(p->path, unborn);
+    }
+    copy_str(p->branch, sizeof p->branch, branch.len ? branch : S("HEAD"));
     if (p->base[0]) return;
     // What the branch is compared with, until the person says: the main branch when this is
     // another one, else only what is not committed.
@@ -1184,7 +1243,7 @@ static void local_refresh(Page *p) {
     Str main_branch = git_line(p->path, o);
     static const char *guesses[] = {"main", "master", "develop"};
     for (u32 i = 0; !main_branch.len && i < ARRAY_LEN(guesses); i++) {
-        const char *v[] = {"rev-parse", "--verify", "-q", guesses[i], NULL};
+        const char *v[] = {"rev-parse", "--verify", "-q", "--end-of-options", guesses[i], NULL};
         if (git_line(p->path, v).len) main_branch = CS(guesses[i]);
     }
     Str short_main = main_branch;
@@ -1369,7 +1428,7 @@ void local_view(Page *p, RectF r) {
     LocalThreads *lt = &p->threads;
 
     // What changes outside: the branch, the comments, the agent.
-    if (!p->branch[0] || g.now - p->local_poll >= 2) {
+    if (g.now - p->local_poll >= 2) {
         p->local_poll = g.now;
         local_refresh(p);
         if (p->dv && !commit && !p->dv->loading && !p->dv->composing && !p->dv->editing &&

@@ -3,7 +3,7 @@
 
 #include "base/utf8.h"
 #include "platform/os.h"
-#include "workspace/git.h"
+#include "platform/process.h"
 
 #include <limits.h>
 #include <stdarg.h>
@@ -84,6 +84,16 @@ static bool inside(const char *path, const char *root) {
     return !strncmp(path, root, n) && (path[n] == 0 || path[n] == '/');
 }
 
+// Whether a path below the folder goes through the repository's own files.
+static bool through_dot_git(Str below) {
+    while (below.len) {
+        usize slash = MIN(str_find_char(below, '/'), below.len);
+        if (is_dot_git(str_sub(below, 0, slash))) return true;
+        below = str_sub(below, MIN(slash + 1, below.len), below.len);
+    }
+    return false;
+}
+
 char *tool_resolve(const char *root, Str path, Arena *arena, const char **error) {
     char real_root[PATH_MAX], real[PATH_MAX];
     *error = NULL;
@@ -131,9 +141,16 @@ char *tool_resolve(const char *root, Str path, Arena *arena, const char **error)
     char *probe = str_cstr(arena, str_from_cstr(abs));
     for (;;) {
         if (realpath(probe, real)) {
-            if (inside(real, real_root)) return abs;
-            *error = "this path leaves the project through a link";
-            return NULL;
+            if (!inside(real, real_root)) {
+                *error = "this path leaves the project through a link";
+                return NULL;
+            }
+            // A link inside the folder may still lead to .git, which no name was allowed to.
+            if (through_dot_git(str_from_cstr(real + strlen(real_root)))) {
+                *error = "the repository's own files are not available";
+                return NULL;
+            }
+            return abs;
         }
         char *slash = strrchr(probe, '/');
         if (!slash || slash == probe) break;
@@ -220,8 +237,55 @@ struct ToolRun {
     const JsonValue *input;
     ByteBuf result;
     bool is_error;
-    atomic_bool done, dropped;
+    // One state for the job and the caller: whoever finds the other was first frees the run.
+    atomic_int state; // RunState
 };
+
+typedef enum RunState { RUN_WORKING, RUN_DONE, RUN_DROPPED } RunState;
+
+// git's answer to one call: what a tool keeps of it is far smaller.
+#define TOOL_GIT_MAX_OUTPUT MB(16)
+#define TOOL_GIT_SECONDS 60
+
+typedef struct ToolGit {
+    int code; // git's exit code; -1 when it was stopped or could not be started
+    Str out;
+} ToolGit;
+
+// git for one call, as workspace/git runs it, but stopped when it writes more than a tool
+// could use, takes too long, or nobody waits for the call any more: a search of a large
+// repository would otherwise hold a thread of the pool, and memory, for as long as it likes.
+static ToolGit tool_git(ToolRun *run, const char *const *args) {
+    u32 n = 0;
+    while (args[n]) n++;
+    const char **argv = arena_alloc_n(run->arena, const char *, n + 6);
+    argv[0] = "git";
+    argv[1] = "-c";
+    argv[2] = "core.fsmonitor=false";
+    argv[3] = "--no-optional-locks";
+    argv[4] = "--literal-pathspecs";
+    memcpy(argv + 5, args, n * sizeof *args);
+    ToolGit r = {.code = -1};
+    Process *p = process_start((char *const *)argv, run->root, NULL, NULL, NULL);
+    if (!p) return r;
+    channel_set_limit(process_channel(p), TOOL_GIT_MAX_OUTPUT);
+    ByteBuf out = {0};
+    u64 deadline = os_now_ns() + TOOL_GIT_SECONDS * 1000000000ull;
+    bool stopped = false;
+    while (channel_receive(process_channel(p), &out)) {
+        stopped = out.len > TOOL_GIT_MAX_OUTPUT || os_now_ns() > deadline ||
+                  atomic_load(&run->state) == RUN_DROPPED;
+        if (stopped) break;
+        os_sleep_ms(1);
+    }
+    int code = process_stop(p, stopped ? 0 : 10000);
+    if (!stopped) {
+        r.code = code;
+        r.out = str_dup(run->arena, (Str){(char *)out.items, out.len});
+    }
+    array_free(&out);
+    return r;
+}
 
 static void say(ToolRun *run, const char *fmt, ...) {
     char buf[4096];
@@ -264,14 +328,15 @@ static void list_files(ToolRun *run) {
     const char *args[10];
     u32 n = 0;
     if (run->rev) {
-        args[n++] = "ls-tree", args[n++] = "-r", args[n++] = "--name-only", args[n++] = run->rev;
+        // After --end-of-options ls-tree takes "--" for a path: the folder follows the commit.
+        args[n++] = "ls-tree", args[n++] = "-r", args[n++] = "--name-only";
+        args[n++] = "--end-of-options", args[n++] = run->rev;
     } else {
-        args[n++] = "ls-files";
+        args[n++] = "ls-files", args[n++] = "--";
     }
-    args[n++] = "--";
     if (folder.len) args[n++] = str_cstr(run->arena, folder);
     args[n] = NULL;
-    GitResult r = git_run(run->arena, run->root, args);
+    ToolGit r = tool_git(run, args);
     if (r.code != 0) {
         fail_with(run, "the files could not be listed");
         return;
@@ -295,7 +360,7 @@ static void read_file(ToolRun *run) {
         }
         const char *spec =
             str_cstr(run->arena, str_fmt(run->arena, "%s:%.*s", run->rev, STR_ARG(path->string)));
-        GitResult r = git_run(run->arena, run->root, (const char *[]){"show", spec, NULL});
+        ToolGit r = tool_git(run, (const char *[]){"show", "--end-of-options", spec, NULL});
         if (r.code != 0) {
             fail_with(run, "there is no such file in what is being reviewed");
             return;
@@ -319,7 +384,9 @@ static void read_file(ToolRun *run) {
     }
     i64 first = json_int(json_get(run->input, "first_line"), 1);
     i64 count = json_int(json_get(run->input, "line_count"), 0);
-    if (first < 1) first = 1;
+    // Kept where their sum is still a number: a model may name any.
+    first = CLAMP(first, 1, (i64)UINT32_MAX);
+    count = CLAMP(count, 0, (i64)UINT32_MAX);
     i64 no = 1;
     bool cut = false;
     while (text.len) {
@@ -358,11 +425,17 @@ static void search(ToolRun *run) {
     args[n++] = json_bool(json_get(run->input, "regex"), false) ? "-E" : "-F";
     if (!json_bool(json_get(run->input, "case_sensitive"), true)) args[n++] = "-i";
     args[n++] = "-e", args[n++] = str_cstr(run->arena, query->string);
+    // The git of some systems does not take --end-of-options in grep: a revision that begins
+    // with a dash, which names no commit, is not given to it at all.
+    if (run->rev && run->rev[0] == '-') {
+        fail_with(run, "there is no such commit to search");
+        return;
+    }
     if (run->rev) args[n++] = run->rev;
     args[n++] = "--";
     if (folder.len) args[n++] = str_cstr(run->arena, folder);
     args[n] = NULL;
-    GitResult r = git_run(run->arena, run->root, args);
+    ToolGit r = tool_git(run, args);
     // git grep leaves with 1 when nothing matches.
     if (r.code != 0 && r.code != 1) {
         fail_with(run, "the search could not be run: check the expression");
@@ -386,9 +459,9 @@ static void tool_job(void *arg) {
         search(run);
     else
         fail_with(run, "there is no such tool: this agent only reads");
-    atomic_store(&run->done, true);
     // Nobody waits for it any more: the job is the last to hold it.
-    if (atomic_load(&run->dropped)) {
+    int working = RUN_WORKING;
+    if (!atomic_compare_exchange_strong(&run->state, &working, RUN_DONE)) {
         array_free(&run->result);
         arena_free(run->arena);
     }
@@ -445,7 +518,7 @@ ToolRun *tool_start(const ToolEnv *env, Str name, const JsonValue *input) {
 }
 
 bool tool_poll(ToolRun *run, Str *result, bool *is_error) {
-    if (!atomic_load(&run->done)) return false;
+    if (atomic_load(&run->state) != RUN_DONE) return false;
     *result = (Str){(const char *)run->result.items, run->result.len};
     *is_error = run->is_error;
     return true;
@@ -453,8 +526,9 @@ bool tool_poll(ToolRun *run, Str *result, bool *is_error) {
 
 void tool_free(ToolRun *run) {
     if (!run) return;
-    atomic_store(&run->dropped, true);
-    if (!atomic_load(&run->done)) return; // the job frees it
+    int working = RUN_WORKING;
+    // Still working: the job frees it when it ends.
+    if (atomic_compare_exchange_strong(&run->state, &working, RUN_DROPPED)) return;
     array_free(&run->result);
     arena_free(run->arena);
 }

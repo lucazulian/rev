@@ -183,7 +183,7 @@ TEST(prop_replay_past_the_end_draws_the_simplest_values) {
 }
 
 // The generators, checked with the framework they belong to.
-PROP(prop_generators_stay_in_range, 400) {
+PROP(prop_prop_generators_stay_in_range, 400) {
     u32 lo = prop_u32(p, 1000), hi = prop_range_u32(p, lo, lo + 1000);
     u32 x = prop_range_u32(p, lo, hi);
     PROP_CHECK(x >= lo && x <= hi);

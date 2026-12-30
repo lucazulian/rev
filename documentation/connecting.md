@@ -41,14 +41,24 @@ Settings > General > GitHub account > **Disconnect** forgets the saved token and
 connection page. The inbox, the outbox and the copies of repositories stay on disk. What waits
 in the outbox is only ever sent as the account that made it (see [sync.md](sync.md)).
 
+Disconnecting does not sign the GitHub CLI out: when it is signed in and `REV_TOKEN` is not
+set, Rev connects through it again at the next start. A clone or a fetch already running when
+you disconnect ends with the token it began with; those that start after use none.
+
 ### git
 
-Clones and fetches use the same token. It reaches git through the environment, never the
-command line, so it does not show in the list of processes.
+Clones and fetches use the same token. It reaches git through the environment of that git
+alone, never the command line, so it does not show in the list of processes. It is not in
+Rev's own environment: the editor, an agent or an MCP server Rev starts does not get it from
+Rev.
 
 ## Limits
 
-- github.com only: no GitHub Enterprise Server.
+- github.com only. `REV_API_BASE` (see [command-line.md](command-line.md)) can name the API of
+  a GitHub Enterprise Server, whose links are then opened and whose pictures and avatars are
+  asked of that host, but repositories are always cloned from github.com and git is given the
+  token for github.com alone: Changes, Files and Commits do not work there. None of it was run
+  against a GitHub Enterprise Server.
 - One account at a time.
 - No OAuth sign-in from Rev itself.
 - A token is only sent over HTTPS, or to `localhost` for the tests.

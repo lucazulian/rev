@@ -36,8 +36,8 @@ The full documentation, one page per feature, is in [documentation](documentatio
 
 ## Building
 
-Needs CMake, Ninja, SDL3, FreeType, HarfBuzz and OpenSSL 3 (macOS: `brew install cmake ninja
-sdl3 freetype harfbuzz openssl@3`).
+Needs CMake, Ninja, pkg-config, SDL3, FreeType, HarfBuzz and OpenSSL 3 (macOS: `brew install
+cmake ninja pkg-config sdl3 freetype harfbuzz openssl@3`), and at run time git and curl.
 
 ```sh
 make            # debug build with ASan + UBSan, in build/debug
@@ -51,8 +51,11 @@ make mutate SRC=src/app/store.c FILTER=inbox_   # mutation testing of a file
 make screenshots  # macOS: the pictures of this page again
 make app        # macOS: build/Rev.app, with its icon
 make install    # links the program into ~/.local/bin
+make format     # clang-format on src/app and tests (make format-check only checks)
+make werror     # the debug build with warnings as errors
 make check      # format-check, warnings as errors, test
 make ci-linux   # the Linux jobs of GitHub in a container: make headless with clang, then gcc (Docker)
+make ci-linux-shell  # a shell in that container
 ```
 
 With Nix instead: `nix-build` (see [documentation/building.md](documentation/building.md#nix)).

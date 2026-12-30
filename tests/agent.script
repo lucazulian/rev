@@ -60,4 +60,11 @@ wait idle
 shot $OUT/agent-edited.bmp
 click 977 409
 wait 300
+# Follow, among the buttons under the field: the change is marked in the conversation with Undo
+# beside it, and Undo takes the mark away
+click 1218 843
+wait 400
+shot $OUT/agent-undo.bmp
+click 1189 723
+wait 400
 quit

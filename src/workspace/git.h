@@ -18,6 +18,10 @@ typedef struct GitResult {
 
 // Runs git in dir; the arguments end with NULL. Paths are taken as they are: no wildcards.
 GitResult git_run(Arena *arena, const char *dir, const char *const *args);
+// The same, with "NAME=value" pairs (ending with NULL, or NULL for none) given to this git
+// alone: how a token reaches it without being in the environment of every other child.
+GitResult git_run_env(Arena *arena, const char *dir, const char *const *args,
+                      const char *const *env);
 
 typedef struct GitFile {
     Str path;         // relative to the top of the repository

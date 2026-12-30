@@ -879,3 +879,47 @@ TEST(ai_tool_relative_is_inside_the_folder_or_nothing) {
     CHECK(tool_relative(root, S(".git/config"), a) == NULL);
     arena_free(a);
 }
+
+// A link is followed to where it leads: out of the folder, or into the repository's own
+// files, it is refused like the path written out; elsewhere in the folder it is read.
+TEST(tool_resolve_follows_links_to_what_they_reach) {
+    char made[TEST_TEMP_PATH_MAX];
+    test_temp_path(made, "rev-ai-links-XXXXXX");
+    CHECK(mkdtemp(made) != NULL);
+    char root[4096]; // what realpath may write
+    CHECK(realpath(made, root) != NULL);
+    sh("cd '%s' && mkdir -p .git sub && printf 'secret\\n' > .git/config && "
+       "printf 'plain\\n' > sub/b.txt && ln -s .git/config notes && ln -s .git inner && "
+       "ln -s /etc outside && ln -s sub/b.txt near",
+       root);
+    Arena *a = arena_new(KB(64));
+    const char *error = NULL;
+    CHECK(tool_resolve(root, S("sub/b.txt"), a, &error) != NULL);
+    CHECK(tool_resolve(root, S("near"), a, &error) != NULL);
+    error = NULL;
+    CHECK(tool_resolve(root, S("notes"), a, &error) == NULL);
+    CHECK(error != NULL);
+    error = NULL;
+    CHECK(tool_resolve(root, S("inner/config"), a, &error) == NULL);
+    CHECK(error != NULL);
+    error = NULL;
+    CHECK(tool_resolve(root, S("outside/hosts"), a, &error) == NULL);
+    CHECK(error != NULL);
+    CHECK(tool_resolve(root, S(".git/config"), a, &error) == NULL);
+    CHECK(tool_resolve(root, S("../x"), a, &error) == NULL);
+    arena_free(a);
+}
+
+// A revision that begins with a dash names no commit: git is not given it, whose grep would
+// read it as an option.
+TEST(ai_tools_search_refuses_a_revision_that_is_an_option) {
+    char written[TEST_TEMP_PATH_MAX];
+    test_temp_path(written, "rev-ai-written");
+    char rev[TEST_TEMP_PATH_MAX + 16];
+    snprintf(rev, sizeof rev, "--output=%s", written);
+    ToolEnv env = {.root = world(), .rev = rev, .mode = TOOL_MODE_PLAN};
+    bool failed = false;
+    call(&env, "search", "{\"query\": \"alpha\"}", &failed);
+    CHECK(failed);
+    CHECK(!os_file_info(written).exists);
+}

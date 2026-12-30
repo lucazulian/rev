@@ -41,6 +41,8 @@
 typedef struct Theme {
     Color bg, panel, raised, border, text, dim, faint, accent, on_accent, sel, hover;
     Color green, red, purple, yellow, blue, orange;
+    Color on_yellow; // text on what is filled with yellow: a key's hint, a banner
+    Color knob;      // the round part of a switch
     Color add_bg, del_bg, add_word, del_word, hunk_bg, input, code_bg, shadow;
     Color syn_keyword, syn_string, syn_comment, syn_number, syn_type, syn_func;
 } Theme;
@@ -483,6 +485,8 @@ typedef struct DiffSpec {
 
 // The untracked files a worktree's diff lists as added; the rest are counted.
 #define DIFF_UNTRACKED_MAX 500
+// The tree without a file: what a first commit, or a worktree before it, is compared with.
+#define EMPTY_TREE "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 // Blocks: runs git. The result is in an arena of its own (diff_free).
 Diff *diff_load(const DiffSpec *spec);
@@ -507,8 +511,10 @@ typedef struct TreeEntry {
 
 // Runs git; out and err in the arena.
 bool repo_git(Arena *arena, const char *dir, Str *out, Str *err, const char *const *args);
-// The same with the token for the remote, for clone and fetch.
-bool repo_git_auth(Arena *arena, const char *dir, Str *out, Str *err, const char *const *args);
+// The same for clone and fetch: the token for the remote (empty: none) is in the environment
+// of that git alone.
+bool repo_git_auth(Arena *arena, const char *token, const char *dir, Str *out, Str *err,
+                   const char *const *args);
 // <data>/repos/owner/repo.git
 void repo_clone_dir(const char *owner, const char *repo, char *out, usize cap);
 bool repo_is_cloned(const char *owner, const char *repo);
@@ -594,9 +600,7 @@ typedef struct DiffView {
     u8 filter;
     ReviewStore store;
     char store_path[1024];
-    bool store_loaded;
     Array(DiffRow) rows;
-    bool rows_dirty;
     f32 scroll, tree_scroll, content_h;
     f32 scroll_x; // the code moved sideways, under the line numbers that stay
     f32 code_w;   // the widest line painted since what is shown last changed
@@ -611,6 +615,7 @@ typedef struct DiffView {
     u64 compose_reply; // a thread being answered instead
     u64 compose_edit;  // a draft being changed
     bool compose_suggest;
+    bool compose_kept; // its line or thread went away: the text waits for the next comment
     TextEdit compose;
     // Lines being selected with the pointer, from select_row to the row under it: while
     // Shift C is held, or while the button pressed on a line's + is (select_drag).
@@ -626,13 +631,13 @@ typedef struct DiffView {
     u64 edit_hash; // of the file as it was read: Save writes over nothing else
     usize edit_len;
     bool edit_conflict; // Save found another content on disk, and waits for the person
+    f32 edit_scroll, edit_h;
     u64 seen_generation;
     i64 loaded_at;
     f32 compose_h;
     u64 revert_arm; // a hunk whose Revert was clicked once
     u64 revert_arm_ns;
     bool use_hover; // the pointer moved last: it names the target, not the cursor
-    u32 key_gen;
     char pending_path[512];
     u32 pending_line;
 } DiffView;
@@ -716,6 +721,7 @@ typedef struct Page {
     f32 check_scroll, log_scroll, log_scroll_x;
     char goto_path[512]; // a file and line the Changes are to open at
     u32 goto_line;
+    char history_path[512]; // Commits: the file whose history they are; empty: all of them
     bool fetch_tried;
     u8 disc_filter; // local Discussion: 0 open, 1 resolved
     // local
@@ -853,6 +859,7 @@ typedef struct NewPull {
     u32 unpushed;      // commits not on GitHub yet
     TextEdit title, body, base;
     bool draft;
+    f32 dialog_h; // of the last pass: the box is drawn before what it holds
 } NewPull;
 
 typedef struct App {
@@ -1074,6 +1081,9 @@ void te_code(TextEdit *t, u64 id, f32 x, f32 y, f32 w, bool readonly, const u8 *
 
 // Markdown, wrapped to w. Returns its height; draws when painting. Links can be clicked.
 f32 md_draw(Str text, f32 x, f32 y, f32 w);
+// The same for text an agent wrote: an image in it is shown as its link and never fetched,
+// since asking for an address is a way to send what the agent read to whoever chose it.
+f32 md_draw_links_only(Str text, f32 x, f32 y, f32 w);
 // The HTML that GitHub's comments carry, made into what the Markdown reader knows: <strong>
 // and <em> as emphasis, a <picture> as its image for the theme (its dark source when `dark`),
 // and the lines of <dl> and <dd> that only lay a <details> out left out. In the arena.
@@ -1116,7 +1126,8 @@ bool inbox_save(void);
 void outbox_load(void);
 bool outbox_save(void);
 bool token_load(void);
-bool token_save(void); // the file is the person's alone, mode 0600
+bool token_save(void);   // the file is the person's alone, mode 0600
+bool token_forget(void); // removes the file, whatever g.token holds
 Item *item_find(const char *owner, const char *repo, u32 number);
 Item *item_get(const char *owner, const char *repo, u32 number, ItemKind kind);
 // The group an item belongs to: the first whose rules match, else the last.
@@ -1142,27 +1153,33 @@ Drafts *drafts_of(const Item *it);
 bool drafts_save(const Item *it);
 Draft *draft_add(const Item *it, const char *path, u32 line, u32 start, bool left, const char *body,
                  const char *quote);
-void draft_remove(const Item *it, u64 id);
+// The draft is gone from memory either way; false when its file could not follow.
+bool draft_remove(const Item *it, u64 id);
+bool drafts_clear(const Item *it);
 
 // --- gh.c
 // ------------------------------------------------------------------------------------------
 // The signed addresses of pictures in GitHub's answer with the rendered HTML of an item, as a
 // JSON array of strings, at most 200, each once.
+// Only those of the service: under githubusercontent.com, or of the API's own host.
 Str gh_signed_images(Arena *arena, Str answer);
+// An owner's or a repository's name as GitHub allows it: letters, digits, "-", "_" and ".".
+bool gh_name_ok(Str s);
+// A commit id: 7 to 64 hexadecimal digits.
+bool gh_sha_ok(Str s);
 
-HostClient gh_client(Arena *arena, const char *owner, const char *repo);
-// One exchange; the answer's body in the arena. False with *error for no answer; a status
-// outside 2xx is false too, with the service's message.
-bool gh_call(Arena *arena, const char *method, Str url, Str body, Str *out, int *status,
-             Str *error);
-// The same with a given token, for what must be sent as the account that asked for it.
+// These run in jobs, and the main thread changes g.token when the person connects or
+// disconnects: each takes the token its job copied when it was started.
+HostClient gh_client(Arena *arena, const char *token, const char *owner, const char *repo);
+// One exchange, sent as the account of the token; the answer's body in the arena. False with
+// *error for no answer; a status outside 2xx is false too, with the service's message.
 bool gh_call_as(Arena *arena, const char *token, const char *method, Str url, Str body, Str *out,
                 int *status, Str *error);
 // Every page of a list, as a JSON array of the pages: "[<page>,<page>]".
-bool gh_pages(Arena *arena, Str url, u32 max_pages, ByteBuf *out, Str *error);
+bool gh_pages(Arena *arena, const char *token, Str url, u32 max_pages, ByteBuf *out, Str *error);
 // Everything about an item in one document, as cached on disk.
-bool gh_fetch_item(Arena *arena, const char *owner, const char *repo, u32 number, ItemKind *kind,
-                   Str *doc, Str *error);
+bool gh_fetch_item(Arena *arena, const char *token, const char *owner, const char *repo, u32 number,
+                   ItemKind *kind, Str *doc, Str *error);
 // Reads such a document. NULL when it is not one.
 ItemData *gh_parse_item(Str doc, ItemKind *kind, i64 done_at, const char *login);
 // An item whose state is asked of GitHub with others, in one request.
@@ -1211,8 +1228,8 @@ bool sync_large_ok(const char *owner, const char *repo);
 void sync_allow_large(const char *owner, const char *repo);
 const char *sync_clone_error(const char *owner, const char *repo);
 // Fetches a pull request's commits into the clone. Blocks; for jobs.
-bool sync_fetch_pull_refs(Arena *arena, const char *owner, const char *repo, u32 number,
-                          const char *base_ref, Str *error);
+bool sync_fetch_pull_refs(Arena *arena, const char *token, const char *owner, const char *repo,
+                          u32 number, const char *base_ref, Str *error);
 OutEntry *outbox_add(OutKind kind, const Item *it);
 // Queues an entry whose fields are set. False when the outbox could not be saved: the entry is
 // then freed, not queued, and the person told, so that the caller keeps what it would send.
@@ -1228,7 +1245,9 @@ const OutEntry *out_held_by(const OutEntry *e);
 bool out_tries_again(OutKind kind, int status, Str error);
 // At quit: waits for the entry being sent and records what became of it.
 void sync_shutdown(void);
-void item_done(Item *it);
+// Out of the inbox, and its notification marked as done on GitHub through the outbox. False,
+// with the item left as it was, when that could not be queued (a toast said why).
+bool item_done(Item *it);
 void item_later(Item *it);
 void item_add_to_inbox(Item *it);
 u32 inbox_count(void);
@@ -1376,6 +1395,21 @@ void files_view(Page *p, RectF r, const char *dir, const char *rev, bool worktre
 void commits_view(Page *p, RectF r, const char *dir, const char *range, bool pull);
 void search_overlay(void);
 void search_open(const char *dir, const char *rev, bool worktree);
+// A file larger than this is not read to be shown.
+#define FILE_SHOWN_MAX MB(8)
+// What a search keeps: lines of one file (asked of git), and results in all.
+#define SEARCH_PER_FILE "--max-count=100"
+#define SEARCH_HITS_MAX 500
+typedef struct SearchHit {
+    Str path, text;
+    u32 line;
+} SearchHit;
+// The names git lists with -z, each ended by a NUL: any byte a name can hold is kept.
+Str *files_split_names(Arena *arena, Str text, u32 *count);
+// What `git grep -n --null` printed, read into at most SEARCH_HITS_MAX results (more: there
+// were others). `skip` bytes begin each name: "revision:" when a revision was searched. A
+// record that cannot be read is left out.
+u32 search_parse(Arena *arena, Str out, usize skip, SearchHit **hits, bool *more);
 // The dialog that opens a pull request for a local review's branch.
 void new_pull_dialog(void);
 
@@ -1438,6 +1472,9 @@ Str agent_context(Arena *arena, const Item *it, Str diff);
 RectF agent_split(Page *p, RectF r, RectF *panel);
 void agent_view(Page *p, RectF r);
 void agent_toggle(Page *p);
+// At Quit: ends every agent, MCP server and search for Claude Agent still going, so that none
+// is left working, or downloading, for a Rev that is gone.
+void agent_shutdown(void);
 void agent_review(Page *p); // opens the panel and asks for a review of the changes
 void agent_free(struct AgentPanel *ap);
 void agent_poll_all(void); // main thread: lets every agent at work go on
@@ -1546,9 +1583,22 @@ void menus_status_update(void);  // shows it as it is now; called on the timer
 void app_key(u32 key, u32 mods); // main.c: presses a key as the keyboard would
 
 // cli.c
-int cli_main(int argc, char **argv, bool *run_app);
+// What the command line asks of the application.
+#define CLI_SIZE_MIN 200
+#define CLI_SIZE_MAX 16384
+typedef struct CliArgs {
+    const char *command; // "review" or "open"; NULL when only the application is asked for
+    const char *path;    // its folder as written, "." when none was
+    char local[1024];    // that folder resolved, by cli_main
+    const char *script;  // --script
+    int width, height;   // --size, in points; 0 when not given
+} CliArgs;
+// Reads what follows `rev`; false, with why, for what it does not know.
+bool cli_parse(int argc, char **argv, CliArgs *args, char *error, usize cap);
+int cli_main(int argc, char **argv, bool *run_app, CliArgs *args);
 void ipc_poll(void);
 void ipc_listen(void);
+void ipc_close(void);
 bool cli_install(char *where, usize cap, char *error, usize ecap);
 
 // images.c: pictures from the network, for Markdown and avatars.

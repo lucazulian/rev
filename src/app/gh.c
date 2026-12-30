@@ -7,23 +7,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-HostClient gh_client(Arena *arena, const char *owner, const char *repo) {
+// g.api_base is set once, before any job starts.
+HostClient gh_client(Arena *arena, const char *token, const char *owner, const char *repo) {
     return (HostClient){.api_base = str_dup(arena, str_from_cstr(g.api_base)),
-                        .token = str_dup(arena, str_from_cstr(g.token)),
+                        .token = str_dup(arena, str_from_cstr(token)),
                         .owner = str_dup(arena, str_from_cstr(owner)),
                         .repo = str_dup(arena, str_from_cstr(repo)),
                         .timeout_ms = 30000};
 }
 
-bool gh_call(Arena *arena, const char *method, Str url, Str body, Str *out, int *status,
-             Str *error) {
-    return gh_call_as(arena, g.token, method, url, body, out, status, error);
-}
-
 bool gh_call_as(Arena *arena, const char *token, const char *method, Str url, Str body, Str *out,
                 int *status, Str *error) {
-    HostClient c = gh_client(arena, "", "");
-    c.token = str_dup(arena, str_from_cstr(token));
+    HostClient c = gh_client(arena, token, "", "");
     if (url.len && url.ptr[0] == '/') url = str_concat(arena, c.api_base, url);
     HostRequest req = {.method = method, .url = url, .body = body};
     HostResponse res;
@@ -51,11 +46,24 @@ bool gh_call_as(Arena *arena, const char *token, const char *method, Str url, St
 // --- the states of several items, in one request
 // ----------------------------------------------------------------
 
-// The names go into the text of the query: only what GitHub allows in one is let in.
-static bool github_name(const char *s) {
-    if (!s[0]) return false;
-    for (; *s; s++)
-        if (!isalnum((unsigned char)*s) && *s != '-' && *s != '_' && *s != '.') return false;
+// An owner or a repository as GitHub names them. The names go into addresses, into the text
+// of a query and into the paths of the cache, the drafts and the clones: nothing else is let
+// in, from GitHub's answers or from Rev's own files.
+bool gh_name_ok(Str s) {
+    if (!s.len || s.len > 100 || str_eq(s, S(".")) || str_eq(s, S(".."))) return false;
+    for (usize i = 0; i < s.len; i++) {
+        char c = s.ptr[i];
+        if (!isalnum((u8)c) && c != '-' && c != '_' && c != '.') return false;
+    }
+    return true;
+}
+
+// A commit as git names it, whole or shortened. It becomes an argument of git: anything else,
+// "--output=file" for one, would be read as an option.
+bool gh_sha_ok(Str s) {
+    if (s.len < 7 || s.len > 64) return false;
+    for (usize i = 0; i < s.len; i++)
+        if (!isxdigit((u8)s.ptr[i])) return false;
     return true;
 }
 
@@ -65,7 +73,7 @@ Str gh_states_request(Arena *arena, const StateRef *refs, u32 count) {
     Str query = S("query{");
     for (u32 i = 0; i < count && i < STATE_REFS_MAX; i++) {
         const StateRef *r = &refs[i];
-        if (!r->number || !github_name(r->owner) || !github_name(r->repo)) continue;
+        if (!r->number || !gh_name_ok(CS(r->owner)) || !gh_name_ok(CS(r->repo))) continue;
         query = str_concat(
             arena, query,
             str_fmt(arena,
@@ -105,13 +113,13 @@ void gh_states_parse(Arena *arena, Str answer, StateRef *refs, u32 count) {
     }
 }
 
-bool gh_pages(Arena *arena, Str url, u32 max_pages, ByteBuf *out, Str *error) {
+bool gh_pages(Arena *arena, const char *token, Str url, u32 max_pages, ByteBuf *out, Str *error) {
     array_push(out, '[');
     for (u32 page = 1; page <= max_pages; page++) {
         Str u = str_fmt(arena, "%.*s%cper_page=100&page=%u", STR_ARG(url),
                         str_find_char(url, '?') == STR_NPOS ? '?' : '&', page);
         Str body;
-        if (!gh_call(arena, "GET", u, S(""), &body, NULL, error)) return false;
+        if (!gh_call_as(arena, token, "GET", u, S(""), &body, NULL, error)) return false;
         if (page > 1) array_push(out, ',');
         array_append(out, (const u8 *)body.ptr, body.len);
         // A page with fewer items than asked for is the last.
@@ -151,6 +159,25 @@ typedef struct Signed {
     u32 count;
 } Signed;
 
+// Whether a signed address is one of the service's: under githubusercontent.com, or of the
+// API's own host (an installation of one's own, the stand-in of the tests). An address of
+// another host, written in a comment with the id of someone's attachment, would otherwise be
+// downloaded in place of the picture.
+static bool signed_host_ok(Str url) {
+    Str api = str_from_cstr(g.api_base);
+    if (api.len && url.len > api.len && str_starts_with(url, api) && url.ptr[api.len] == '/')
+        return true;
+    if (!str_starts_with(url, S("https://"))) return false;
+    Str host = str_sub(url, 8, url.len);
+    usize end = 0;
+    while (end < host.len && !strchr("/?#\\", host.ptr[end])) end++;
+    host = str_sub(host, 0, end);
+    // No user, no port: neither is in an address GitHub signs.
+    if (str_find_char(host, '@') != STR_NPOS || str_find_char(host, ':') != STR_NPOS) return false;
+    return str_eq(host, S("githubusercontent.com")) ||
+           str_ends_with(host, S(".githubusercontent.com"));
+}
+
 static void signed_scan(Signed *sg, Str s) {
     for (usize i = 0; i < s.len && sg->count < MAX_SIGNED; i++) {
         Str rest = str_sub(s, i, s.len);
@@ -160,6 +187,7 @@ static void signed_scan(Signed *sg, Str s) {
         Str url = str_sub(s, i, e);
         i = e;
         if (str_find(url, S("jwt=")) == STR_NPOS || !image_asset_id(url).len) continue;
+        if (!signed_host_ok(url)) continue;
         // In HTML an ampersand of the query is written "&amp;".
         ByteBuf clean = {0};
         for (usize k = 0; k < url.len; k++) {
@@ -283,16 +311,16 @@ static bool repo_can_triage(const JsonValue *repo) {
     return false;
 }
 
-bool gh_fetch_item(Arena *arena, const char *owner, const char *repo, u32 number, ItemKind *kind,
-                   Str *doc_out, Str *error) {
+bool gh_fetch_item(Arena *arena, const char *token, const char *owner, const char *repo, u32 number,
+                   ItemKind *kind, Str *doc_out, Str *error) {
     ByteBuf doc = {0};
     bool ok = false;
     Str base = str_fmt(arena, "/repos/%s/%s", owner, repo);
     Str body;
     array_push(&doc, '{');
     doc_key(&doc, "issue", true);
-    if (!gh_call(arena, "GET", str_fmt(arena, "%.*s/issues/%u", STR_ARG(base), number), S(""),
-                 &body, NULL, error))
+    if (!gh_call_as(arena, token, "GET", str_fmt(arena, "%.*s/issues/%u", STR_ARG(base), number),
+                    S(""), &body, NULL, error))
         goto done;
     array_append(&doc, (const u8 *)body.ptr, body.len);
     {
@@ -300,41 +328,42 @@ bool gh_fetch_item(Arena *arena, const char *owner, const char *repo, u32 number
         *kind = json_get(iv, "pull_request") ? IT_PULL : IT_ISSUE;
     }
     doc_key(&doc, "repo", false);
-    if (!gh_call(arena, "GET", base, S(""), &body, NULL, error)) goto done;
+    if (!gh_call_as(arena, token, "GET", base, S(""), &body, NULL, error)) goto done;
     array_append(&doc, (const u8 *)body.ptr, body.len);
     JsonValue *rv = json_parse(arena, body, NULL);
     bool private_repo = json_bool(json_get(rv, "private"), false);
     bool can_triage = repo_can_triage(rv);
     doc_key(&doc, "timeline", false);
-    if (!gh_pages(arena, str_fmt(arena, "%.*s/issues/%u/timeline", STR_ARG(base), number), 10, &doc,
-                  error))
+    if (!gh_pages(arena, token, str_fmt(arena, "%.*s/issues/%u/timeline", STR_ARG(base), number),
+                  10, &doc, error))
         goto done;
     if (*kind == IT_PULL) {
         doc_key(&doc, "pull", false);
-        if (!gh_call(arena, "GET", str_fmt(arena, "%.*s/pulls/%u", STR_ARG(base), number), S(""),
-                     &body, NULL, error))
+        if (!gh_call_as(arena, token, "GET", str_fmt(arena, "%.*s/pulls/%u", STR_ARG(base), number),
+                        S(""), &body, NULL, error))
             goto done;
         array_append(&doc, (const u8 *)body.ptr, body.len);
         JsonValue *pv = json_parse(arena, body, NULL);
         Str head = json_str(json_path(pv, "head.sha"), S(""));
+        if (!gh_sha_ok(head)) head = S(""); // it goes into an address
         doc_key(&doc, "review_comments", false);
-        if (!gh_pages(arena, str_fmt(arena, "%.*s/pulls/%u/comments", STR_ARG(base), number), 20,
-                      &doc, error))
+        if (!gh_pages(arena, token, str_fmt(arena, "%.*s/pulls/%u/comments", STR_ARG(base), number),
+                      20, &doc, error))
             goto done;
         doc_key(&doc, "reviews", false);
-        if (!gh_pages(arena, str_fmt(arena, "%.*s/pulls/%u/reviews", STR_ARG(base), number), 5,
-                      &doc, error))
+        if (!gh_pages(arena, token, str_fmt(arena, "%.*s/pulls/%u/reviews", STR_ARG(base), number),
+                      5, &doc, error))
             goto done;
         doc_key(&doc, "commits", false);
-        if (!gh_pages(arena, str_fmt(arena, "%.*s/pulls/%u/commits", STR_ARG(base), number), 3,
-                      &doc, error))
+        if (!gh_pages(arena, token, str_fmt(arena, "%.*s/pulls/%u/commits", STR_ARG(base), number),
+                      3, &doc, error))
             goto done;
         // The rest is worth having but not worth failing for.
         doc_key(&doc, "checks", false);
         usize mark = doc.len;
         Str ignored;
         if (!head.len ||
-            !gh_pages(arena,
+            !gh_pages(arena, token,
                       str_fmt(arena, "%.*s/commits/%.*s/check-runs", STR_ARG(base), STR_ARG(head)),
                       3, &doc, &ignored)) {
             doc.len = mark;
@@ -342,7 +371,7 @@ bool gh_fetch_item(Arena *arena, const char *owner, const char *repo, u32 number
         }
         doc_key(&doc, "thread_states", false);
         array_push(&doc, '[');
-        HostClient c = gh_client(arena, owner, repo);
+        HostClient c = gh_client(arena, token, owner, repo);
         Str cursor = S("");
         for (u32 page = 0; page < 20 && c.token.len; page++) {
             HostRequest req;
@@ -371,7 +400,7 @@ bool gh_fetch_item(Arena *arena, const char *owner, const char *repo, u32 number
         usize mark = doc.len;
         Str ignored;
         if (!can_triage ||
-            !gh_pages(arena, str_fmt(arena, "%.*s/%s", STR_ARG(base), k_choices[i].path),
+            !gh_pages(arena, token, str_fmt(arena, "%.*s/%s", STR_ARG(base), k_choices[i].path),
                       k_choices[i].pages, &doc, &ignored)) {
             doc.len = mark;
             array_append(&doc, (const u8 *)"[]", 2);
@@ -380,9 +409,10 @@ bool gh_fetch_item(Arena *arena, const char *owner, const char *repo, u32 number
     // Only a private repository's pictures need signing; not worth failing for.
     doc_key(&doc, "images", false);
     Str answer, unused;
-    if (private_repo && g.token[0] &&
-        gh_call(arena, "POST", S("/graphql"),
-                item_request(arena, SIGNED_QUERY, owner, repo, number), &answer, NULL, &unused)) {
+    if (private_repo && token[0] &&
+        gh_call_as(arena, token, "POST", S("/graphql"),
+                   item_request(arena, SIGNED_QUERY, owner, repo, number), &answer, NULL,
+                   &unused)) {
         Str urls = gh_signed_images(arena, answer);
         array_append(&doc, (const u8 *)urls.ptr, urls.len);
     } else {
@@ -390,9 +420,9 @@ bool gh_fetch_item(Arena *arena, const char *owner, const char *repo, u32 number
     }
     // Without them the counts of REST's answers are shown; not worth failing for either.
     doc_key(&doc, "reactions", false);
-    if (g.token[0] &&
-        gh_call(arena, "POST", S("/graphql"), item_request(arena, REACT_QUERY, owner, repo, number),
-                &answer, NULL, &unused) &&
+    if (token[0] &&
+        gh_call_as(arena, token, "POST", S("/graphql"),
+                   item_request(arena, REACT_QUERY, owner, repo, number), &answer, NULL, &unused) &&
         json_get(json_parse(arena, answer, NULL), "data")) {
         array_append(&doc, (const u8 *)answer.ptr, answer.len);
     } else {
@@ -413,6 +443,12 @@ static Str js(const JsonValue *v, const char *path) {
     return json_str(json_path(v, path), S(""));
 }
 
+// A commit id, or nothing when it is not one.
+static Str jsha(const JsonValue *v, const char *path) {
+    Str s = js(v, path);
+    return gh_sha_ok(s) ? s : S("");
+}
+
 static i64 jtime(const JsonValue *v, const char *path) {
     i64 t = 0;
     hosting_time_parse(js(v, path), &t);
@@ -431,7 +467,7 @@ static bool login_eq(Str a, const char *b) {
 static bool mentions(Str body, const char *login) {
     usize n = strlen(login);
     if (!n) return false;
-    for (usize i = 0; i + n < body.len + 0 && i + 1 + n <= body.len; i++) {
+    for (usize i = 0; i + 1 + n <= body.len; i++) {
         if (body.ptr[i] != '@') continue;
         if (strncasecmp(body.ptr + i + 1, login, n) != 0) continue;
         usize e = i + 1 + n;
@@ -604,7 +640,7 @@ static void timeline_event(Build *b, const JsonValue *ev) {
         Entry e = {.kind = EN_COMMIT,
                    .author = js(ev, "author.name"),
                    .text = first_line(js(ev, "message")),
-                   .sha = js(ev, "sha"),
+                   .sha = jsha(ev, "sha"),
                    .time = jtime(ev, "author.date")};
         i64 committed = jtime(ev, "committer.date");
         if (committed) e.time = committed;
@@ -749,7 +785,7 @@ static void build_threads(Build *b, const JsonValue *pages, const JsonValue *sta
                         t->orig_line = (u32)json_int(json_get(cv, "original_line"), 0);
                         t->left = str_eq(js(cv, "side"), S("LEFT"));
                         t->outdated = t->line == 0;
-                        t->commit = js(cv, "original_commit_id");
+                        t->commit = jsha(cv, "original_commit_id");
                         t->hunk = js(cv, "diff_hunk");
                         // The commented line is the last of the hunk.
                         Str h = t->hunk;
@@ -888,9 +924,9 @@ ItemData *gh_parse_item(Str doc, ItemKind *kind, i64 done_at, const char *login)
     d->mergeable = -1;
     if (pull) {
         d->head_ref = js(pull, "head.ref");
-        d->head_sha = js(pull, "head.sha");
+        d->head_sha = jsha(pull, "head.sha");
         d->base_ref = js(pull, "base.ref");
-        d->base_sha = js(pull, "base.sha");
+        d->base_sha = jsha(pull, "base.sha");
         d->head_repo = js(pull, "head.repo.full_name");
         d->additions = (u32)json_int(json_get(pull, "additions"), 0);
         d->deletions = (u32)json_int(json_get(pull, "deletions"), 0);
@@ -1015,7 +1051,7 @@ ItemData *gh_parse_item(Str doc, ItemKind *kind, i64 done_at, const char *login)
         const JsonValue *page = commits->items[p];
         for (u32 i = 0; page->type == JSON_ARRAY && i < page->item_count; i++) {
             const JsonValue *cv = page->items[i];
-            CommitInfo c = {.sha = js(cv, "sha"),
+            CommitInfo c = {.sha = jsha(cv, "sha"),
                             .subject = first_line(js(cv, "commit.message")),
                             .author = js(cv, "commit.author.name"),
                             .time = jtime(cv, "commit.author.date")};
@@ -1039,15 +1075,6 @@ ItemData *gh_parse_item(Str doc, ItemKind *kind, i64 done_at, const char *login)
 
 void item_data_free(ItemData *d) {
     if (d) arena_free(d->arena);
-}
-
-static bool name_ok(Str s) {
-    if (!s.len || s.len > 100) return false;
-    for (usize i = 0; i < s.len; i++) {
-        char c = s.ptr[i];
-        if (!isalnum((u8)c) && c != '-' && c != '_' && c != '.') return false;
-    }
-    return true;
 }
 
 bool gh_parse_ref(Str text, char *owner, usize ocap, char *repo, usize rcap, u32 *number,
@@ -1094,7 +1121,7 @@ bool gh_parse_ref(Str text, char *owner, usize ocap, char *repo, usize rcap, u32
         tail = str_sub(rest, s2 + 1, rest.len);
     }
     if (str_ends_with(r, S(".git"))) r = str_sub(r, 0, r.len - 4);
-    if (!name_ok(o) || !name_ok(r)) return false;
+    if (!gh_name_ok(o) || !gh_name_ok(r)) return false;
     if (tail.len) {
         if (!url) return false;
         if (str_starts_with(tail, S("pull/"))) {
@@ -1152,7 +1179,7 @@ bool gh_remote_repo(Str url, char *owner, usize ocap, char *repo, usize rcap) {
     usize s = str_find_char(path, '/');
     if (s == STR_NPOS) return false;
     Str o = str_sub(path, 0, s), r = str_sub(path, s + 1, path.len);
-    if (!name_ok(o) || !name_ok(r) || str_find_char(r, '/') != STR_NPOS) return false;
+    if (!gh_name_ok(o) || !gh_name_ok(r)) return false;
     copy_str(owner, ocap, o);
     copy_str(repo, rcap, r);
     return true;

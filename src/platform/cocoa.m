@@ -9,6 +9,7 @@
 // Foundation has its own MIN and MAX; Rev's are the same.
 #undef MIN
 #undef MAX
+#include "base/png.h"
 #include "platform/window_internal.h"
 
 static NSWindow *g_window;
@@ -233,7 +234,9 @@ u8 *cocoa_decode_image(const void *data, usize len, int *width, int *height) {
             w = (size_t)(vector.size.width * 2);
             h = (size_t)(vector.size.height * 2);
         }
-        u8 *out = w && h && w <= 16384 && h <= 16384 ? calloc(w * h, 4) : NULL;
+        // As for a PNG: a picture that claims more is refused before memory is taken for it.
+        bool fits = w && h && w <= PNG_MAX_SIDE && h <= PNG_MAX_SIDE && w * h <= PNG_MAX_PIXELS;
+        u8 *out = fits ? calloc(w * h, 4) : NULL;
         if (out) {
             CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
             CGContextRef ctx = CGBitmapContextCreate(

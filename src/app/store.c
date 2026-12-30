@@ -490,8 +490,15 @@ static void remember_settings_text(void) {
     write_settings(&g_settings_text, &g.settings, SETTINGS_COMMENT);
 }
 
+// The settings.json there is could not be understood: it holds what the person wrote, which
+// the defaults used meanwhile must not replace. What was refused is kept, to say so once.
+static bool g_settings_unread;
+static ByteBuf g_settings_refused;
+
 void settings_load(void) {
     settings_defaults(&g.settings);
+    g_settings_unread = false;
+    g_settings_refused.len = 0;
     Arena *a = arena_new(KB(64));
     const char *path = config_path("settings.json");
     bool old_place = false;
@@ -510,10 +517,15 @@ void settings_load(void) {
             read_settings(v, &g.settings);
             if (old_place) read_state(v, &g.settings);
         } else if (v) {
+            g_settings_unread = true;
             ui_toast("settings.json: must be an object");
         } else {
+            g_settings_unread = true;
             ui_toast("settings.json: %.*s", (int)MIN(error.len, 160), error.ptr);
         }
+    } else if (os_file_info(path).exists) {
+        g_settings_unread = true;
+        ui_toast("settings.json could not be read: %s", strerror(errno));
     }
     if (!agents_read) read_agents(NULL);
     if (!old_place) {
@@ -539,7 +551,18 @@ bool settings_save(void) {
     ByteBuf out = {0};
     write_settings(&out, s, SETTINGS_COMMENT);
     bool ok = true;
-    if (out.len != g_settings_text.len || memcmp(out.items, g_settings_text.items, out.len) != 0) {
+    bool changed =
+        out.len != g_settings_text.len || memcmp(out.items, g_settings_text.items, out.len) != 0;
+    if (changed && g_settings_unread) {
+        ok = false;
+        if (out.len != g_settings_refused.len ||
+            memcmp(out.items, g_settings_refused.items, out.len) != 0) {
+            g_settings_refused.len = 0;
+            array_append(&g_settings_refused, out.items, out.len);
+            ui_toast("Not saved: settings.json could not be read, and is left as it is. "
+                     "Correct it first (Open Settings)");
+        }
+    } else if (changed) {
         ok = store_write(config_path("settings.json"), (Str){(char *)out.items, out.len});
         // A file that was not written is written again at the next save.
         if (ok) remember_settings_text();
@@ -591,9 +614,13 @@ bool token_load(void) {
     return ok;
 }
 
+bool token_forget(void) {
+    return os_remove_file(store_path("token")) || errno == ENOENT;
+}
+
 bool token_save(void) {
     const char *path = store_path("token");
-    if (!g.token[0]) return os_remove_file(path) || errno == ENOENT;
+    if (!g.token[0]) return token_forget();
     // The write keeps the permissions of the file it replaces: closed to the others before
     // the token is in it, not after.
     int fd = open(path, O_WRONLY | O_CREAT, 0600);
@@ -641,13 +668,15 @@ void inbox_load(void) {
         Str owner = json_str(json_get(iv, "owner"), S("")),
             repo = json_str(json_get(iv, "repo"), S(""));
         u32 number = (u32)json_int(json_get(iv, "number"), 0);
-        if (!owner.len || !repo.len || !number) continue;
+        // The names make the paths of the cache, the drafts and the clone.
+        if (!gh_name_ok(owner) || !gh_name_ok(repo) || !number) continue;
         Item *it = item_get(str_cstr(a, owner), str_cstr(a, repo), number,
                             json_int(json_get(iv, "kind"), 0) ? IT_ISSUE : IT_PULL);
         jcopy(it->title, sizeof it->title, json_get(iv, "title"));
         jcopy(it->thread_id, sizeof it->thread_id, json_get(iv, "thread_id"));
         jcopy(it->reason, sizeof it->reason, json_get(iv, "reason"));
         jcopy(it->done_sha, sizeof it->done_sha, json_get(iv, "done_sha"));
+        if (!gh_sha_ok(CS(it->done_sha))) it->done_sha[0] = 0; // it becomes an argument of git
         it->in_inbox = json_bool(json_get(iv, "in_inbox"), false);
         it->later = json_bool(json_get(iv, "later"), false);
         it->unread = json_bool(json_get(iv, "unread"), false);
@@ -847,6 +876,11 @@ void outbox_load(void) {
     JsonValue *entries = json_get(v, "entries");
     for (u32 i = 0; entries && i < entries->item_count; i++) {
         JsonValue *ev = entries->items[i];
+        // An entry of no repository GitHub could have is of no use, and its names make paths
+        // and addresses.
+        if (!gh_name_ok(json_str(json_get(ev, "owner"), S(""))) ||
+            !gh_name_ok(json_str(json_get(ev, "repo"), S(""))))
+            continue;
         OutEntry *e = calloc(1, sizeof *e);
         ASSERT(e);
         e->id = (u64)json_int(json_get(ev, "id"), 0);
@@ -959,6 +993,12 @@ bool drafts_save(const Item *it) {
     return ok;
 }
 
+static void draft_free(Draft *d) {
+    free(d->path);
+    free(d->body);
+    free(d->quote);
+}
+
 Draft *draft_add(const Item *it, const char *path, u32 line, u32 start, bool left, const char *body,
                  const char *quote) {
     DraftSet *set = draft_set(it);
@@ -970,21 +1010,34 @@ Draft *draft_add(const Item *it, const char *path, u32 line, u32 start, bool lef
                .start_line = start,
                .left = left};
     array_push(&set->drafts, d);
-    drafts_save(it);
+    if (!drafts_save(it)) {
+        // A draft only in memory would be lost at Quit without a word: it is not made, and the
+        // caller still holds what the person wrote.
+        int why = errno;
+        draft_free(&array_last(&set->drafts));
+        set->drafts.len--;
+        errno = why;
+        return NULL;
+    }
     return &array_last(&set->drafts);
 }
 
-void draft_remove(const Item *it, u64 id) {
+bool draft_remove(const Item *it, u64 id) {
     DraftSet *set = draft_set(it);
     for (usize i = 0; i < set->drafts.len; i++)
         if (set->drafts.items[i].id == id) {
-            free(set->drafts.items[i].path);
-            free(set->drafts.items[i].body);
-            free(set->drafts.items[i].quote);
+            draft_free(&set->drafts.items[i]);
             array_remove(&set->drafts, i);
             break;
         }
-    drafts_save(it);
+    return drafts_save(it);
+}
+
+bool drafts_clear(const Item *it) {
+    DraftSet *set = draft_set(it);
+    for (usize i = 0; i < set->drafts.len; i++) draft_free(&set->drafts.items[i]);
+    set->drafts.len = 0;
+    return drafts_save(it);
 }
 
 // --- local threads

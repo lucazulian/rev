@@ -6,9 +6,11 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
@@ -18,15 +20,20 @@
 #endif
 
 static void usage(void) {
-    printf("%s", "Rev " REV_VERSION ": pull requests, issues and local changes, reviewed.\n"
-                 "\n"
-                 "Usage:\n"
-                 "  rev                    Open the application\n"
-                 "  rev review [path]      Review the changes of a local repository (default: .)\n"
-                 "  rev open [path]        Browse the files of a local repository\n"
-                 "  rev agent              Instructions for a coding agent\n"
-                 "  rev --help             This help\n"
-                 "  rev --version          The version\n");
+    printf("%s",
+           "Rev " REV_VERSION ": pull requests, issues and local changes, reviewed.\n"
+           "\n"
+           "Usage:\n"
+           "  rev                    Open the application\n"
+           "  rev review [path]      Review the changes of a local repository (default: .)\n"
+           "  rev open [path]        Browse the files of a local repository\n"
+           "  rev agent              Instructions for a coding agent\n"
+           "  rev --help             This help\n"
+           "  rev --version          The version\n"
+           "\n"
+           "Options of the application, for its tests:\n"
+           "  --script <file>        Run a script of keys and clicks, with the window hidden\n"
+           "  --size <W>x<H>         The size of the window, in points\n");
 }
 
 static void agent_help(void) {
@@ -59,16 +66,19 @@ static void ipc_dir(char *out, usize cap) {
     snprintf(out, cap, "%s/ipc", g.data_dir);
 }
 
+// The Rev that listens keeps its pid file locked for as long as it runs. A file left by one
+// that ended, or whose pid another program has since, is locked by nobody.
+static int g_ipc_lock = -1;
+
 static bool app_running(void) {
+    if (g_ipc_lock >= 0) return false; // this one
     char path[1100];
     snprintf(path, sizeof path, "%s/ipc/pid", g.data_dir);
-    FILE *f = fopen(path, "r");
-    if (!f) return false;
-    long pid = 0;
-    int n = fscanf(f, "%ld", &pid);
-    fclose(f);
-    return n == 1 && pid > 0 && pid != (long)getpid() &&
-           (kill((pid_t)pid, 0) == 0 || errno == EPERM);
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return false;
+    bool held = flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+    close(fd); // which also gives back a lock taken here
+    return held;
 }
 
 static bool ipc_send(const char *cmd, const char *path) {
@@ -84,19 +94,64 @@ static bool ipc_send(const char *cmd, const char *path) {
     return rename(tmp, file) == 0;
 }
 
+// What was asked of a Rev that ended before taking it is not opened by the next one.
+static void ipc_forget_commands(const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        usize len = strlen(e->d_name);
+        if (len < 5 ||
+            (strcmp(e->d_name + len - 4, ".cmd") != 0 && strcmp(e->d_name + len - 4, ".tmp") != 0))
+            continue;
+        char file[1400];
+        snprintf(file, sizeof file, "%s/%s", dir, e->d_name);
+        os_remove_file(file);
+    }
+    closedir(d);
+}
+
 void ipc_listen(void) {
     if (g.script) return; // a scripted run is not the person's application
     char dir[1024], path[1100];
     ipc_dir(dir, sizeof dir);
     os_make_dir(dir);
     snprintf(path, sizeof path, "%s/pid", dir);
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        // Another Rev on this data folder listens: what is asked goes to that one.
+        bool other = errno == EWOULDBLOCK;
+        close(fd);
+        if (other) return;
+        fd = -1;
+    }
     char text[32];
     int n = snprintf(text, sizeof text, "%d\n", (int)getpid());
-    os_write_file(path, (Str){text, (usize)n});
+    if (fd < 0 || ftruncate(fd, 0) != 0 || write(fd, text, (usize)n) != n) {
+        ui_toast("`rev review` from a terminal will not reach this window: %s could not be "
+                 "written (%s)",
+                 path, strerror(errno));
+        if (fd >= 0) close(fd);
+        return;
+    }
+    g_ipc_lock = fd;
+    ipc_forget_commands(dir);
+}
+
+// At quit: nobody listens any more.
+void ipc_close(void) {
+    if (g_ipc_lock < 0) return;
+    char path[1100];
+    snprintf(path, sizeof path, "%s/ipc/pid", g.data_dir);
+    os_remove_file(path);
+    close(g_ipc_lock);
+    g_ipc_lock = -1;
 }
 
 void ipc_poll(void) {
-    if (g.script) return;
+    // A dialog or a menu that is open, perhaps with text in it, is not closed from outside:
+    // what was asked waits for it.
+    if (g_ipc_lock < 0 || g.overlay != OV_NONE) return;
     char dir[1024];
     ipc_dir(dir, sizeof dir);
     DIR *d = opendir(dir);
@@ -252,6 +307,20 @@ static int agent_wait(const char *top) {
     }
 }
 
+// A threads file that is there and cannot be read is not "no threads": the agent is told.
+static bool threads_readable(const char *path) {
+    if (!os_file_info(path).exists) return true;
+    Arena *a = arena_new(KB(64));
+    Str text, error = {0};
+    bool ok = os_read_file(a, path, &text);
+    if (!ok)
+        fprintf(stderr, "rev: the comments could not be read: %s: %s\n", path, strerror(errno));
+    else if (!(ok = json_parse(a, text, &error) != NULL))
+        fprintf(stderr, "rev: the comments could not be read: %s: %.*s\n", path, STR_ARG(error));
+    arena_free(a);
+    return ok;
+}
+
 static int agent_main(int argc, char **argv) {
     if (argc < 1) {
         agent_help();
@@ -273,6 +342,7 @@ static int agent_main(int argc, char **argv) {
     }
     LocalThreads lt = {0};
     local_threads_load(&lt, top);
+    if (!threads_readable(lt.path)) return 1;
     if (strcmp(cmd, "threads") == 0) {
         u32 n = 0;
         for (usize i = 0; i < lt.threads.len; i++)
@@ -419,73 +489,96 @@ static bool write_icon(const char *path, int size) {
 // --- the entry
 // ---------------------------------------------------------------------------------------------------
 
-int cli_main(int argc, char **argv, bool *run_app) {
-    *run_app = true;
-    if (argc < 2) return 0;
-    const char *cmd = argv[1];
+// What follows `rev`: read once, here, for the terminal and for the application alike.
+bool cli_parse(int argc, char **argv, CliArgs *args, char *error, usize cap) {
+    *args = (CliArgs){0};
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "--script") == 0) {
+            if (i + 1 >= argc) {
+                snprintf(error, cap, "--script needs a file");
+                return false;
+            }
+            args->script = argv[++i];
+        } else if (strcmp(a, "--size") == 0) {
+            char rest = 0;
+            if (i + 1 >= argc ||
+                sscanf(argv[++i], "%dx%d%c", &args->width, &args->height, &rest) != 2 ||
+                args->width < CLI_SIZE_MIN || args->width > CLI_SIZE_MAX ||
+                args->height < CLI_SIZE_MIN || args->height > CLI_SIZE_MAX) {
+                snprintf(error, cap, "--size needs <W>x<H>, each from %d to %d", CLI_SIZE_MIN,
+                         CLI_SIZE_MAX);
+                return false;
+            }
+        } else if (strcmp(a, "review") == 0 || strcmp(a, "open") == 0) {
+            if (args->command) {
+                snprintf(error, cap, "%s: only one of review and open", a);
+                return false;
+            }
+            args->command = a;
+            args->path = i + 1 < argc && argv[i + 1][0] != '-' ? argv[++i] : ".";
+        } else {
+            snprintf(error, cap, "unknown %s: %s", a[0] == '-' ? "option" : "command", a);
+            return false;
+        }
+    }
+    return true;
+}
+
+int cli_main(int argc, char **argv, bool *run_app, CliArgs *args) {
+    *run_app = false;
+    *args = (CliArgs){0};
+    const char *cmd = argc > 1 ? argv[1] : "";
     if (strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0 || strcmp(cmd, "help") == 0) {
-        *run_app = false;
         usage();
         return 0;
     }
     if (strcmp(cmd, "--version") == 0 || strcmp(cmd, "-v") == 0) {
-        *run_app = false;
         printf("rev " REV_VERSION "\n");
         return 0;
     }
     if (strcmp(cmd, "--write-icon") == 0) {
-        *run_app = false;
         if (argc < 4 || !write_icon(argv[2], atoi(argv[3]))) {
             fprintf(stderr, "usage: rev --write-icon <file.png> <size>\n");
             return 1;
         }
         return 0;
     }
-    if (strcmp(cmd, "agent") == 0) {
-        *run_app = false;
-        return agent_main(argc - 2, argv + 2);
+    if (strcmp(cmd, "agent") == 0) return agent_main(argc - 2, argv + 2);
+    char error[300];
+    if (!cli_parse(argc, argv, args, error, sizeof error)) {
+        fprintf(stderr, "rev: %s\n\n", error);
+        usage();
+        return 1;
     }
-    if (strcmp(cmd, "review") == 0 || strcmp(cmd, "open") == 0) {
-        const char *arg = argc > 2 && argv[2][0] != '-' ? argv[2] : ".";
-        char abs[1024], top[1024];
-        if (!realpath(arg, abs)) {
-            *run_app = false;
-            fprintf(stderr, "rev: %s: no such file or directory\n", arg);
+    if (args->command) {
+        char *abs = realpath(args->path, NULL);
+        if (!abs) {
+            fprintf(stderr, "rev: %s: no such file or directory\n", args->path);
             return 1;
         }
-        if (!repo_top(abs, top, sizeof top)) {
-            *run_app = false;
-            fprintf(stderr, "rev: %s is not in a git repository\n", abs);
+        char top[sizeof args->local];
+        bool fits = strlen(abs) < sizeof args->local;
+        if (fits) snprintf(args->local, sizeof args->local, "%s", abs);
+        free(abs);
+        if (!fits) {
+            fprintf(stderr, "rev: %s: the path is too long\n", args->path);
+            return 1;
+        }
+        if (!repo_top(args->local, top, sizeof top)) {
+            fprintf(stderr, "rev: %s is not in a git repository\n", args->local);
             return 1;
         }
         // The application already open takes it.
-        bool scripted = false;
-        for (int i = 1; i < argc; i++)
-            if (strcmp(argv[i], "--script") == 0) scripted = true;
-        if (!scripted && app_running() && ipc_send(cmd, abs)) {
-            *run_app = false;
-            return 0;
-        }
-        return 0;
+        if (!args->script && app_running() && ipc_send(args->command, args->local)) return 0;
     }
-    if (cmd[0] == '-' && strcmp(cmd, "--script") != 0 && strcmp(cmd, "--size") != 0) {
-        *run_app = false;
-        fprintf(stderr, "rev: unknown option: %s\n\n", cmd);
-        usage();
-        return 1;
-    }
-    if (cmd[0] != '-') {
-        *run_app = false;
-        fprintf(stderr, "rev: unknown command: %s\n\n", cmd);
-        usage();
-        return 1;
-    }
+    *run_app = true;
     return 0;
 }
 
 // Settings > About > Install CLI: a link to this program where the shell finds it.
 bool cli_install(char *where, usize cap, char *error, usize ecap) {
-    char exe[1024] = "", real[1024];
+    char exe[1024] = "";
 #ifdef __APPLE__
     uint32_t size = sizeof exe;
     if (_NSGetExecutablePath(exe, &size) != 0) exe[0] = 0;
@@ -493,7 +586,9 @@ bool cli_install(char *where, usize cap, char *error, usize ecap) {
     ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
     exe[n > 0 ? n : 0] = 0;
 #endif
-    if (!exe[0] || !realpath(exe, real)) {
+    // By realpath's own allocation: the longest path differs between systems.
+    char *real = exe[0] ? realpath(exe, NULL) : NULL;
+    if (!real) {
         snprintf(error, ecap, "the program's own path could not be found");
         return false;
     }
@@ -515,15 +610,18 @@ bool cli_install(char *where, usize cap, char *error, usize ecap) {
         if (lstat(link, &st) == 0) {
             if (!S_ISLNK(st.st_mode)) {
                 snprintf(error, ecap, "%s exists and is not a link", link);
+                free(real);
                 return false;
             }
             unlink(link);
         }
         if (symlink(real, link) == 0) {
             snprintf(where, cap, "%s", link);
+            free(real);
             return true;
         }
     }
     snprintf(error, ecap, "neither /usr/local/bin nor ~/.local/bin can be written to");
+    free(real);
     return false;
 }

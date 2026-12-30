@@ -109,9 +109,14 @@ static void close_pipe(int fds[2]) {
 
 Process *process_start(char *const argv[], const char *cwd, const char *log_path,
                        void (*wake)(void *user), void *user) {
+    return process_start_env(argv, cwd, log_path, wake, user, NULL);
+}
+
+Process *process_start_env(char *const argv[], const char *cwd, const char *log_path,
+                           void (*wake)(void *user), void *user, char *const extra_env[]) {
     ArenaMark scratch = scratch_begin(NULL);
     char *program = process_find(scratch.arena, argv[0]);
-    char **env = process_environment(scratch.arena, NULL, NULL);
+    char **env = process_environment(scratch.arena, extra_env, NULL);
     int in[2], out[2], status[2];
     if (!program) {
         scratch_end(scratch);
@@ -331,38 +336,40 @@ bool process_ended(int pid, int *code) {
     return true;
 }
 
-static bool wait_exit(pid_t pid, u32 ms, int *status);
-
-void process_end(int pid, u32 grace_ms) {
-    if (pid <= 0) return;
-    int status;
-    kill(-(pid_t)pid, SIGTERM);
-    if (!wait_exit((pid_t)pid, grace_ms, &status)) {
-        kill(-(pid_t)pid, SIGKILL);
-        waitpid((pid_t)pid, NULL, 0);
-    }
-}
-
-static bool wait_exit(pid_t pid, u32 ms, int *status) {
+// Whether the child has ended, without taking its status: until that is taken its process
+// group keeps its number, so a signal to the group cannot reach a stranger's.
+static bool wait_ended(pid_t pid, u32 ms) {
     for (u32 waited = 0;; waited += 5) {
-        pid_t r = waitpid(pid, status, WNOHANG);
-        if (r == pid || (r < 0 && errno == ECHILD)) return true;
+        siginfo_t info = {0};
+        int r = waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT);
+        if ((r == 0 && info.si_pid == pid) || (r < 0 && errno == ECHILD)) return true;
         if (waited >= ms) return false;
         os_sleep_ms(5);
     }
 }
 
+static int take_status(pid_t pid) {
+    int status = -1;
+    pid_t r;
+    do r = waitpid(pid, &status, 0);
+    while (r < 0 && errno == EINTR);
+    return r == pid ? status : -1;
+}
+
+void process_end(int pid, u32 grace_ms) {
+    if (pid <= 0) return;
+    kill(-(pid_t)pid, SIGTERM);
+    if (!wait_ended((pid_t)pid, grace_ms)) kill(-(pid_t)pid, SIGKILL);
+    take_status((pid_t)pid);
+}
+
 int process_stop(Process *p, u32 grace_ms) {
     if (!p) return -1;
-    int status = -1;
     channel_close(p->channel, grace_ms);
-    bool gone = wait_exit(p->pid, grace_ms, &status);
+    bool gone = wait_ended(p->pid, grace_ms);
     kill(-p->pid, SIGTERM); // also whatever it left behind
-    int ignored;
-    if (!gone && !wait_exit(p->pid, 200, &ignored)) {
-        kill(-p->pid, SIGKILL);
-        waitpid(p->pid, NULL, 0);
-    }
+    if (!gone && !wait_ended(p->pid, 200)) kill(-p->pid, SIGKILL);
+    int status = take_status(p->pid);
     free(p);
     return gone && status != -1 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
@@ -394,8 +401,10 @@ int process_capture(char *const argv[], char *out, usize cap, usize *len, char *
     }
     pid_t pid = fork();
     if (pid == 0) {
+        setpgid(0, 0); // its own group, so what it starts can be ended with it
         int nul = open("/dev/null", O_RDONLY);
         if (nul >= 0) dup2(nul, 0);
+        if (nul > 2) close(nul);
         struct sigaction dfl = {0};
         dfl.sa_handler = SIG_DFL;
         sigaction(SIGPIPE, &dfl, NULL);
@@ -452,13 +461,16 @@ int process_capture(char *const argv[], char *out, usize cap, usize *len, char *
     }
     close(o[0]);
     close(e[0]);
-    int status = 0;
-    if (failed) {
+    // It closed its output: what is left of the time is for it to end. Past that, or when
+    // reading failed, it goes with whatever it started. It may be signalled before it has
+    // made its group, so both are.
+    u64 now = os_now_ns();
+    u32 left_ms = failed || now >= deadline ? 0 : (u32)((deadline - now) / 1000000);
+    if (failed || !wait_ended(pid, left_ms)) {
+        failed = true;
         kill(pid, SIGKILL);
-        waitpid(pid, &status, 0);
-        return -1;
+        kill(-pid, SIGKILL);
     }
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    int status = take_status(pid);
+    return !failed && status != -1 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }

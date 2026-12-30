@@ -12,6 +12,8 @@ The keys below are the defaults. They can be changed in `keymap.json`: see
 
 `/` shows, beside every button and action on screen, the key that triggers it. `/` again hides
 them. The hints are contextual: they show the keys of what the pointer or the cursor is on.
+The keys of the inbox's list that have no button (`J`, `K`, `C`, `M`, `F`, `S`, `W`) are shown
+in a strip at the bottom of the list.
 
 ### The cursor
 
@@ -122,6 +124,7 @@ the panel's left edge, which is dragged.
 
 ## Limits
 
-- The keys cannot be changed.
+- Only the keys listed in Open Default Keymap can be changed: see the Limits of
+  [keymap.md](keymap.md).
 - There is no command palette: actions are in the launcher, the menus and the hints.
 - Keys follow the character typed, so `/`, `[` and `]` are where your layout puts them.

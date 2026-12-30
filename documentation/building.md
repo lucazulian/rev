@@ -6,15 +6,16 @@ Rev is written in C11 and built with CMake and Ninja. The `Makefile` wraps the c
 
 | What | Why |
 | --- | --- |
-| CMake 3.20+, Ninja, a C compiler (clang or gcc) | The build |
+| CMake 3.20+, Ninja, pkg-config, a C compiler (clang or gcc) | The build |
 | SDL3 | The window, input, the clipboard |
 | FreeType, HarfBuzz | Text |
-| OpenSSL 3 | HTTPS to GitHub |
+| OpenSSL 3 | The TLS layer (`src/platform/tls.c`), which the build links and the tests run; the requests themselves go through curl |
 | git | At run time: clones, diffs, blame, search |
+| curl | At run time: every request over HTTPS (GitHub, pictures, a model, a download) |
 | Python 3 | Only for `make unit`, `make test`, `make mutate` and `make demo` |
 | clang-format | Only for `make format` |
 
-On macOS: `brew install cmake ninja sdl3 freetype harfbuzz openssl@3`. Rendering uses Metal on
+On macOS: `brew install cmake ninja pkg-config sdl3 freetype harfbuzz openssl@3`. Rendering uses Metal on
 macOS and OpenGL elsewhere.
 
 ## Make targets
@@ -33,7 +34,7 @@ macOS and OpenGL elsewhere.
 | `make screenshots` | macOS: takes the pictures of the README again (`tests/screenshots.sh`), from the fixture and the stand-in for GitHub, into `documentation/screenshots`. Needs a display |
 | `make app` | macOS: `build/Rev.app`, with its icon, signed ad hoc |
 | `make install` | Links the program into `PREFIX/bin` (default `~/.local`) |
-| `make format` | clang-format on Rev's own sources (`src/app`) |
+| `make format` | clang-format on Rev's own sources and the tests (`src/app`, `tests`) |
 | `make format-check` | Fails if they are not formatted |
 | `make werror` | Debug build with warnings as errors, in `build/werror` |
 | `make check` | `format-check`, `werror` and `test`, stopping at the first failure |

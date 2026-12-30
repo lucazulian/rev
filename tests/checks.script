@@ -22,4 +22,9 @@ wait idle
 wait 1500
 wait idle
 shot $OUT/checks-done.bmp
+# Done, pressed on the pull request's own page: the page is drawn on, with the data read again
+key d shift
+wait 1500
+wait idle
+shot $OUT/page-done.bmp
 quit

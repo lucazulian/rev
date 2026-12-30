@@ -27,6 +27,10 @@ typedef struct Process Process;
 // cannot be started. `wake` as in channel_open.
 Process *process_start(char *const argv[], const char *cwd, const char *log_path,
                        void (*wake)(void *user), void *user);
+// The same, with "NAME=value" pairs (ending with NULL, or NULL for none) that only this child
+// gets: for a secret one program needs and the others started meanwhile must not see.
+Process *process_start_env(char *const argv[], const char *cwd, const char *log_path,
+                           void (*wake)(void *user), void *user, char *const extra_env[]);
 Channel *process_channel(Process *p);
 // The child's process id.
 int process_pid(const Process *p);

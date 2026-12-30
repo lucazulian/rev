@@ -126,16 +126,18 @@ AcpAgent *acp_start(const char *name, char *const argv[], char *const env_vars[]
         return a;
     }
     os_child_named(ai_process_pid(a->peer.process), name); // "Claude Agent", not "node"
-    // Rev lends its files, and terminals in a folder the person trusted.
+    // Rev says what it lends: its files to read, to write only where the caller takes what
+    // is written (a review takes none), and terminals in a folder the person trusted.
+    ArenaMark scratch = scratch_begin(NULL);
     a->init_id = rpc_peer_request(
         &a->peer, "initialize",
-        env->commands
-            ? S("{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,"
-                "\"writeTextFile\":true},\"terminal\":true},"
-                "\"clientInfo\":{\"name\":\"rev\",\"title\":\"Rev\",\"version\":\"0.9\"}}")
-            : S("{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,"
-                "\"writeTextFile\":true},\"terminal\":false},"
-                "\"clientInfo\":{\"name\":\"rev\",\"title\":\"Rev\",\"version\":\"0.9\"}}"));
+        str_fmt(scratch.arena,
+                "{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,"
+                "\"writeTextFile\":%s},\"terminal\":%s},"
+                "\"clientInfo\":{\"name\":\"rev\",\"title\":\"Rev\",\"version\":\"%s\"}}",
+                env->propose ? "true" : "false", env->commands ? "true" : "false",
+                rpc_client_version()));
+    scratch_end(scratch);
     return a;
 }
 
@@ -635,8 +637,66 @@ static void write_file(AcpAgent *a, const JsonValue *id, const JsonValue *params
         rpc_peer_respond(&a->peer, id, S("{}"));
 }
 
+// The kinds of tool call that change nothing: for these alone the person is asked.
+static bool kind_reads(Str kind) {
+    return str_eq(kind, S("read")) || str_eq(kind, S("search")) || str_eq(kind, S("think")) ||
+           str_eq(kind, S("fetch"));
+}
+
+// Answers a permission request with the agent's own way of saying no, or by cancelling.
+static void refuse_permission(AcpAgent *a, const JsonValue *id, const JsonValue *options) {
+    Str reject = S("");
+    for (u32 i = 0; options && options->type == JSON_ARRAY && i < options->item_count; i++) {
+        Str kind = json_str(json_get(options->items[i], "kind"), S(""));
+        Str oid = json_str(json_get(options->items[i], "optionId"), S(""));
+        if (!oid.len || oid.len > 200 || !str_starts_with(kind, S("reject"))) continue;
+        if (!reject.len || str_eq(kind, S("reject_once"))) reject = oid;
+    }
+    if (!reject.len) {
+        rpc_peer_respond(&a->peer, id, S("{\"outcome\":{\"outcome\":\"cancelled\"}}"));
+        return;
+    }
+    ByteBuf out = {0};
+    JsonWriter w = json_writer(&out);
+    json_begin_object(&w);
+    json_key(&w, "outcome");
+    json_begin_object(&w);
+    json_key(&w, "outcome");
+    json_write_str(&w, S("selected"));
+    json_key(&w, "optionId");
+    json_write_str(&w, reject);
+    json_end_object(&w);
+    json_end_object(&w);
+    rpc_peer_respond(&a->peer, id, (Str){(const char *)out.items, out.len});
+    array_free(&out);
+}
+
 static void ask_permission(AcpAgent *a, const JsonValue *id, const JsonValue *params) {
     const JsonValue *options = json_get(params, "options");
+    // What is asked for: the request says its kind, or the call it is about did. A call of
+    // a kind that changes or runs something, or of no known kind, is refused without asking:
+    // an agent of a review only reads.
+    const JsonValue *kind = json_path(params, "toolCall.kind");
+    Str call = json_str(json_path(params, "toolCall.toolCallId"), S(""));
+    Note *known = call.len && call.len < sizeof((Note *)0)->id
+                      ? transcript_find(&a->transcript, call)
+                      : NULL;
+    bool reads = kind && kind->type == JSON_STRING ? kind_reads(kind->string)
+                                                   : known && known->reads;
+    if (!reads) {
+        ArenaMark scratch = scratch_begin(NULL);
+        Str title = json_str(json_path(params, "toolCall.title"), S(""));
+        if (!title.len && known) title = (Str){(const char *)known->text.items, known->text.len};
+        title = str_sub(title, 0, MIN(MIN(str_find_char(title, '\n'), title.len), 200));
+        title.len = utf8_valid_prefix(title);
+        refuse_permission(a, id, options);
+        transcript_add(&a->transcript, NOTE_INFO,
+                       str_fmt(scratch.arena,
+                               "Refused: %.*s%sRev lets an agent only read in a review.",
+                               STR_ARG(title), title.len ? ". " : ""));
+        scratch_end(scratch);
+        return;
+    }
     AcpQuestion q = {.request = ++a->questions};
     copy(q.title, sizeof q.title,
          json_str(json_path(params, "toolCall.title"), S("The agent asks for permission")));
@@ -1377,8 +1437,10 @@ static void on_update(AcpAgent *a, const JsonValue *params) {
         if (str_eq(status, S("failed"))) n->status = NOTE_FAILED;
         // The kind comes with the call, and an update may leave it out.
         const JsonValue *call_kind = json_get(u, "kind");
-        if (call_kind && call_kind->type == JSON_STRING)
+        if (call_kind && call_kind->type == JSON_STRING) {
             n->visit = (u8)acp_tool_visit(call_kind->string);
+            n->reads = kind_reads(call_kind->string);
+        }
         note_touch(n);
         if (n->status != NOTE_FAILED)
             visit_locations(a, json_get(u, "locations"), content, (ToolVisit)n->visit,

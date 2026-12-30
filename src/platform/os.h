@@ -24,6 +24,9 @@ typedef struct FileInfo {
 FileInfo os_file_info(const char *path);
 // Reads a whole file into the arena. Returns false on error (see errno).
 bool os_read_file(Arena *arena, const char *path, Str *out);
+// Whether `path` is itself a symbolic link, with what it names in `target` (in the arena).
+// The link is not followed.
+bool os_read_link(Arena *arena, const char *path, Str *target);
 // The same, `chunk` bytes at a time (0: all at once), calling progress(user, done, total) after
 // each chunk; a progress that returns false stops the read, which then fails with ECANCELED.
 // `total` is the size the file had when it was opened.

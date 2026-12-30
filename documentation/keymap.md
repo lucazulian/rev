@@ -53,7 +53,7 @@ Modifiers, then the key, joined by `-`: `cmd-shift-p`, `ctrl-tab`, `shift-d`, `/
 | (none) | Everywhere |
 | `inbox` | The inbox |
 | `pull` | A pull request or an issue |
-| `diff` | The Changes of a pull request, and the Review and Commits of a local repository |
+| `diff` | Every section of a pull request but its Discussion (Changes, Commits, Checks), and the Review and Commits of a local repository |
 | `files` | The Files of a repository |
 | `field` | While a text field has the keys |
 
@@ -98,6 +98,10 @@ inbox and in a pull request, and does nothing elsewhere.
   the launcher, the review dialog and the About panel are fixed, and so are the keys of a text
   field (the arrows, copy and paste), Escape, and the keys of the pages not named under
   Contexts (the lists of a repository, the discussion of a local repository).
+- A key held down (Shift `C`, Shift `X` and Shift `Q` on the lines of a diff) is released as
+  the default key of its action too, so the lines selected while it is held end with it. Only
+  the key pressed last is remembered: with two bound keys held at once, the first is released
+  as itself.
 - A key works by pressing, for the interface, the default key of its action. The default key
   of an action in one context is not told apart from the same key in a wider one.
 - The menu bar shows your key for the actions that hold everywhere; a key without Cmd or Ctrl

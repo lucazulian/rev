@@ -179,7 +179,10 @@ Below the discussion of an open pull request:
 
 The merge button names the method: Squash and merge, Create a merge commit, or Rebase and
 merge. The arrow beside it chooses another, among those the repository allows; the choice is
-kept until Rev is closed. Shift `M` merges.
+kept until Rev is closed. Shift `M` merges, at once and without a question. The key is heard
+on the pull request's own page only, not from the preview pane of the inbox; there the button
+is clicked. When the repository's answer allows no method, the card says so in place of the
+button.
 
 The button is green when GitHub says the pull request is ready. It can be pressed when it is
 not: GitHub then accepts or refuses, and a refusal shows in the [outbox](sync.md).
@@ -193,9 +196,9 @@ merge button, once its checks and reviews allow it. It is there when the reposit
 auto-merge and the pull request cannot be merged at once (GitHub refuses auto-merge then).
 When it is on the button is **Disable auto-merge**.
 
-A pull request out of date with its base has **Update branch** (Shift `U`): GitHub merges the
-base into its branch. Rev sends the head it shows, so GitHub refuses when the branch moved in
-the meantime. Until it is done the card says "Updating the branch…".
+A pull request out of date with its base has **Update branch** (Shift `U`, on the pull request's
+own page): GitHub merges the base into its branch. Rev sends the head it shows, so GitHub refuses
+when the branch moved in the meantime. Until it is done the card says "Updating the branch…".
 
 Merging, auto-merge and Update branch are there for people who can push to the repository.
 
@@ -253,6 +256,9 @@ more often: see [Checks](#checks).
 - No merge queue. Auto-merge uses the method of the merge button; its commit message is
   GitHub's default. Whether it is on is read from REST's `auto_merge`, without who turned it on.
 - The commit message of a merge cannot be edited: GitHub's default is used.
+- Merging asks no confirmation, and a merge cannot be taken back from Rev.
+- Up to 64 resolved threads stay open at once, across all tabs: opening one more folds the
+  one opened longest ago.
 - Reviewers, milestones and projects cannot be changed from Rev. New labels cannot be made:
   only the repository's are offered, the first 300; the first 200 people who can be assigned.
   Whether the person can triage is read from the repository's `permissions`: when GitHub does
@@ -291,5 +297,7 @@ more often: see [Checks](#checks).
 - Other HTML tags are left out, their text kept: no headings, tables or lists written in HTML,
   no `<details open>` (every section starts closed), no `<source>` chosen by size. Which
   sections are open is forgotten when Rev quits.
-- Up to 1000 timeline entries, 2000 review comments and 300 commits per item are read.
+- Up to 1000 timeline entries, 2000 review comments, 500 reviews and 300 commits per item are
+  read. They are the first GitHub lists, the oldest: on an item longer than that, the newest
+  comments are the ones missing.
 - Branch protection rules are not read: "Merging is blocked" does not say by which rule.

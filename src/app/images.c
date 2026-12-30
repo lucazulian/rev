@@ -7,6 +7,7 @@
 // the least recently used freed first; a picture freed is read again from the disk.
 #include "app/app.h"
 
+#include "base/png.h"
 #include "net/http.h"
 
 #include <math.h>
@@ -16,10 +17,11 @@
 #include <string.h>
 
 #define IMAGE_SLOTS 512
-#define IMAGE_BUDGET MB(256)      // of textures
-#define IMAGE_MAX_BYTES MB(20)    // of one file
-#define IMAGE_MAX_SIDE 2048       // a larger picture is made smaller before it becomes a texture
-#define IMAGE_MAX_PIXELS 50000000 // a file claiming more is not decoded into memory twice
+#define IMAGE_BUDGET MB(256)   // of textures
+#define IMAGE_MAX_BYTES MB(20) // of one file
+#define IMAGE_MAX_SIDE 2048    // a larger picture is made smaller before it becomes a texture
+// A file claiming more is not decoded: the decoders refuse it before taking memory for it.
+#define IMAGE_MAX_PIXELS PNG_MAX_PIXELS
 #define IMAGE_TIMEOUT_MS 30000
 #define IMAGE_REDIRECTS 4
 #define AVATAR_PIXELS 96
@@ -62,10 +64,16 @@ typedef struct ImageJob {
 
 // --- what needs no window ---------------------------------------------------------------------
 
+// https, from anywhere. Plain http only from this machine and only when the service itself
+// is there, which is the stand-in of the tests: a picture written in a comment must not make
+// Rev ask something of a program that listens on the person's machine.
 bool image_url_allowed(Str url) {
     if (!url.len || url.len >= sizeof((ImageJob){0}.url)) return false;
     HttpUrl u; // which refuses spaces and control characters
-    return http_parse_url(url, &u) && hosting_token_allowed(url);
+    if (!http_parse_url(url, &u)) return false;
+    if (u.https) return true;
+    return str_starts_with(CS(g.api_base), S("http://")) && hosting_token_allowed(url) &&
+           hosting_token_allowed(CS(g.api_base));
 }
 
 Str image_redirect(Arena *arena, Str from, Str location) {

@@ -54,19 +54,21 @@ when GitHub has it. The lower part of the panel lists what is still waiting, wit
 | Waiting | Its turn has not come |
 | Waiting for the one before it | An earlier entry for the same pull request or issue has not been sent yet |
 | Sending… | It is being sent |
-| Will try again: *reason* | A temporary failure (see below). It is retried by itself after 4, 8, 16, 32 and then 64 seconds, up to eight times |
+| Will try again: *reason* | A temporary failure (see below). It is retried by itself after 4, 8, 16, 32 and then 64 seconds, up to eight times; **Retry** on an entry that failed starts the count again |
 | Failed: *reason* | GitHub refused it, the retries ran out, or nobody knows whether GitHub took it. It stays until you decide |
 | Made as *login*: only sent when they are connected | It was made while another account was connected. It is never sent as you |
 
 A failed entry has **Retry** and **Discard**; an entry of another account has **Discard**.
-Click an entry to go to the pull request or issue it belongs to.
+Click an entry to go to the pull request or issue it belongs to; a pull request still to be
+created has no page to go to. The panel lists eight entries, those that failed first, and says
+how many more wait: they are listed as the ones before them go.
 
 What happens after a failure depends on what is known of it:
 
 | What went wrong | What Rev does |
 | --- | --- |
-| GitHub refused it (a status from 400 to 499, but 429) | Failed |
-| A rate limit (429), or the request never left: the host was not found, or did not take the connection | Tried again by itself |
+| GitHub refused it (a status from 400 to 499, but a rate limit) | Failed |
+| A rate limit (429, or 403 with a message that names a rate limit), or the request never left: the host was not found, or did not take the connection | Tried again by itself |
 | No answer after the request left (the connection lost, the time limit of 30 seconds), or a server error (500 and above), for something that sets a state: an edit, a label, an assignee, a reaction, resolving, merging, closing, Done and the like | Tried again by itself: sending it twice changes nothing more |
 | The same, for something that makes a new thing: a comment, a reply, a review, a pull request | Failed, with "GitHub may have taken it (*reason*): check there before retrying". Sent again by itself, it could be there twice |
 
@@ -109,7 +111,10 @@ you wrote where it was: the comment in its field, the review in its dialog with 
   drafts.
 - There is no way to edit an entry that failed; discard it and write it again.
 - A button that only sends (Merge, Close, Resolve, a reaction, Done) and could not be queued
-  is to be pressed again: Rev says it was not queued, and does not try again by itself.
+  is to be pressed again: Rev says it was not queued, and does not try again by itself. An item
+  whose Done could not be queued stays in the inbox, so that it can be.
+- A rate limit answered with 403 is told from a refusal by the words "rate limit" in GitHub's
+  message, not by the headers of the answer. Only the stand-in's 429 was run by a check.
 - When `outbox.json` cannot be saved after GitHub took an entry, the entry is sent a second
   time if Rev is closed before a later save works. See [storage.md](storage.md).
 - Rev does not use webhooks or a server: changes on GitHub are seen at the next poll, up to a

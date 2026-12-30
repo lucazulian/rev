@@ -2,6 +2,7 @@
 // lines, and a small lexer for coloring code.
 #include "app/app.h"
 
+#include "base/base64.h"
 #include "platform/os.h"
 #include "workspace/git.h"
 
@@ -9,9 +10,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#define EMPTY_TREE "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-
-bool repo_git(Arena *arena, const char *dir, Str *out, Str *err, const char *const *args) {
+static bool git_measured(Arena *arena, const char *dir, Str *out, Str *err, const char *const *args,
+                         const char *const *env) {
     u32 n = 0;
     while (args[n]) n++;
     const char **argv = arena_alloc_n(arena, const char *, n + 3);
@@ -24,7 +24,7 @@ bool repo_git(Arena *arena, const char *dir, Str *out, Str *err, const char *con
     for (const char *c = n ? args[0] : ""; word && *c; c++) word = *c == '-' || islower((u8)*c);
     if (word) snprintf(name, sizeof name, "git %s", args[0]);
     u64 began = tel_now();
-    GitResult r = git_run(arena, dir, argv);
+    GitResult r = git_run_env(arena, dir, argv, env);
     tel_record_since(TEL_GIT, name, began);
     if (r.code != 0) tel_count(TEL_GIT, "commands that failed", 1);
     if (out) *out = r.out;
@@ -32,9 +32,26 @@ bool repo_git(Arena *arena, const char *dir, Str *out, Str *err, const char *con
     return r.code == 0;
 }
 
-// The token reaches git through the environment (set once, in sync.c), never the command line.
-bool repo_git_auth(Arena *arena, const char *dir, Str *out, Str *err, const char *const *args) {
-    return repo_git(arena, dir, out, err, args);
+bool repo_git(Arena *arena, const char *dir, Str *out, Str *err, const char *const *args) {
+    return git_measured(arena, dir, out, err, args, NULL);
+}
+
+// The token reaches git through the environment of this one git, never the command line, and
+// never Rev's own environment: an editor, an agent or an MCP server started by Rev would
+// inherit it.
+bool repo_git_auth(Arena *arena, const char *token, const char *dir, Str *out, Str *err,
+                   const char *const *args) {
+    const char *env[5];
+    u32 n = 0;
+    env[n++] = "GIT_TERMINAL_PROMPT=0";
+    if (token && *token) {
+        Str b64 = base64_encode(arena, str_fmt(arena, "x-access-token:%s", token));
+        env[n++] = "GIT_CONFIG_COUNT=1";
+        env[n++] = "GIT_CONFIG_KEY_0=http.https://github.com/.extraheader";
+        env[n++] = str_fmt(arena, "GIT_CONFIG_VALUE_0=Authorization: Basic %.*s", STR_ARG(b64)).ptr;
+    }
+    env[n] = NULL;
+    return git_measured(arena, dir, out, err, args, env);
 }
 
 void repo_clone_dir(const char *owner, const char *repo, char *out, usize cap) {
@@ -351,11 +368,13 @@ static void parse_diff(Parse *p, Str text) {
 static void add_untracked(Parse *p, const char *dir, Str path) {
     Str text;
     const char *full = str_fmt(p->a, "%s/%.*s", dir, STR_ARG(path)).ptr;
-    FileInfo info = os_file_info(full);
+    // A link is what it says, as git keeps it: where it leads is not read.
+    bool link = os_read_link(p->a, full, &text);
+    FileInfo info = link ? (FileInfo){.exists = true} : os_file_info(full);
     if (!info.exists || info.is_dir) return;
     DFile f = {.path = str_dup(p->a, path), .status = 'A'};
     bool binary = info.size > MB(1);
-    if (!binary) {
+    if (!binary && !link) {
         if (!os_read_file(p->a, full, &text)) return;
         binary = memchr(text.ptr, 0, text.len) != NULL;
     }
@@ -417,8 +436,12 @@ const char *diff_old_rev(Arena *a, const DiffSpec *spec, Str *error) {
     Str out, err;
     bool worktree = !spec->new_rev[0];
     const char *old_rev = spec->old_rev[0] ? spec->old_rev : "HEAD";
-    const char *args[] = {"rev-parse", "--verify", "--quiet",
-                          str_fmt(a, "%s^{commit}", old_rev).ptr, NULL};
+    const char *args[] = {"rev-parse",
+                          "--verify",
+                          "--quiet",
+                          "--end-of-options",
+                          str_fmt(a, "%s^{commit}", old_rev).ptr,
+                          NULL};
     if (!repo_git(a, spec->dir, &out, &err, args)) {
         // A repository without a commit compares with the empty tree.
         if (worktree && strcmp(old_rev, "HEAD") == 0) return EMPTY_TREE;
@@ -426,7 +449,8 @@ const char *diff_old_rev(Arena *a, const DiffSpec *spec, Str *error) {
         return NULL;
     }
     if (spec->merge_base) {
-        const char *base[] = {"merge-base", old_rev, worktree ? "HEAD" : spec->new_rev, NULL};
+        const char *base[] = {"merge-base", "--end-of-options", old_rev,
+                              worktree ? "HEAD" : spec->new_rev, NULL};
         if (repo_git(a, spec->dir, &out, &err, base) && str_trim(out).len)
             old_rev = str_cstr(a, str_trim(out));
     }
@@ -443,17 +467,22 @@ Diff *diff_load(const DiffSpec *spec) {
     if (!old_rev) return d;
     d->old_rev = old_rev;
     // The names are read by their "a/" and "b/", and a file without lines is told from its
-    // next change by its whole blob ids, whatever the person's git is set to print.
-    const char *args[16];
+    // next change by its whole blob ids, whatever the person's git is set to print: no
+    // program of theirs converts a file, and a submodule is a change of its commit.
+    const char *args[20];
     u32 n = 0;
     args[n++] = "diff";
     args[n++] = "--no-color";
     args[n++] = "--no-ext-diff";
+    args[n++] = "--no-textconv";
+    args[n++] = "--submodule=short";
     args[n++] = "--src-prefix=a/";
     args[n++] = "--dst-prefix=b/";
     args[n++] = "--full-index";
     args[n++] = "-M";
     args[n++] = spec->full ? "-U1000000" : "-U3";
+    // A revision is given from outside: what begins with a dash is not read as an option.
+    args[n++] = "--end-of-options";
     args[n++] = old_rev;
     if (!worktree) args[n++] = spec->new_rev;
     args[n++] = "--";
@@ -680,9 +709,10 @@ void syntax_line(Str path, Str line, u8 *out) {
         if (c == '"' || c == '\'' || (backtick && c == '`')) {
             usize e = i + 1;
             while (e < line.len && line.ptr[e] != c) e += line.ptr[e] == '\\' ? 2 : 1;
+            bool closed = e < line.len;
             e = MIN(e + 1, line.len);
             // An apostrophe in prose or a lifetime is not a string.
-            if (c == '\'' && (e - i > 40 || e >= line.len + 1)) {
+            if (c == '\'' && (e - i > 40 || !closed)) {
                 i++;
                 continue;
             }

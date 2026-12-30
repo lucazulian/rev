@@ -287,6 +287,33 @@ TEST(settings_file_is_rewritten_only_when_a_setting_changed) {
     os_remove_file(config_path("settings.json"));
 }
 
+// A file that cannot be understood holds what the person wrote: a change made in the Settings
+// page does not put the defaults in its place.
+TEST(settings_file_that_does_not_parse_is_never_written_over) {
+    app_begin();
+    Str mine = S("{\"theme\": \"rev-light\", \"groups\": [,\n");
+    CHECK(os_write_file(config_path("settings.json"), mine));
+    settings_load();
+    g.settings.theme = THEME_LIGHT;
+    CHECK(!settings_save());
+    Str now;
+    CHECK(os_read_file(g.frame, config_path("settings.json"), &now));
+    CHECK_STR(now, mine);
+    // Nor by what Rev remembers by itself, which goes to its own file.
+    settings_add_recent("acme/widgets");
+    CHECK(os_read_file(g.frame, config_path("settings.json"), &now));
+    CHECK_STR(now, mine);
+    // Corrected, it is read, and a change is written again.
+    CHECK(os_write_file(config_path("settings.json"), S("{\"theme\": \"rev-light\"}\n")));
+    settings_load();
+    CHECK_EQ(g.settings.theme, THEME_LIGHT);
+    g.settings.theme = THEME_DARK;
+    CHECK(settings_save());
+    settings_load();
+    CHECK_EQ(g.settings.theme, THEME_DARK);
+    os_remove_file(config_path("settings.json"));
+}
+
 TEST(settings_default_text_reads_as_the_defaults) {
     app_begin();
     ByteBuf text = {0};
@@ -450,6 +477,77 @@ TEST(keymap_a_bound_key_presses_the_default_key_of_its_action) {
     keymap_is(NULL);
 }
 
+// What follows `rev`, read as the terminal and the application both read it.
+static bool parsed(CliArgs *args, const char *a, const char *b, const char *c, const char *d) {
+    char *argv[6] = {"rev", (char *)a, (char *)b, (char *)c, (char *)d, NULL};
+    int argc = 1;
+    while (argc < 5 && argv[argc]) argc++;
+    char error[300] = "";
+    bool ok = cli_parse(argc, argv, args, error, sizeof error);
+    CHECK(ok == !error[0]);
+    return ok;
+}
+
+TEST(cli_arguments_are_read_wherever_they_are_written) {
+    app_begin();
+    CliArgs args;
+    CHECK(parsed(&args, NULL, NULL, NULL, NULL));
+    CHECK(!args.command && !args.script && !args.width && !args.height);
+    CHECK(parsed(&args, "review", NULL, NULL, NULL));
+    CHECK_STR(CS(args.command), S("review"));
+    CHECK_STR(CS(args.path), S("."));
+    CHECK(parsed(&args, "open", "some/where", "--script", "x.script"));
+    CHECK_STR(CS(args.command), S("open"));
+    CHECK_STR(CS(args.path), S("some/where"));
+    CHECK_STR(CS(args.script), S("x.script"));
+    // An option after the command is an option, not its folder: the script is still one.
+    CHECK(parsed(&args, "review", "--script", "x.script", NULL));
+    CHECK_STR(CS(args.path), S("."));
+    CHECK_STR(CS(args.script), S("x.script"));
+    CHECK(parsed(&args, "--size", "1400x900", "review", "repo"));
+    CHECK_EQ(args.width, 1400);
+    CHECK_EQ(args.height, 900);
+    CHECK_STR(CS(args.path), S("repo"));
+}
+
+TEST(cli_arguments_that_are_not_known_are_refused) {
+    app_begin();
+    CliArgs args;
+    CHECK(!parsed(&args, "frobnicate", NULL, NULL, NULL));
+    CHECK(!parsed(&args, "--frobnicate", NULL, NULL, NULL));
+    CHECK(!parsed(&args, "review", ".", "--frobnicate", NULL));
+    CHECK(!parsed(&args, "review", ".", "open", NULL));
+    CHECK(!parsed(&args, "--script", NULL, NULL, NULL));
+    CHECK(!parsed(&args, "--size", NULL, NULL, NULL));
+    static const char *const sizes[] = {"1400", "1400x",     "x900",      "10x900", "1400x-4",
+                                        "0x0",  "99999x900", "1400x900z", "",       "axb"};
+    for (usize i = 0; i < ARRAY_LEN(sizes); i++)
+        CHECK(!parsed(&args, "--size", sizes[i], NULL, NULL));
+}
+
+TEST(keymap_the_release_of_a_bound_key_is_the_release_of_the_default_key) {
+    app_begin();
+    keymap_is("[{\"context\": \"diff\", \"bindings\": {\"v\": \"comment-on-line\"}}]");
+    on_page(PG_LOCAL, LS_REVIEW);
+    CHECK_STR(CS(pressed("v")), S("shift-c"));
+    // The lines selected while it is held end at the release of the key the view waits for.
+    Event up = {.kind = EV_KEY_UP, .key = 'v', .key_char = 'v'};
+    CHECK(keymap_translate(&up));
+    CHECK_EQ(up.key, (u32)'c');
+    CHECK_EQ(up.key_char, 0u);
+    // Only that release: the next one of the same key is its own.
+    Event again = {.kind = EV_KEY_UP, .key = 'v'};
+    CHECK(keymap_translate(&again));
+    CHECK_EQ(again.key, (u32)'v');
+    // A key nobody bound is released as itself.
+    CHECK_STR(CS(pressed("z")), S("z"));
+    Event plain = {.kind = EV_KEY_UP, .key = 'z'};
+    CHECK(keymap_translate(&plain));
+    CHECK_EQ(plain.key, (u32)'z');
+    off_page();
+    keymap_is(NULL);
+}
+
 TEST(keymap_null_unbinds_and_an_unknown_action_does_nothing) {
     app_begin();
     keymap_is("[{\"bindings\": {\"cmd-w\": null, \"cmd-y\": \"no-such-action\"}}]");
@@ -535,12 +633,16 @@ TEST(keymap_what_cannot_be_read_is_left_out) {
     CHECK_STR(CS(pressed("y")), S(""));
     CHECK_STR(CS(pressed("z")), S("z"));
     CHECK_STR(CS(pressed("q")), S("k"));
-    // The first binding of a key is the one that holds; a key up is never changed.
+    // The first binding of a key is the one that holds; its release is that of the key it
+    // became, and no other key up is changed.
     keymap_is("[{\"bindings\": {\"x\": \"next-row\"}}, {\"bindings\": {\"x\": \"refresh\"}}]");
     CHECK_STR(CS(pressed("x")), S("j"));
+    Event other = {.kind = EV_KEY_UP, .key = 'q'};
+    CHECK(keymap_translate(&other));
+    CHECK_EQ(other.key, 'q');
     Event up = {.kind = EV_KEY_UP, .key = 'x'};
     CHECK(keymap_translate(&up));
-    CHECK_EQ(up.key, 'x');
+    CHECK_EQ(up.key, 'j');
     // Before the connection there are no pages, and no keys of theirs.
     g.connected = false;
     CHECK_STR(CS(pressed("x")), S("x"));
@@ -1199,7 +1301,8 @@ TEST(inbox_group_any_rule_of_the_first_group_that_matches) {
 static void gen_name(Prop *p, char *out, usize cap) {
     Str s = prop_from(p, S("abcAB-_.9"), 6);
     snprintf(out, cap, "%.*s", STR_ARG(s));
-    if (!out[0]) snprintf(out, cap, "a");
+    // Not a name GitHub gives, and one Rev refuses: it is a folder.
+    if (!out[0] || !strcmp(out, ".") || !strcmp(out, "..")) snprintf(out, cap, "a");
 }
 
 static void flip_case(Prop *p, char *s) {
@@ -1482,6 +1585,9 @@ TEST(store_saves_report_what_was_not_written) {
     CHECK(!settings_save());
     CHECK(!settings_write_file());
     CHECK(!drafts_save(&it));
+    // A draft that cannot be saved is not made, and one deleted says its file did not follow.
+    CHECK(draft_add(&it, "b.c", 2, 0, false, "not kept", "") == NULL);
+    CHECK_EQ(drafts_of(&it)->len, 1);
     snprintf(g.token, sizeof g.token, "ghp_testtoken");
     g.toast[0] = 0;
     CHECK(!token_save());
@@ -1493,7 +1599,11 @@ TEST(store_saves_report_what_was_not_written) {
     CHECK(settings_save());
     CHECK(os_file_info(config_path("settings.json")).exists);
     CHECK(inbox_save() && outbox_save() && drafts_save(&it));
-    draft_remove(&it, draft);
+    CHECK(draft_remove(&it, draft));
+    CHECK(draft_add(&it, "c.c", 3, 0, false, "one", "") &&
+          draft_add(&it, "c.c", 4, 0, false, "two", ""));
+    CHECK(drafts_clear(&it));
+    CHECK_EQ(drafts_of(&it)->len, 0);
     os_remove_file(config_path("settings.json"));
     g.token[0] = 0;
     g.toast[0] = 0;
@@ -1940,6 +2050,12 @@ TEST(outbox_unknown_outcome_is_retried_only_when_harmless) {
         CHECK(out_tries_again(kind, 0, S("curl: (6) Could not resolve host: api.github.com")));
         CHECK(out_tries_again(kind, 0, S("curl: (7) Failed to connect to api.github.com")));
         CHECK(out_tries_again(kind, 0, S("cannot run curl: No such file")));
+        // GitHub's rate limits come as 403 too, and say what they are: nothing was done.
+        CHECK(out_tries_again(kind, 403, S("403: API rate limit exceeded for user ID 1.")));
+        CHECK(out_tries_again(kind, 403, S("403: You have exceeded a secondary rate limit.")));
+        CHECK(!out_tries_again(kind, 403, S("403: Resource not accessible by integration")));
+        CHECK(!out_tries_again(kind, 403, S("status 403")));
+        CHECK(!out_tries_again(kind, 422, S("422: rate limit")));
         CHECK(!out_tries_again(kind, 401, S("401")));
         CHECK(!out_tries_again(kind, 404, S("404")));
         CHECK(!out_tries_again(kind, 422, S("422")));
@@ -2968,6 +3084,41 @@ TEST(draft_check_valid_detached_unchecked) {
     CHECK(git_ok(dir, restore));
 }
 
+// A draft on several lines holds only when they are of one hunk: GitHub refuses the review
+// otherwise.
+TEST(draft_check_several_lines_stay_in_one_hunk) {
+    app_begin();
+    Diff *d = diff_parse(S("diff --git a/f.txt b/f.txt\n"
+                           "index 1111111..2222222 100644\n"
+                           "--- a/f.txt\n"
+                           "+++ b/f.txt\n"
+                           "@@ -1,3 +1,3 @@\n"
+                           " one\n"
+                           "-two\n"
+                           "+TWO\n"
+                           " three\n"
+                           "@@ -20,3 +20,3 @@\n"
+                           " twenty\n"
+                           "-more\n"
+                           "+MORE\n"
+                           " last\n"));
+    CHECK(d && d->file_count == 1 && d->files[0].hunk_count == 2);
+    Draft in_one = {.path = "f.txt", .line = 3, .start_line = 1};
+    Draft in_the_second = {.path = "f.txt", .line = 22, .start_line = 21};
+    Draft across = {.path = "f.txt", .line = 21, .start_line = 2};
+    Draft starts_nowhere = {.path = "f.txt", .line = 3, .start_line = 9};
+    // The first line is on the same side as the last.
+    Draft old_side = {.path = "f.txt", .line = 3, .start_line = 2, .left = true};
+    if (d && d->file_count == 1) {
+        CHECK_EQ(draft_check(d, &in_one), DRAFT_VALID);
+        CHECK_EQ(draft_check(d, &in_the_second), DRAFT_VALID);
+        CHECK_EQ(draft_check(d, &across), DRAFT_DETACHED);
+        CHECK_EQ(draft_check(d, &starts_nowhere), DRAFT_DETACHED);
+        CHECK_EQ(draft_check(d, &old_side), DRAFT_VALID);
+    }
+    diff_free(d);
+}
+
 // --- the lexer ---------------------------------------------------------------------------------
 
 // Any line of any file gets one known color for each of its bytes, and none beyond them.
@@ -3012,6 +3163,221 @@ TEST(syntax_colors_of_a_c_line) {
     CHECK_EQ(out[4], SYN_NUMBER);
     CHECK_EQ(out[6], SYN_COMMENT);
     CHECK_EQ(out[py.len - 1], SYN_COMMENT);
+}
+
+TEST(syntax_an_apostrophe_left_open_is_not_a_string) {
+    u8 out[64];
+    Str prose = S("x = don't(1)");
+    syntax_line(S("a.py"), prose, out);
+    for (usize i = 7; i < prose.len; i++) CHECK(out[i] != SYN_STRING);
+    CHECK_EQ(out[prose.len - 2], SYN_NUMBER);
+    // One that is closed is a string, as is a double quote left open.
+    Str closed = S("c = 'a'; s = \"open");
+    syntax_line(S("a.c"), closed, out);
+    CHECK_EQ(out[4], SYN_STRING);
+    CHECK_EQ(out[6], SYN_STRING);
+    CHECK_EQ(out[7], SYN_NONE);
+    CHECK_EQ(out[closed.len - 1], SYN_STRING);
+}
+
+// --- what git is asked, and what it lists --------------------------------------------------------
+
+// A revision comes from GitHub's answer: one written as an option of git is refused as a
+// revision, and git writes nothing where it says.
+TEST(diff_a_revision_that_begins_with_a_dash_is_no_option) {
+    app_begin();
+    char dir[TEST_TEMP_PATH_MAX];
+    test_temp_path(dir, "rev-tests-dash-XXXXXX");
+    CHECK(repo_make(dir));
+    const char *add[] = {"add", "-A", NULL};
+    const char *commit[] = {"commit", "-q", "-m", "one", NULL};
+    CHECK(os_write_file(fmt("%s/f.txt", dir), S("one\n")));
+    CHECK(git_ok(dir, add) && git_ok(dir, commit));
+    CHECK(os_write_file(fmt("%s/f.txt", dir), S("two\n")));
+    CHECK(git_ok(dir, add) && git_ok(dir, commit));
+    const char *written = fmt("%s/written.txt", dir);
+
+    DiffSpec spec = {0};
+    snprintf(spec.dir, sizeof spec.dir, "%s", dir);
+    snprintf(spec.old_rev, sizeof spec.old_rev, "HEAD~1");
+    snprintf(spec.new_rev, sizeof spec.new_rev, "--output=%s", written);
+    Diff *d = diff_load(&spec);
+    CHECK(d && d->error.len > 0);
+    CHECK_EQ(d ? d->file_count : 1, 0);
+    CHECK(!os_file_info(written).exists);
+    diff_free(d);
+
+    snprintf(spec.old_rev, sizeof spec.old_rev, "--output=%s", written);
+    snprintf(spec.new_rev, sizeof spec.new_rev, "HEAD");
+    d = diff_load(&spec);
+    CHECK(d && d->error.len > 0);
+    CHECK(!os_file_info(written).exists);
+    diff_free(d);
+    spec.merge_base = true;
+    snprintf(spec.old_rev, sizeof spec.old_rev, "HEAD~1");
+    snprintf(spec.new_rev, sizeof spec.new_rev, "--output=%s", written);
+    d = diff_load(&spec);
+    CHECK(d && d->error.len > 0);
+    CHECK(!os_file_info(written).exists);
+    diff_free(d);
+}
+
+// Before the first commit everything is new: the files are the review.
+TEST(diff_of_a_repository_without_a_commit) {
+    app_begin();
+    char dir[TEST_TEMP_PATH_MAX];
+    test_temp_path(dir, "rev-tests-unborn-XXXXXX");
+    CHECK(repo_make(dir));
+    const char *add[] = {"add", "staged.txt", NULL};
+    CHECK(os_write_file(fmt("%s/staged.txt", dir), S("one\n")));
+    CHECK(git_ok(dir, add));
+    CHECK(os_write_file(fmt("%s/loose.txt", dir), S("two\nthree\n")));
+
+    DiffSpec spec = {0};
+    snprintf(spec.dir, sizeof spec.dir, "%s", dir);
+    snprintf(spec.old_rev, sizeof spec.old_rev, "HEAD");
+    Diff *d = diff_load(&spec);
+    CHECK(d && !d->error.len);
+    CHECK_EQ(d ? d->file_count : 0, 2);
+    if (d && d->file_count == 2) {
+        CHECK_STR(d->files[0].path, S("loose.txt"));
+        CHECK_EQ(d->files[0].status, 'A');
+        CHECK_EQ(d->files[0].added, 2);
+        CHECK_STR(d->files[1].path, S("staged.txt"));
+        CHECK_EQ(d->files[1].status, 'A');
+    }
+    diff_free(d);
+}
+
+// A link git does not track is what it says, as git would keep it: the file it leads to,
+// which may be outside the repository, is not read.
+TEST(diff_an_untracked_link_is_not_followed) {
+    app_begin();
+    char dir[TEST_TEMP_PATH_MAX];
+    test_temp_path(dir, "rev-tests-link-XXXXXX");
+    CHECK(repo_make(dir));
+    char outside[TEST_TEMP_PATH_MAX];
+    test_temp_path(outside, "rev-tests-outside-XXXXXX");
+    CHECK(os_temp_file(outside));
+    CHECK(os_write_file(outside, S("a secret\nof another place\n")));
+    CHECK_EQ(symlink(outside, fmt("%s/link", dir)), 0);
+    CHECK_EQ(symlink("nowhere", fmt("%s/dangling", dir)), 0);
+    CHECK_EQ(symlink("/tmp", fmt("%s/folder", dir)), 0);
+
+    DiffSpec spec = {0};
+    snprintf(spec.dir, sizeof spec.dir, "%s", dir);
+    snprintf(spec.old_rev, sizeof spec.old_rev, "HEAD");
+    Diff *d = diff_load(&spec);
+    CHECK(d && !d->error.len);
+    CHECK_EQ(d ? d->file_count : 0, 3);
+    if (d && d->file_count == 3) {
+        const DFile *f = &d->files[2];
+        CHECK_STR(d->files[0].path, S("dangling"));
+        CHECK_STR(d->files[0].hunks[0].lines[0].text, S("nowhere"));
+        CHECK_STR(d->files[1].path, S("folder"));
+        CHECK_STR(f->path, S("link"));
+        CHECK_EQ(f->status, 'A');
+        CHECK_EQ(f->added, 1);
+        CHECK_STR(f->hunks[0].lines[0].text, CS(outside));
+        CHECK(f->hunks[0].lines[0].no_eol);
+    }
+    diff_free(d);
+    os_remove_file(outside);
+}
+
+TEST(files_names_are_the_bytes_git_lists) {
+    app_begin();
+    u32 n = 0;
+    static const char listed[] = "a\tb\0c:d.txt\0say \"hi\".txt\0two\nlines\0";
+    Str *names = files_split_names(g.frame, (Str){listed, sizeof listed - 1}, &n);
+    CHECK_EQ(n, 4);
+    if (n == 4) {
+        CHECK_STR(names[0], S("a\tb"));
+        CHECK_STR(names[1], S("c:d.txt"));
+        CHECK_STR(names[2], S("say \"hi\".txt"));
+        CHECK_STR(names[3], S("two\nlines"));
+    }
+    // The last one need not be ended, and nothing gives no name.
+    names = files_split_names(g.frame, S("only"), &n);
+    CHECK_EQ(n, 1);
+    if (n == 1) CHECK_STR(names[0], S("only"));
+    files_split_names(g.frame, S(""), &n);
+    CHECK_EQ(n, 0);
+}
+
+TEST(search_results_keep_names_with_a_colon_a_tab_or_a_quote) {
+    app_begin();
+    SearchHit *hits;
+    bool more = true;
+    static const char out[] = "c:d.txt\0"
+                              "12\0"
+                              "  a hit\n"
+                              "a\tb\0"
+                              "3\0"
+                              "x: y\n"
+                              "say \"hi\".txt\0"
+                              "7\0"
+                              "end";
+    u32 n = search_parse(g.frame, (Str){out, sizeof out - 1}, 0, &hits, &more);
+    CHECK_EQ(n, 3);
+    CHECK(!more);
+    if (n == 3) {
+        CHECK_STR(hits[0].path, S("c:d.txt"));
+        CHECK_EQ(hits[0].line, 12);
+        CHECK_STR(hits[0].text, S("a hit"));
+        CHECK_STR(hits[1].path, S("a\tb"));
+        CHECK_STR(hits[1].text, S("x: y"));
+        CHECK_STR(hits[2].path, S("say \"hi\".txt"));
+        CHECK_EQ(hits[2].line, 7);
+        CHECK_STR(hits[2].text, S("end"));
+    }
+    // At a revision the name comes after it; a line that is no number is left out.
+    static const char at[] = "abc123:src/a.c\0"
+                             "4\0"
+                             "int x;\n"
+                             "abc123:b\0"
+                             "4x\0"
+                             "no\n";
+    n = search_parse(g.frame, (Str){at, sizeof at - 1}, 7, &hits, &more);
+    CHECK_EQ(n, 1);
+    if (n == 1) {
+        CHECK_STR(hits[0].path, S("src/a.c"));
+        CHECK_EQ(hits[0].line, 4);
+    }
+}
+
+TEST(search_keeps_no_more_results_than_its_limit) {
+    app_begin();
+    ByteBuf out = {0};
+    for (u32 i = 0; i < SEARCH_HITS_MAX + 5; i++) {
+        static const char rec[] = "f\0"
+                                  "1\0"
+                                  "x\n";
+        for (usize k = 0; k < sizeof rec - 1; k++) array_push(&out, (u8)rec[k]);
+    }
+    SearchHit *hits;
+    bool more = false;
+    u32 n = search_parse(g.frame, (Str){(char *)out.items, out.len}, 0, &hits, &more);
+    CHECK_EQ(n, SEARCH_HITS_MAX);
+    CHECK(more);
+    array_free(&out);
+}
+
+// What git grep printed is read whatever it holds: every result is a piece of it.
+PROP(search_prop_any_output_is_read, 500) {
+    app_begin();
+    Str out = prop_chance(p, 70) ? prop_from(p, (Str){"a:\0\n19x ", 8}, 120) : prop_bytes(p, 200);
+    usize skip = prop_u32(p, 12);
+    SearchHit *hits;
+    bool more;
+    u32 n = search_parse(g.frame, out, skip, &hits, &more);
+    PROP_CHECK(n <= SEARCH_HITS_MAX);
+    for (u32 i = 0; i < n; i++) {
+        PROP_CHECK(hits[i].path.len > 0 && hits[i].path.ptr >= out.ptr &&
+                   hits[i].path.ptr + hits[i].path.len <= out.ptr + out.len);
+        PROP_CHECK(hits[i].text.len <= 240);
+        PROP_CHECK(!memchr(hits[i].path.ptr, 0, hits[i].path.len));
+    }
 }
 
 // --- GitHub's answers --------------------------------------------------------------------------
@@ -3976,7 +4342,15 @@ TEST(images_shrink_averages_what_it_joins) {
 }
 
 TEST(images_only_https_and_this_machine) {
+    char saved[sizeof g.api_base];
+    memcpy(saved, g.api_base, sizeof saved);
+    // With the real service, nothing on this machine is asked for a picture.
+    snprintf(g.api_base, sizeof g.api_base, "https://api.github.com");
     CHECK(image_url_allowed(S("https://example.com/a.png")));
+    CHECK(!image_url_allowed(S("http://127.0.0.1:8765/a.png")));
+    CHECK(!image_url_allowed(S("http://localhost/a.png")));
+    // With the stand-in of the tests, which is on this machine, it is.
+    snprintf(g.api_base, sizeof g.api_base, "http://127.0.0.1:8765");
     CHECK(image_url_allowed(S("http://127.0.0.1:8765/a.png")));
     CHECK(image_url_allowed(S("http://localhost/a.png")));
     CHECK(!image_url_allowed(S("http://example.com/a.png")));
@@ -3995,6 +4369,7 @@ TEST(images_only_https_and_this_machine) {
     memcpy(long_url, "https://e.com/", 14);
     CHECK(image_url_allowed((Str){long_url, 2047}));
     CHECK(!image_url_allowed((Str){long_url, 2048}));
+    memcpy(g.api_base, saved, sizeof saved);
 }
 
 TEST(images_redirects_are_followed_to_full_addresses) {
@@ -4099,9 +4474,9 @@ TEST(gh_signed_images_are_read_from_the_rendered_html) {
           "\":[{\"bodyHTML\":\"<img src='https://p.example.com/2656b876-e7fa-4bdc-92f4-"
           "ec94b848f8e5.png?jwt=z'>\"}]}}}}}");
     Str urls = gh_signed_images(g.frame, answer);
+    // The address of another host, with an id and a signature, is not one GitHub signed.
     CHECK_STR(urls, S("[\"https://private-user-images.githubusercontent.com/1/2-7387a75a-4193-"
-                      "4150-a2d1-1c29c493db1f.png?jwt=abc&v=1\",\"https://p.example.com/"
-                      "2656b876-e7fa-4bdc-92f4-ec94b848f8e5.png?jwt=z\"]"));
+                      "4150-a2d1-1c29c493db1f.png?jwt=abc&v=1\"]"));
     CHECK_STR(gh_signed_images(g.frame, S("not json")), S("[]"));
     CHECK_STR(gh_signed_images(g.frame, S("{\"errors\":[{\"message\":\"x\"}]}")), S("[]"));
 }
@@ -4616,6 +4991,22 @@ TEST(md_details_finds_the_summary_and_what_it_holds) {
     CHECK_STR(summary, S("Details"));
     CHECK_STR(str_trim(body), S("All of it"));
     CHECK_EQ(after.len, 0);
+    // Many, one after another: each is found in what follows the one before, to the last.
+    ByteBuf many = {0};
+    for (u32 i = 0; i < 12; i++) {
+        const char *one = fmt("<details>\n<summary>Part %u</summary>\nbody %u\n</details>\n", i, i);
+        array_append(&many, (const u8 *)one, strlen(one));
+    }
+    Str rest = {(char *)many.items, many.len};
+    for (u32 i = 0; i < 12; i++) {
+        CHECK(md_details(rest, &before, &summary, &body, &after));
+        CHECK_STR(summary, CS(fmt("Part %u", i)));
+        CHECK_STR(str_trim(body), CS(fmt("body %u", i)));
+        CHECK(after.len < rest.len);
+        rest = after;
+    }
+    CHECK(!md_details(rest, &before, &summary, &body, &after));
+    array_free(&many);
 }
 
 PROP(md_prop_any_comment_is_prepared_and_split_without_harm, 400) {
@@ -4909,4 +5300,244 @@ TEST(image_is_svg_knows_an_svg_by_its_start) {
     CHECK(!image_is_svg(S("\x89PNG\r\n")));
     CHECK(!image_is_svg(S("<?xml version=\"1.0\"?><html></html>")));
     CHECK(!image_is_svg(S("")));
+}
+
+// --- what comes from outside names files and becomes arguments of git --------------------------
+
+TEST(gh_names_are_only_what_github_allows) {
+    CHECK(gh_name_ok(S("acme")));
+    CHECK(gh_name_ok(S("my-org_2")));
+    CHECK(gh_name_ok(S(".github")));
+    CHECK(gh_name_ok(S("widgets.js")));
+    CHECK(!gh_name_ok(S("")));
+    CHECK(!gh_name_ok(S(".")));
+    CHECK(!gh_name_ok(S("..")));
+    CHECK(!gh_name_ok(S("a/b")));
+    CHECK(!gh_name_ok(S("../x")));
+    CHECK(!gh_name_ok(S("a b")));
+    CHECK(!gh_name_ok(S("a\"b")));
+    CHECK(
+        !gh_name_ok(S("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")));
+}
+
+TEST(gh_commit_ids_are_only_hexadecimal) {
+    CHECK(gh_sha_ok(S("abc1234")));
+    CHECK(gh_sha_ok(S("4b825dc642cb6eb9a060e54bf8d69288fbee4904")));
+    CHECK(gh_sha_ok(S("ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789")));
+    CHECK(!gh_sha_ok(S("")));
+    CHECK(!gh_sha_ok(S("abc123")));
+    CHECK(!gh_sha_ok(S("--output=/tmp/x")));
+    CHECK(!gh_sha_ok(S("-abc1234")));
+    CHECK(!gh_sha_ok(S("abc1234 ")));
+    CHECK(!gh_sha_ok(S("HEAD~1^{/x}")));
+    CHECK(!gh_sha_ok(S("abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567890")));
+}
+
+// What GitHub, or whoever answers in its place, gives as a commit reaches git's command line:
+// an option written there is dropped when the answer is read.
+TEST(gh_parse_item_drops_commit_ids_that_are_not_ids) {
+    app_begin();
+    ItemKind kind = IT_PULL;
+    Str doc =
+        S("{\"issue\":{\"number\":1,\"title\":\"T\"},"
+          "\"pull\":{\"head\":{\"ref\":\"f\",\"sha\":\"--output=/tmp/rev-written\"},"
+          "\"base\":{\"ref\":\"main\",\"sha\":\"4b825dc642cb6eb9a060e54bf8d69288fbee4904\"}},"
+          "\"timeline\":[[{\"event\":\"committed\",\"sha\":\"--upload-pack=x\","
+          "\"message\":\"m\",\"author\":{\"name\":\"a\",\"date\":\"2024-01-01T00:00:00Z\"}}]],"
+          "\"commits\":[[{\"sha\":\"-x\",\"commit\":{\"message\":\"m\"}},"
+          "{\"sha\":\"1234567890abcdef\",\"commit\":{\"message\":\"n\"}}]]}");
+    ItemData *d = gh_parse_item(doc, &kind, 0, "tester");
+    CHECK(d != NULL);
+    if (!d) return;
+    CHECK_EQ(d->head_sha.len, 0);
+    CHECK_STR(d->base_sha, S("4b825dc642cb6eb9a060e54bf8d69288fbee4904"));
+    CHECK_EQ(d->commit_count, 2);
+    if (d->commit_count == 2) {
+        CHECK_EQ(d->commits[0].sha.len, 0);
+        CHECK_STR(d->commits[1].sha, S("1234567890abcdef"));
+    }
+    for (u32 i = 0; i < d->entry_count; i++)
+        if (d->entries[i].kind == EN_COMMIT) CHECK_EQ(d->entries[i].sha.len, 0);
+    item_data_free(d);
+}
+
+// inbox.json is read as any file from outside: a name that is not a repository's makes no
+// item, whose cache, drafts and clone would be paths made of it.
+TEST(inbox_load_refuses_names_that_are_not_names) {
+    app_begin();
+    Str text = S("{\"items\":["
+                 "{\"owner\":\"..\",\"repo\":\"x\",\"number\":7,\"in_inbox\":true},"
+                 "{\"owner\":\"acme\",\"repo\":\"../../etc\",\"number\":7,\"in_inbox\":true},"
+                 "{\"owner\":\"a/b\",\"repo\":\"x\",\"number\":7,\"in_inbox\":true},"
+                 "{\"owner\":\"hostile-inbox\",\"repo\":\"good\",\"number\":7,\"in_inbox\":true,"
+                 "\"done_sha\":\"--output=/tmp/x\"},"
+                 "{\"owner\":\"hostile-inbox\",\"repo\":\"kept\",\"number\":8,\"in_inbox\":true,"
+                 "\"done_sha\":\"abc1234\"}]}");
+    CHECK(os_write_file(store_path("inbox.json"), text));
+    usize before = g.items.len;
+    inbox_load();
+    CHECK_EQ(g.items.len, before + 2);
+    Item *good = item_find("hostile-inbox", "good", 7);
+    CHECK(good != NULL);
+    if (good) CHECK_EQ(good->done_sha[0], 0);
+    Item *kept = item_find("hostile-inbox", "kept", 8);
+    CHECK(kept != NULL);
+    if (kept) CHECK_STR(CS(kept->done_sha), S("abc1234"));
+    CHECK(item_find("..", "x", 7) == NULL);
+    CHECK(item_find("acme", "../../etc", 7) == NULL);
+    // Out of the inbox again: the other tests count what is in it.
+    if (good) good->in_inbox = false;
+    if (kept) kept->in_inbox = false;
+    os_remove_file(store_path("inbox.json"));
+}
+
+TEST(outbox_load_refuses_names_that_are_not_names) {
+    app_begin();
+    outbox_empty();
+    Str text =
+        S("{\"next_id\":9,\"entries\":["
+          "{\"id\":1,\"kind\":0,\"owner\":\"..\",\"repo\":\"x\",\"number\":1,\"body\":\"a\"},"
+          "{\"id\":2,\"kind\":0,\"owner\":\"acme\",\"repo\":\"a/b\",\"number\":1,\"body\":\"b\"},"
+          "{\"id\":3,\"kind\":0,\"owner\":\"acme\",\"repo\":\"widgets\",\"number\":1,"
+          "\"body\":\"kept\"}]}");
+    CHECK(os_write_file(store_path("outbox.json"), text));
+    outbox_load();
+    CHECK_EQ(g.outbox.len, 1);
+    if (g.outbox.len == 1) CHECK_STR(CS(g.outbox.items[0]->body), S("kept"));
+    outbox_empty();
+}
+
+// A signed address is taken from the API's own host too: an installation of one's own, and
+// the stand-in of the tests.
+TEST(gh_signed_images_are_of_the_service_only) {
+    app_begin();
+    char saved[sizeof g.api_base];
+    memcpy(saved, g.api_base, sizeof saved);
+    snprintf(g.api_base, sizeof g.api_base, "http://127.0.0.1:8765");
+#define ID "7387a75a-4193-4150-a2d1-1c29c493db1f"
+    Str answer =
+        S("{\"data\":{\"bodyHTML\":\""
+          "<img src='http://127.0.0.1:8765/p/1-" ID ".png?jwt=a'>"
+          "<img src='http://127.0.0.1:87650/p/2-" ID ".png?jwt=b'>"
+          "<img src='https://evil.example/3-" ID ".png?jwt=c'>"
+          "<img src='https://githubusercontent.com.evil.example/4-" ID ".png?jwt=d'>"
+          "<img src='https://x.githubusercontent.com@evil.example/5-" ID ".png?jwt=e'>"
+          "<img src='https://evil.example#.githubusercontent.com/6-" ID ".png?jwt=f'>"
+          "<img src='http://private-user-images.githubusercontent.com/7-" ID ".png?jwt=g'>"
+          "<img src='https://private-user-images.githubusercontent.com/8-" ID ".png?jwt=h'>"
+          "\"}}");
+    CHECK_STR(gh_signed_images(g.frame, answer),
+              S("[\"http://127.0.0.1:8765/p/1-" ID ".png?jwt=a\","
+                "\"https://private-user-images.githubusercontent.com/8-" ID ".png?jwt=h\"]"));
+#undef ID
+    memcpy(g.api_base, saved, sizeof saved);
+}
+
+// --- Done, Retry and the token ------------------------------------------------------------------
+
+// Done that could not be queued leaves the item in the inbox: its notification is still on
+// GitHub, and the row is what Done is pressed on again.
+TEST(item_done_keeps_the_item_when_it_cannot_be_queued) {
+    app_begin();
+    outbox_empty();
+    // Not connected: queued, and nothing is sent.
+    bool connected = g.connected;
+    g.connected = false;
+    Item it = item_of("acme", "widgets", IT_PULL);
+    it.in_inbox = true;
+    it.unread = true;
+    snprintf(it.thread_id, sizeof it.thread_id, "101");
+    folders_unwritable(true);
+    g.toast[0] = 0;
+    bool done = item_done(&it);
+    folders_unwritable(false);
+    CHECK(!done);
+    CHECK(it.in_inbox);
+    CHECK(it.unread);
+    CHECK_EQ(it.done_at, 0);
+    CHECK_EQ(g.outbox.len, 0);
+    CHECK(strstr(g.toast, "not queued") != NULL);
+    g.toast[0] = 0;
+    // Queued: out of the inbox, and a fetch on its way is asked again, counted from now.
+    it.loading = true;
+    CHECK(item_done(&it));
+    CHECK(!it.in_inbox);
+    CHECK(it.done_at > 0);
+    CHECK(it.refetch);
+    CHECK_EQ(g.outbox.len, 1);
+    if (g.outbox.len == 1) {
+        CHECK_EQ(g.outbox.items[0]->kind, OUT_DONE);
+        CHECK_STR(CS(g.outbox.items[0]->thread_id), S("101"));
+    }
+    outbox_empty();
+    // Without a notification there is nothing to queue, and nothing that can fail.
+    Item own = item_of("acme", "widgets", IT_PULL);
+    own.in_inbox = true;
+    folders_unwritable(true);
+    done = item_done(&own);
+    folders_unwritable(false);
+    CHECK(done);
+    CHECK(!own.in_inbox);
+    CHECK_EQ(g.outbox.len, 0);
+    g.toast[0] = 0;
+    g.connected = connected;
+}
+
+// Retry is the person asking: the entry is tried as many times as the first time, not failed
+// again at the first hiccup.
+TEST(outbox_retry_starts_counting_again) {
+    app_begin();
+    outbox_empty();
+    Item it = item_of("acme", "widgets", IT_PULL);
+    out_wait(OUT_EDIT_TITLE, &it, "A title", 0, 0);
+    OutEntry *e = g.outbox.items[0];
+    e->tries = 8;
+    e->failed = true;
+    e->retry_at_ns = 5;
+    snprintf(e->error, sizeof e->error, "502: Bad Gateway");
+    // Not connected: asked again, and nothing is sent.
+    bool connected = g.connected;
+    g.connected = false;
+    outbox_retry(e);
+    g.connected = connected;
+    CHECK(!e->failed);
+    CHECK_EQ(e->tries, 0);
+    CHECK_EQ(e->retry_at_ns, 0);
+    CHECK_EQ(e->error[0], 0);
+    outbox_empty();
+}
+
+// A token saved before does not outlive a connection through the command line.
+TEST(token_forget_removes_the_file_and_keeps_the_token) {
+    app_begin();
+    const char *path = store_path("token");
+    snprintf(g.token, sizeof g.token, "ghp_testtoken");
+    CHECK(token_save());
+    CHECK(os_file_info(path).exists);
+    CHECK(token_forget());
+    CHECK(!os_file_info(path).exists);
+    CHECK_STR(CS(g.token), S("ghp_testtoken"));
+    CHECK(token_forget());
+    g.token[0] = 0;
+}
+
+// The token reaches the git that fetches and no other program: not Rev's own environment,
+// which an editor, an agent or an MCP server started by Rev inherits.
+TEST(repo_git_auth_gives_the_token_to_that_git_alone) {
+    app_begin();
+    const char *args[] = {"config", "--get", "http.https://github.com/.extraheader", NULL};
+    Str out = S(""), err = S("");
+    CHECK(repo_git_auth(g.frame, "ghp_testtoken", "/tmp", &out, &err, args));
+    // base64 of "x-access-token:ghp_testtoken"
+    CHECK_STR(str_trim(out), S("Authorization: Basic eC1hY2Nlc3MtdG9rZW46Z2hwX3Rlc3R0b2tlbg=="));
+    CHECK(getenv("GIT_CONFIG_COUNT") == NULL);
+    CHECK(getenv("GIT_CONFIG_VALUE_0") == NULL);
+    // Another git started by Rev does not have it, nor one that fetches when nobody is connected.
+    out = S("");
+    repo_git(g.frame, "/tmp", &out, &err, args);
+    CHECK(str_find(out, S("eC1hY2Nlc3M")) == STR_NPOS);
+    out = S("");
+    repo_git_auth(g.frame, "", "/tmp", &out, &err, args);
+    CHECK(str_find(out, S("eC1hY2Nlc3M")) == STR_NPOS);
 }

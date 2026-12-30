@@ -5,9 +5,12 @@
 
 #include "platform/os.h"
 
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -109,6 +112,21 @@ static bool diff_same(const Diff *a, const Diff *b) {
     return a->untracked_left_out == b->untracked_left_out;
 }
 
+// A comment being written on a line names its file by index: when the diff is replaced the
+// index follows the path. A file that is gone gets an index no file has, and the rows built
+// next find no line for the comment (see build_rows).
+static void compose_follow(DiffView *dv, const Diff *next) {
+    if (!dv->composing || dv->compose_reply || dv->compose_edit || !dv->diff) return;
+    Str path =
+        dv->compose_file < dv->diff->file_count ? dv->diff->files[dv->compose_file].path : S("");
+    dv->compose_file = UINT32_MAX;
+    for (u32 f = 0; f < next->file_count && path.len; f++)
+        if (str_eq(next->files[f].path, path)) {
+            dv->compose_file = f;
+            break;
+        }
+}
+
 static void load_done(void *arg) {
     LoadJob *j = arg;
     if (g.jobs) g.jobs--;
@@ -128,6 +146,7 @@ static void load_done(void *arg) {
         diff_free(j->diff);
     } else {
         dv->error[0] = 0;
+        compose_follow(dv, j->diff);
         diff_free(dv->diff);
         dv->diff = j->diff;
         code_scroll_reset(dv);
@@ -615,6 +634,21 @@ static void push_thread(Pass *ps, u32 f, i32 ti, f32 *y) {
         push_row(dv, ROW_COMPOSE, f, 0, 0, ti, dv->compose_h, y);
 }
 
+// The comment being written has no row: its line or its thread is not in what is shown any
+// more (the author pushed, a thread was deleted, its file was folded). The field would keep
+// the keys with nothing to see, so it is closed; what was typed waits for the next comment.
+static void compose_orphan(DiffView *dv) {
+    dv->composing = false;
+    dv->compose_reply = dv->compose_edit = 0;
+    dv->compose_suggest = false;
+    dv->compose.preview = false;
+    dv->compose_kept = te_str(&dv->compose).len > 0;
+    if (g.focus == ui_id("dv-compose", (u64)(usize)dv)) g.focus = 0;
+    if (dv->compose_kept)
+        ui_toast("The line of your comment is no longer shown. Its text is kept: it comes back "
+                 "in the next comment you open here.");
+}
+
 static void build_rows(Pass *ps) {
     DiffView *dv = ps->dv;
     Diff *d = dv->diff;
@@ -655,6 +689,12 @@ static void build_rows(Pass *ps) {
         y += px(14);
     }
     dv->content_h = y + px(80);
+    if (dv->composing) {
+        bool has_row = false;
+        for (usize i = 0; i < dv->rows.len && !has_row; i++)
+            has_row = dv->rows.items[i].kind == ROW_COMPOSE;
+        if (!has_row) compose_orphan(dv);
+    }
 }
 
 static i32 row_at(DiffView *dv, f32 content_y) {
@@ -684,13 +724,23 @@ static void compose_close(DiffView *dv) {
     dv->composing = false;
     dv->compose_reply = dv->compose_edit = 0;
     dv->compose_suggest = false;
+    dv->compose_kept = false;
     te_set(&dv->compose, S(""));
     dv->compose.preview = false;
     g.focus = 0;
 }
 
+// Before a comment is opened: the field is emptied, unless it holds the text of a comment
+// whose line went away.
+static void compose_begin(DiffView *dv) {
+    if (dv->compose_kept)
+        dv->compose_kept = false;
+    else
+        compose_close(dv);
+}
+
 static void compose_open_line(DiffView *dv, u32 file, const DLine *l, u32 start_no) {
-    compose_close(dv);
+    compose_begin(dv);
     dv->composing = true;
     dv->compose_file = file;
     dv->compose_left = l->kind == '-';
@@ -701,7 +751,7 @@ static void compose_open_line(DiffView *dv, u32 file, const DLine *l, u32 start_
 }
 
 static void compose_open_reply(DiffView *dv, u64 thread) {
-    compose_close(dv);
+    compose_begin(dv);
     dv->composing = true;
     dv->compose_reply = thread;
     dv->compose_h = px(130);
@@ -740,12 +790,23 @@ static void compose_submit(Pass *ps) {
         agent_edit(ps->page, (u32)(dv->compose_edit - AGENT_THREAD_ID), body);
     } else if (dv->compose_edit) {
         Drafts *drafts = drafts_of(ps->item);
-        for (usize i = 0; i < drafts->len; i++)
-            if (drafts->items[i].id == dv->compose_edit) {
-                free(drafts->items[i].body);
-                drafts->items[i].body = strdup(text);
+        for (usize i = 0; i < drafts->len; i++) {
+            Draft *dr = &drafts->items[i];
+            if (dr->id != dv->compose_edit) continue;
+            char *before = dr->body;
+            dr->body = strdup(text);
+            kept = drafts_save(ps->item);
+            if (kept) {
+                free(before);
+            } else {
+                free(dr->body);
+                dr->body = before;
+                ui_toast("Not saved: the drafts could not be written (%s). What you wrote is "
+                         "kept here.",
+                         strerror(errno));
             }
-        drafts_save(ps->item);
+            break;
+        }
     } else if (dv->compose_reply > AGENT_THREAD_ID) {
         // An answer to a proposal goes to the agent, which may write it again.
         agent_discuss(ps->page, (u32)(dv->compose_reply - AGENT_THREAD_ID), body);
@@ -780,8 +841,12 @@ static void compose_submit(Pass *ps) {
             }
         } else if (ps->item) {
             // A review comment: a draft until the review is submitted.
-            draft_add(ps->item, path, dv->compose_line, dv->compose_start, dv->compose_left, text,
-                      quote);
+            kept = draft_add(ps->item, path, dv->compose_line, dv->compose_start, dv->compose_left,
+                             text, quote) != NULL;
+            if (!kept)
+                ui_toast("Not saved: the drafts could not be written (%s). What you wrote is "
+                         "kept here.",
+                         strerror(errno));
         }
     }
     if (kept) compose_close(dv);
@@ -803,6 +868,7 @@ static void revert_hunk(Pass *ps, const DFile *f, const DHunk *h) {
             dv->request++;
             dv->loading = false;
             dv->error[0] = 0;
+            compose_follow(dv, now);
             diff_free(dv->diff);
             dv->diff = now;
             code_scroll_reset(dv);
@@ -887,9 +953,14 @@ static bool edit_disk_unchanged(DiffView *dv) {
 
 static void edit_open(DiffView *dv, const DFile *f) {
     snprintf(dv->edit_path, sizeof dv->edit_path, "%s/%.*s", dv->spec.dir, STR_ARG(f->path));
-    if (edit_read(dv))
+    // A link is not followed: its target may be outside the repository, and Save would put a
+    // file where the link was.
+    struct stat st;
+    bool regular = lstat(dv->edit_path, &st) == 0 && S_ISREG(st.st_mode);
+    if (regular && edit_read(dv)) {
         dv->editing = true;
-    else
+        dv->edit_scroll = 0;
+    } else
         ui_toast("This file cannot be edited here");
 }
 
@@ -1257,11 +1328,11 @@ static void edit_view(Pass *ps, RectF r) {
     RectF body = {r.x, r.y + head, r.w, r.h - head};
     clip_push(body);
     f32 h;
-    ui_scroll(body, dv->compose_h, &dv->scroll);
-    te_area(&dv->edit, id, body.x + px(12), body.y + px(10) - dv->scroll, body.w - px(24), 10, NULL,
-            &h, true);
-    dv->compose_h = h + px(60);
-    ui_scrollbar(body, dv->compose_h, dv->scroll);
+    ui_scroll(body, dv->edit_h, &dv->edit_scroll);
+    te_area(&dv->edit, id, body.x + px(12), body.y + px(10) - dv->edit_scroll, body.w - px(24), 10,
+            NULL, &h, true);
+    dv->edit_h = h + px(60);
+    ui_scrollbar(body, dv->edit_h, dv->edit_scroll);
     clip_pop();
 }
 
@@ -1560,7 +1631,11 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
                     dv->select_for = 0;
                     return;
                 }
-                compose_open_line(dv, rb->file, lb, a == b ? 0 : start);
+                // GitHub takes a comment on several lines only when they are of one hunk.
+                if (item && !ps.local && ra->hunk != rb->hunk)
+                    ui_toast("A comment stays inside one hunk: select lines of the same hunk");
+                else
+                    compose_open_line(dv, rb->file, lb, a == b ? 0 : start);
             }
         }
     }
@@ -1736,20 +1811,32 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
                 dv->tree_focus = false;
                 if (dv->reposition && item) {
                     Drafts *drafts = drafts_of(item);
-                    for (usize k = 0; k < drafts->len; k++)
-                        if (drafts->items[k].id == dv->reposition) {
-                            Draft *dr = &drafts->items[k];
+                    bool moved = true;
+                    for (usize k = 0; k < drafts->len; k++) {
+                        Draft *dr = &drafts->items[k];
+                        if (dr->id != dv->reposition) continue;
+                        Draft before = *dr;
+                        dr->path = strdup(str_cstr(g.frame, file->path));
+                        dr->left = l->kind == '-';
+                        dr->line = dr->left ? l->old_no : l->new_no;
+                        dr->start_line = 0;
+                        dr->quote = strdup(str_cstr(g.frame, l->text));
+                        moved = drafts_save(item);
+                        if (moved) {
+                            free(before.path);
+                            free(before.quote);
+                        } else {
                             free(dr->path);
-                            dr->path = strdup(str_cstr(g.frame, file->path));
-                            dr->left = l->kind == '-';
-                            dr->line = dr->left ? l->old_no : l->new_no;
-                            dr->start_line = 0;
                             free(dr->quote);
-                            dr->quote = strdup(str_cstr(g.frame, l->text));
+                            *dr = before;
                         }
-                    drafts_save(item);
+                        break;
+                    }
                     dv->reposition = 0;
-                    ui_toast("Comment moved");
+                    if (moved)
+                        ui_toast("Comment moved");
+                    else
+                        ui_toast("Not moved: the drafts could not be saved (%s)", strerror(errno));
                 } else if ((g.ev.mods & MOD_CMD) && (g.ev.mods & MOD_SHIFT) && ps.local) {
                     open_in_editor(fmt("%s/%.*s", dv->spec.dir, STR_ARG(file->path)),
                                    l->new_no ? l->new_no : l->old_no);
@@ -1806,7 +1893,10 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
                     return;
                 }
             } else if (action == TA_DELETE && item) {
-                draft_remove(item, v->id);
+                if (!draft_remove(item, v->id))
+                    ui_toast("Deleted here, but the drafts could not be saved (%s): it may come "
+                             "back at the next start",
+                             strerror(errno));
                 clip_pop();
                 return;
             } else if (action == TA_EDIT) {
@@ -1905,7 +1995,7 @@ void dv_view(DiffView *dv, RectF r, Item *item, Page *page) {
         f32 mw = text_w(F_UI, msg) + px(24);
         RectF mr = {view.x + (view.w - mw) / 2, view.y + px(46), mw, px(30)};
         draw_box(mr, T.yellow, px(8), 0, T.yellow);
-        draw_text(F_UI, msg, mr.x + px(12), mr.y + px(6), color_rgb(0x1a1300));
+        draw_text(F_UI, msg, mr.x + px(12), mr.y + px(6), T.on_yellow);
     }
     ui_scrollbar(view, dv->content_h, dv->scroll);
     ui_scrollbar_x(code, content_w, dv->scroll_x);

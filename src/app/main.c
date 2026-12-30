@@ -174,22 +174,32 @@ void nav_repo(const char *owner, const char *repo, u8 section, bool new_tab) {
     nav_to(p, new_tab);
 }
 
+// One tab per worktree: goes to the tab that shows it, when there is one, and gives its page.
+static Page *local_tab_show(const char *top) {
+    for (u32 i = 1; i < g.tabs.len; i++) {
+        Tab *t = &g.tabs.items[i];
+        Page *cur = t->hist.items[t->pos];
+        if (cur->kind != PG_LOCAL || strcmp(cur->path, top) != 0) continue;
+        g.tab = i;
+        // Nothing of the tab left stays open or holds the keys over this one.
+        g.focus = 0;
+        g.overlay = OV_NONE;
+        g.dirty = true;
+        return cur;
+    }
+    return NULL;
+}
+
 void nav_local(const char *path, u8 section, bool new_tab) {
     char top[1024];
     if (!repo_top(path, top, sizeof top)) {
         ui_toast("%s is not in a git repository", path);
         return;
     }
-    // One tab per worktree: go to it when it is open.
-    for (u32 i = 1; i < g.tabs.len; i++) {
-        Tab *t = &g.tabs.items[i];
-        Page *cur = t->hist.items[t->pos];
-        if (cur->kind == PG_LOCAL && strcmp(cur->path, top) == 0) {
-            g.tab = i;
-            cur->section = section;
-            g.dirty = true;
-            return;
-        }
+    Page *open = local_tab_show(top);
+    if (open) {
+        open->section = section;
+        return;
     }
     Page *p = page_new(PG_LOCAL);
     snprintf(p->path, sizeof p->path, "%s", top);
@@ -223,17 +233,30 @@ void nav_forward(void) {
     g.focus = 0;
 }
 
+enum { CLOSED_TABS_MAX = 20 };
+
+// What a page shows, without its views: enough to open it again.
+static void page_copy_place(Page *to, const Page *from) {
+    to->number = from->number;
+    to->section = from->section;
+    memcpy(to->owner, from->owner, sizeof to->owner);
+    memcpy(to->repo, from->repo, sizeof to->repo);
+    memcpy(to->path, from->path, sizeof to->path);
+    memcpy(to->range_old, from->range_old, sizeof to->range_old);
+    memcpy(to->range_new, from->range_new, sizeof to->range_new);
+    memcpy(to->range_title, from->range_title, sizeof to->range_title);
+    memcpy(to->base, from->base, sizeof to->base);
+}
+
 void tab_close(u32 i) {
     if (i == 0 || i >= g.tabs.len) return; // the inbox stays
     Tab *t = &g.tabs.items[i];
     Page *cur = t->hist.items[t->pos];
     ClosedTab c = {0};
     c.page.kind = cur->kind;
-    c.page.number = cur->number;
-    c.page.section = cur->section;
-    memcpy(c.page.owner, cur->owner, sizeof cur->owner);
-    memcpy(c.page.repo, cur->repo, sizeof cur->repo);
-    memcpy(c.page.path, cur->path, sizeof cur->path);
+    page_copy_place(&c.page, cur);
+    // Only the last ones can be asked for again.
+    if (g.closed.len >= CLOSED_TABS_MAX) array_remove(&g.closed, 0);
     array_push(&g.closed, c);
     for (usize k = 0; k < t->hist.len; k++) page_free(t->hist.items[k]);
     array_free(&t->hist);
@@ -245,12 +268,9 @@ void tab_close(u32 i) {
 static void tab_reopen(void) {
     if (!g.closed.len) return;
     ClosedTab c = array_pop(&g.closed);
+    if (c.page.kind == PG_LOCAL && local_tab_show(c.page.path)) return;
     Page *p = page_new(c.page.kind);
-    p->number = c.page.number;
-    p->section = c.page.section;
-    memcpy(p->owner, c.page.owner, sizeof p->owner);
-    memcpy(p->repo, c.page.repo, sizeof p->repo);
-    memcpy(p->path, c.page.path, sizeof p->path);
+    page_copy_place(p, &c.page);
     nav_to(p, true);
 }
 
@@ -721,7 +741,11 @@ static void handle(const Event *given) {
         g.dirty = true;
         break;
     case EV_FILE_DROP:
-        if (g.connected) nav_local(ev->text, LS_REVIEW, true);
+        // A dialog or a menu is open, perhaps with text in it: it is not closed from outside.
+        if (g.overlay != OV_NONE)
+            ui_toast("Close what is open first");
+        else if (g.connected)
+            nav_local(ev->text, LS_REVIEW, true);
         g.dirty = true;
         break;
     case EV_ACTION:
@@ -788,6 +812,7 @@ static void run_script(const char *path) {
     Str text;
     if (!os_read_file(a, path, &text)) {
         fprintf(stderr, "rev: cannot read %s\n", path);
+        arena_free(a);
         return;
     }
     settle(300);
@@ -895,21 +920,12 @@ int rev_main(int argc, char **argv) {
     g.frame = arena_new(MB(1));
     store_init();
     bool run_app = true;
-    int code = cli_main(argc, argv, &run_app);
+    CliArgs args;
+    int code = cli_main(argc, argv, &run_app, &args);
     if (!run_app) return code;
 
-    int width = 1280, height = 820;
-    const char *open_arg = NULL, *open_cmd = NULL;
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--script") == 0 && i + 1 < argc) {
-            g.script = argv[++i];
-        } else if (strcmp(argv[i], "--size") == 0 && i + 1 < argc) {
-            sscanf(argv[++i], "%dx%d", &width, &height);
-        } else if ((strcmp(argv[i], "review") == 0 || strcmp(argv[i], "open") == 0)) {
-            open_cmd = argv[i];
-            open_arg = i + 1 < argc ? argv[++i] : ".";
-        }
-    }
+    int width = args.width ? args.width : 1280, height = args.height ? args.height : 820;
+    g.script = args.script;
     g.hidden = g.script != NULL;
     const char *api = getenv("REV_API_BASE");
     snprintf(g.api_base, sizeof g.api_base, "%s", api && *api ? api : "https://api.github.com");
@@ -945,11 +961,8 @@ int rev_main(int argc, char **argv) {
     array_push(&g.tabs, inbox);
     ipc_listen();
     sync_connect();
-    if (open_cmd) {
-        char abs[1024];
-        if (realpath(open_arg, abs))
-            nav_local(abs, strcmp(open_cmd, "open") == 0 ? LS_FILES : LS_REVIEW, true);
-    }
+    if (args.command)
+        nav_local(args.local, strcmp(args.command, "open") == 0 ? LS_FILES : LS_REVIEW, true);
 
     g.timer = window_timer_add(g.window, 500);
     g.dirty = true;
@@ -976,11 +989,13 @@ int rev_main(int argc, char **argv) {
             if (g.dirty) paint();
         }
     }
+    ipc_close();
     sync_shutdown();
     inbox_save();
     settings_save();
     status_shutdown();
     images_shutdown();
+    agent_shutdown();
     pool_free(g.pool);
     window_close(g.window);
     return 0;

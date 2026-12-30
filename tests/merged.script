@@ -8,4 +8,9 @@ wait idle
 wait 1500
 wait idle
 shot $OUT/merged.bmp
+# Done, on the issue, by the key the test's keymap.json gives it
+key j
+key x
+wait 1500
+wait idle
 quit

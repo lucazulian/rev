@@ -351,8 +351,9 @@ The keys can be changed: `toggle-agent`, `explain-with-agent` and `ask-agent` in
   the tint and the badge in a picture, "Follow on" and "Follow off" in the file of the
   conversation. Following an external agent, the Files of a local review, and the marks of
   writing were not run in a test. The tint and its fade cannot be changed.
-- Undo of a changed model or choice of an external agent was not run in a test; the scripted
-  agent offers a model and a mode only.
+- `make test` turns Follow on, and takes the mark away with Undo. That Undo is drawn whole was
+  only looked at in a picture. Undo of a changed model or choice of an external agent was not
+  run in a test; the scripted agent offers a model and a mode only.
 - The pictures an external agent shows in its answers are not drawn in the panel.
 - On an issue there is nothing to comment on a line of: a proposal made there can only be
   copied.

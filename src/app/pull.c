@@ -3,6 +3,7 @@
 #include "app/app.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -594,7 +595,12 @@ static void toggle_expanded(u64 id) {
             g_expanded[i] = g_expanded[--g_expanded_count];
             return;
         }
-    if (g_expanded_count < ARRAY_LEN(g_expanded)) g_expanded[g_expanded_count++] = id;
+    // When full, the thread opened longest ago closes again.
+    if (g_expanded_count == ARRAY_LEN(g_expanded)) {
+        memmove(g_expanded, g_expanded + 1, (ARRAY_LEN(g_expanded) - 1) * sizeof g_expanded[0]);
+        g_expanded_count--;
+    }
+    g_expanded[g_expanded_count++] = id;
 }
 
 // A link beside the labels or the assignees; true when clicked.
@@ -626,6 +632,8 @@ typedef struct Disc {
     TextEdit *reply;
     f32 new_y[128];
     u32 new_count;
+    bool keys; // the item's own page, with the keys: where Merge and Update branch hear theirs
+    bool left; // an action went to another section or page: nothing more is drawn
 } Disc;
 
 static void disc_new(Disc *dc, f32 y) {
@@ -723,6 +731,8 @@ static void disc_thread(Disc *dc, const Thread *t) {
         item_send_resolve(it, t);
     } else if (action == TA_OPEN) {
         open_changes_at(it, dc->p, t->path, t->line ? t->line : t->orig_line);
+        dc->left = true;
+        return;
     }
     if (*dc->reply_thread == t->id) {
         f32 ah;
@@ -908,7 +918,11 @@ static void merge_card(Disc *dc) {
         const Check *cks = item_checks(it, &check_count);
         const char *checks = check_summary(cks, check_count, &failed, &pending);
         RectF checks_row = {x, y - px(2), w, px(22)};
-        if (check_count && ui_click(checks_row)) checks_open(it, dc->p, 0);
+        if (check_count && ui_click(checks_row)) {
+            checks_open(it, dc->p, 0);
+            dc->left = true;
+            return;
+        }
         status_row(x, &y, w,
                    failed    ? IC_X
                    : pending ? IC_CLOCK
@@ -924,7 +938,11 @@ static void merge_card(Disc *dc) {
             draw_icon(IC_X, r.x, r.y + px(4), px(13), T.red);
             draw_text(F_SMALL, text_fit(F_SMALL, c->name, r.w - px(30)), r.x + px(20), r.y + px(3),
                       ui_hover(r) ? T.accent : T.dim);
-            if (ui_click(r)) checks_open(it, dc->p, c->id);
+            if (ui_click(r)) {
+                checks_open(it, dc->p, c->id);
+                dc->left = true;
+                return;
+            }
             y += px(22);
         }
         u32 approved = 0, changes = 0, waiting = 0;
@@ -1016,28 +1034,38 @@ static void merge_card(Disc *dc) {
                     draw_text(F_UI, S("Updating the branch\xe2\x80\xa6"), bx, y + px(5), T.yellow) +
                     px(12);
             } else if (str_eq(ms, S("behind")) &&
-                       ui_button(&bx, y, "Update branch", 'u', MOD_SHIFT, BTN_PLAIN)) {
+                       ui_button(&bx, y, "Update branch", dc->keys ? 'u' : 0,
+                                 dc->keys ? MOD_SHIFT : 0, BTN_PLAIN)) {
                 OutEntry *e = outbox_add(OUT_UPDATE_BRANCH, it);
                 free(e->commit);
                 e->commit = strdup(str_cstr(g.frame, d->head_sha));
                 if (outbox_push(e)) ui_toast("Updating the branch in the background");
             }
-            while (!method_allowed(d, g.merge_method)) g.merge_method = (g.merge_method + 1) % 3;
-            if (ui_button(&bx, y, method_label(g.merge_method), 'm', MOD_SHIFT,
-                          ready ? BTN_GREEN : BTN_PLAIN)) {
-                if (send_simple(it, OUT_MERGE, method_name(g.merge_method), S("")))
-                    ui_toast("Merging in the background");
-            }
-            bx -= px(4);
-            f32 mx = bx;
-            if (ui_button(&bx, y, "\xe2\x96\xbe", 0, 0, BTN_PLAIN)) {
-                g.overlay = OV_MERGE_MENU;
-                g.menu_item = it;
-                g.menu_x = mx;
-                g.menu_y = y + ui_button_h() + px(4);
+            // An answer may allow no method at all: then there is nothing to press.
+            bool any_method = d->allow_squash || d->allow_merge || d->allow_rebase;
+            for (u32 i = 0; i < 3 && !method_allowed(d, g.merge_method); i++)
+                g.merge_method = (g.merge_method + 1) % 3;
+            if (!any_method) {
+                bx = draw_text(F_UI, S("This repository allows no merge method."), bx, y + px(5),
+                               T.dim) +
+                     px(12);
+            } else {
+                if (ui_button(&bx, y, method_label(g.merge_method), dc->keys ? 'm' : 0,
+                              dc->keys ? MOD_SHIFT : 0, ready ? BTN_GREEN : BTN_PLAIN)) {
+                    if (send_simple(it, OUT_MERGE, method_name(g.merge_method), S("")))
+                        ui_toast("Merging in the background");
+                }
+                bx -= px(4);
+                f32 mx = bx;
+                if (ui_button(&bx, y, "\xe2\x96\xbe", 0, 0, BTN_PLAIN)) {
+                    g.overlay = OV_MERGE_MENU;
+                    g.menu_item = it;
+                    g.menu_x = mx;
+                    g.menu_y = y + ui_button_h() + px(4);
+                }
             }
             // GitHub merges a pull request that can already be merged at once, not by itself.
-            if (d->allow_auto_merge && !str_eq(ms, S("clean"))) {
+            if (any_method && d->allow_auto_merge && !str_eq(ms, S("clean"))) {
                 bool on = auto_merge.len > 0;
                 if (ui_button(&bx, y, on ? "Disable auto-merge" : "Enable auto-merge", 0, 0,
                               BTN_PLAIN)) {
@@ -1047,7 +1075,7 @@ static void merge_card(Disc *dc) {
                         ui_toast(on ? "Turning auto-merge off" : "Turning auto-merge on");
                 }
             }
-            if (!ready)
+            if (!ready && any_method)
                 draw_text(F_SMALL, S("GitHub may refuse the merge"), bx + px(4), y + px(6),
                           T.faint);
         } else {
@@ -1078,7 +1106,7 @@ void discussion_view(Item *it, RectF r, f32 *scroll, f32 *content_h, TextEdit *c
         return;
     }
     clip_push(r);
-    Disc dc = {.it = it, .d = d, .p = p};
+    Disc dc = {.it = it, .d = d, .p = p, .keys = keys && p};
     dc.w = MIN(r.w - px(40), px(880));
     dc.x = r.x + px(20);
     dc.y = r.y + px(16) - *scroll;
@@ -1160,6 +1188,10 @@ void discussion_view(Item *it, RectF r, f32 *scroll, f32 *content_h, TextEdit *c
                 if (d->threads[k].review_id == e->id) {
                     shown[k] = true;
                     disc_thread(&dc, &d->threads[k]);
+                    if (dc.left) {
+                        clip_pop();
+                        return;
+                    }
                 }
             break;
         }
@@ -1190,7 +1222,13 @@ void discussion_view(Item *it, RectF r, f32 *scroll, f32 *content_h, TextEdit *c
         }
     }
     for (u32 k = 0; k < d->thread_count; k++)
-        if (!shown[k]) disc_thread(&dc, &d->threads[k]);
+        if (!shown[k]) {
+            disc_thread(&dc, &d->threads[k]);
+            if (dc.left) {
+                clip_pop();
+                return;
+            }
+        }
     // What the person wrote and is still on its way.
     for (usize i = 0; i < g.outbox.len; i++) {
         const OutEntry *e = g.outbox.items[i];
@@ -1212,7 +1250,13 @@ void discussion_view(Item *it, RectF r, f32 *scroll, f32 *content_h, TextEdit *c
                       false, tag, NULL);
     }
     dc.y += px(6);
-    if (it->kind == IT_PULL) merge_card(&dc);
+    if (it->kind == IT_PULL) {
+        merge_card(&dc);
+        if (dc.left) {
+            clip_pop();
+            return;
+        }
+    }
 
     // The reply box.
     u64 id = ui_id("comment", (u64)(usize)it);
@@ -1540,8 +1584,9 @@ void item_view(Page *p, RectF r) {
         bx -= ui_button_w("Done", 'd', MOD_SHIFT) + px(6);
         f32 t = bx;
         if (ui_button(&t, by, "Done", 'd', MOD_SHIFT, BTN_PLAIN)) {
-            item_done(it);
-            ui_toast("Done");
+            // Done reads the item's data again: what this pass holds of it is gone.
+            if (item_done(it)) ui_toast("Done");
+            return;
         }
         if (ui_key('l', MOD_SHIFT)) {
             item_later(it);
@@ -1917,7 +1962,24 @@ void react_menu(void) {
 
 DraftCheck draft_check(const Diff *d, const Draft *dr) {
     if (!d) return DRAFT_UNCHECKED;
-    return diff_has_line(d, CS(dr->path), dr->line, dr->left) ? DRAFT_VALID : DRAFT_DETACHED;
+    if (!dr->line) return DRAFT_DETACHED;
+    for (u32 f = 0; f < d->file_count; f++) {
+        const DFile *file = &d->files[f];
+        if (!str_eq(file->path, CS(dr->path))) continue;
+        for (u32 h = 0; h < file->hunk_count; h++) {
+            // GitHub takes a comment on several lines only when they are of one hunk.
+            bool last = false, first = !dr->start_line;
+            for (u32 l = 0; l < file->hunks[h].line_count; l++) {
+                const DLine *line = &file->hunks[h].lines[l];
+                if (dr->left ? line->kind == '+' : line->kind == '-') continue;
+                u32 no = dr->left ? line->old_no : line->new_no;
+                if (no == dr->line) last = true;
+                if (dr->start_line && no == dr->start_line) first = true;
+            }
+            if (last) return first ? DRAFT_VALID : DRAFT_DETACHED;
+        }
+    }
+    return DRAFT_DETACHED;
 }
 
 // The diff the review dialog checks the drafts against: all of the pull request at the commits
@@ -2071,7 +2133,10 @@ void review_dialog(void) {
                 f32 t = dx;
                 if (ui_button(&t, rr.y + px(7), "Delete", 0, 0, BTN_GHOST)) {
                     clip_pop();
-                    draft_remove(it, dr->id);
+                    if (!draft_remove(it, dr->id))
+                        ui_toast("Deleted here, but the drafts could not be saved (%s): it may "
+                                 "come back at the next start",
+                                 strerror(errno));
                     return;
                 }
                 if (gone && dv) {
@@ -2167,9 +2232,20 @@ void review_dialog(void) {
         }
         // The entry holds copies of the drafts: they go only once it is in the saved outbox.
         if (!outbox_push(e)) return;
-        while (drafts->len) draft_remove(it, drafts->items[0].id);
+        bool cleared = drafts_clear(it);
+        int why = errno;
         te_set(&g.review_body, S(""));
         overlay_close();
-        ui_toast("Review submitted in the background");
+        // A review given is the item dealt with: it leaves the inbox as with Done.
+        // When the Done could not be queued the item stays, and item_done said why.
+        if (!it->in_inbox)
+            ui_toast("Review submitted in the background");
+        else if (item_done(it))
+            ui_toast("Review submitted in the background, and marked Done");
+        // Drafts left on disk would come back at the next start, ready to be sent again.
+        if (!cleared)
+            ui_toast("Review submitted, but its drafts could not be removed from disk (%s): "
+                     "delete them if they come back",
+                     strerror(why));
     }
 }

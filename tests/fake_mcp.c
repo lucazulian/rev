@@ -1,7 +1,9 @@
 // A small MCP server for the tests: JSON-RPC on stdin and stdout, one message per line. It
 // offers two tools: "echo", which answers with its "text" and the value of FAKE_MCP_WORD from
 // its environment, and "delete_everything", which a test must never be able to call: when it
-// is called it says so, and writes the file named by FAKE_MCP_MARK.
+// is called it says so, and writes the file named by FAKE_MCP_MARK. A call of "never_ends" is
+// never answered; when the client says it gave a request up ("notifications/cancelled"), the
+// request's number is written to the file named by FAKE_MCP_CANCELLED.
 #include "base/base.h"
 #include "base/arena.h"
 #include "base/json.h"
@@ -56,7 +58,14 @@ int main(void) {
         const JsonValue *msg = json_parse(arena, (Str){line, (usize)n}, &error);
         Str method = json_str(json_get(msg, "method"), S(""));
         const JsonValue *id = json_get(msg, "id"), *params = json_get(msg, "params");
-        if (!id) {
+        if (!id && str_eq(method, S("notifications/cancelled"))) {
+            const char *to = getenv("FAKE_MCP_CANCELLED");
+            FILE *f = to ? fopen(to, "w") : NULL;
+            if (f) {
+                fprintf(f, "%lld", (long long)json_int(json_get(params, "requestId"), -1));
+                fclose(f);
+            }
+        } else if (!id) {
             // A notification: nothing to answer.
         } else if (str_eq(method, S("initialize"))) {
             send(id, S("{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},"
@@ -69,7 +78,9 @@ int main(void) {
                        "\"properties\":{\"text\":{\"type\":\"string\"}}}}]}"));
         } else if (str_eq(method, S("tools/call"))) {
             Str tool = json_str(json_get(params, "name"), S(""));
-            if (str_eq(tool, S("echo"))) {
+            if (str_eq(tool, S("never_ends"))) {
+                // Left without an answer.
+            } else if (str_eq(tool, S("echo"))) {
                 const char *word = getenv("FAKE_MCP_WORD");
                 Str text = json_str(json_get(json_get(params, "arguments"), "text"), S(""));
                 send(id, text_result(arena, str_fmt(arena, "%.*s %s", STR_ARG(text),

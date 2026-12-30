@@ -425,6 +425,8 @@ static void pending_clear(AiAgent *a) {
     for (usize i = 0; i < a->pending.len; i++) {
         Pending *p = &a->pending.items[i];
         tool_free(p->run);
+        // A call of a server that was started and not read yet is given up there too.
+        if (p->server && !p->run && !p->waiting && !p->done) mcp_cancel(p->server, p->call);
         free(p->id);
         free(p->name);
         free(p->input);
@@ -933,7 +935,10 @@ static void tools_step(AiAgent *a) {
             if (p->run ? tool_poll(p->run, &text, &p->is_error)
                        : mcp_result(p->server, p->call, scratch.arena, &text, &p->is_error)) {
                 p->done = true;
-                p->result = dup_str(str_sub(text, 0, MIN(text.len, TOOL_MAX_RESULT)));
+                // Cut between two characters, never inside one.
+                usize keep = MIN(text.len, TOOL_MAX_RESULT);
+                while (keep && keep < text.len && !utf8_is_boundary((u8)text.ptr[keep])) keep--;
+                p->result = dup_str(str_sub(text, 0, keep));
                 command_detail(a, p);
             }
             scratch_end(scratch);

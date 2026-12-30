@@ -33,16 +33,12 @@ text Looks good overall.
 key enter cmd
 wait 1500
 wait idle
+# the review submitted marked the pull request Done: the inbox holds only the issue
 key 1 cmd
 wait 200
-key j
-# Done, by the key the test's keymap.json gives it
-key x
-wait 1500
-wait idle
 shot $OUT/done.bmp
 menu Go > Back
-# the other item too, by the buttons its row shows under the pointer: Later, then Done. The
+# the issue too, by the buttons its row shows under the pointer: Later, then Done. The
 # inbox is empty, and shows what can be done
 move 508 87
 wait 200

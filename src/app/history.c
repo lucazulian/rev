@@ -251,6 +251,7 @@ bool history_match(const HistoryHit *h, Str query, i32 *score) {
 
 typedef struct RemoteJob {
     char query[200], login[64];
+    char token[HOST_MAX_TOKEN + 1];
     HistoryHit items[REMOTE_MAX];
     u32 count;
 } RemoteJob;
@@ -278,7 +279,7 @@ static void remote_ask(RemoteJob *j, Arena *a, const char *who, bool reviewed) {
     Str body, error;
     Str url = str_fmt(a, "/search/issues?q=%.*s+%s:%s&sort=updated&per_page=%u",
                       STR_ARG(url_encode(a, CS(j->query))), who, j->login, REMOTE_MAX);
-    if (!gh_call(a, "GET", url, S(""), &body, NULL, &error)) return;
+    if (!gh_call_as(a, j->token, "GET", url, S(""), &body, NULL, &error)) return;
     JsonValue *items = json_get(json_parse(a, body, NULL), "items");
     for (u32 i = 0; items && items->type == JSON_ARRAY && i < items->item_count; i++) {
         const JsonValue *iv = items->items[i];
@@ -359,6 +360,7 @@ u32 history_search(Str query, HistoryHit *out, u32 cap) {
         ASSERT(j);
         memcpy(j->query, typed, sizeof j->query);
         snprintf(j->login, sizeof j->login, "%s", g.login);
+        snprintf(j->token, sizeof j->token, "%s", g.token);
         memcpy(g_remote.asked, typed, sizeof g_remote.asked);
         g_remote.count = 0;
         g_remote.busy = true;

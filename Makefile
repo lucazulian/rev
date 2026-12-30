@@ -86,8 +86,8 @@ headless:
 test: unit
 	@REV_TEST_PORT=$(PORT) tests/smoke.sh build/debug/rev build/test
 
-# The property tests (tests/test_properties.c, tests/test_app.c) with more cases than
-# `make unit` gives them.
+# The property tests (those of tests/test_*.c with _prop_ in their name) with more cases
+# than `make unit` gives them.
 PROP_SCALE ?= 20
 properties: sanopt
 	REV_PROP_SCALE=$(PROP_SCALE) build/sanopt/rev_tests _prop_

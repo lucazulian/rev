@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <ftw.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -23,6 +24,7 @@
 #include <unistd.h>
 
 #define UPDATE_EVERY_S (7 * 24 * 3600)
+#define RETRY_AFTER_S 3600 // a check for a newer version that failed is not made again sooner
 #define MIN_AGE_S (3 * 24 * 3600) // nothing published more recently is used
 #define KEEP_VERSIONS 2           // another Rev may still be running the older one
 
@@ -53,6 +55,7 @@ typedef struct Recipe {
     // is not used. NULL for those that have no such thing.
     const char *check;
     // GitHub: repository and asset name. prefix NULL: nothing published for this platform.
+    // suffix NULL: the asset is named `prefix` exactly.
     const char *repo, *prefix, *suffix;
     const char *entry; // the program inside the download, "{version}" replaced
 } Recipe;
@@ -63,7 +66,7 @@ static const Recipe k_recipes[] = {
      .args = "",
      .repo = "agentclientprotocol/claude-agent-acp",
      .prefix = CLAUDE_ACP_ASSET,
-     .suffix = "",
+     .suffix = NULL, // that name and no other
      .entry = "claude-agent-acp"},
 };
 
@@ -182,7 +185,7 @@ static void make_dirs(const char *path) {
     mkdir(buf, 0755);
 }
 
-static bool check_digest(const char *path, Str expected) {
+bool install_check_digest(const char *path, Str expected) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     Sha256 s;
@@ -255,8 +258,10 @@ bool install_pick_release(const JsonValue *releases, Str before, Arena *arena, c
             const JsonValue *a = assets->items[k];
             Str name = json_str(json_get(a, "name"), S(""));
             Str digest = json_str(json_get(a, "digest"), S(""));
-            if (!str_starts_with(name, str_from_cstr(prefix)) ||
-                !str_ends_with(name, str_from_cstr(suffix)) ||
+            bool named = suffix ? str_starts_with(name, str_from_cstr(prefix)) &&
+                                      str_ends_with(name, str_from_cstr(suffix))
+                                : str_eq(name, str_from_cstr(prefix));
+            if (!named ||
                 !str_starts_with(digest, S("sha256:")) || digest.len != 71 ||
                 (out->name.len && str_cmp(name, out->name) < 0))
                 continue;
@@ -301,6 +306,11 @@ static char **installed(Installer *in, Arena *arena, bool clean) {
     if (!d) return NULL;
     Array(VersionDir) dirs = {0};
     for (struct dirent *e; (e = readdir(d)) != NULL;) {
+        // What a download left when Rev ended in the middle of it: nobody comes back for it.
+        int pid = 0;
+        if (clean && sscanf(e->d_name, ".tmp-%d", &pid) == 1 && pid > 0 && pid != (int)getpid() &&
+            kill(pid, 0) != 0 && errno == ESRCH)
+            remove_tree(in, str_cstr(arena, str_fmt(arena, "%s/%s", base, e->d_name)));
         if (e->d_name[0] == '.') continue;
         VersionDir v = {str_cstr(arena, str_fmt(arena, "%s/%s", base, e->d_name)), 0};
         FileInfo info = os_file_info(str_cstr(arena, str_fmt(arena, "%s/rev.json", v.path)));
@@ -394,7 +404,7 @@ static bool download_github(Installer *in, Arena *arena, const char *tmp) {
         report(in, INSTALL_FAILED, "download failed");
         return false;
     }
-    if (!check_digest(file, a.sha256)) {
+    if (!install_check_digest(file, a.sha256)) {
         report(in, INSTALL_FAILED, "the download does not match its checksum; not used");
         return false;
     }
@@ -452,13 +462,21 @@ static void *install_thread(void *arg) {
         if (in->data_dir && in->allow_download) {
             char *base = server_dir(in, arena);
             char *stamp = str_cstr(arena, str_fmt(arena, "%s/.checked", base));
-            FileInfo checked = os_file_info(stamp);
-            bool due =
-                !checked.exists || (i64)time(NULL) - checked.mtime_ns / 1000000000 > UPDATE_EVERY_S;
+            char *failed_stamp = str_cstr(arena, str_fmt(arena, "%s/.check-failed", base));
+            FileInfo checked = os_file_info(stamp), failed = os_file_info(failed_stamp);
+            i64 now = (i64)time(NULL);
+            bool due = !checked.exists || now - checked.mtime_ns / 1000000000 > UPDATE_EVERY_S;
+            // With a copy to run, a check that just failed waits: not at every start.
+            if (failed.exists && now - failed.mtime_ns / 1000000000 < RETRY_AFTER_S) due = false;
             if (!argv || due) {
                 report(in, INSTALL_WORKING, "looking for a download");
                 make_dirs(base);
-                if (download(in, arena)) os_write_file(stamp, S(""));
+                if (download(in, arena)) {
+                    os_write_file(stamp, S(""));
+                    os_remove_file(failed_stamp);
+                } else if (!atomic_load(&in->cancel)) {
+                    os_write_file(failed_stamp, S(""));
+                }
                 if (!argv && (argv = installed(in, arena, false)) != NULL) ready(in, argv);
             }
         }

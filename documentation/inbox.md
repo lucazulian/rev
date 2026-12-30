@@ -68,6 +68,9 @@ colors are not those of a label, where a check means approved and a clock saved 
 Shift `D`, or the Done button, removes the item from the inbox and marks its notification as
 done on GitHub. The second part goes through the [outbox](sync.md), so it works offline.
 
+Submitting a [review](reviews.md) of a pull request does the same by itself: a review given is
+the item dealt with.
+
 Done is not final: when something new happens, GitHub notifies again and the item comes back.
 What happened since then is marked with a blue dot in the discussion, and `N` and `P` walk
 through it.

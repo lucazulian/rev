@@ -32,6 +32,8 @@ change applies at once, to every tab.
 | Removed lines, and the words removed in them | `#40363d`, `#63444b` | `#f8e3e3`, `#f0bfbf` |
 | Green, red, purple (open, closed, merged) | `#a1c181`, `#d07277`, `#b477cf` | `#2a9d4a`, `#d03a3a`, `#7048e8` |
 | Yellow, orange | `#dec184`, `#bf956a` | `#b7791f`, `#e67700` |
+| Text on yellow (a key's hint, a banner) | `#1a1300` | `#1a1300` |
+| The knob of a switch | `#ffffff` | `#ffffff` |
 
 Code is colored by a small lexer (see [changes.md](changes.md)):
 

@@ -30,7 +30,9 @@ In the tab of a file, Cmd `S` (**Save**) writes it and applies it. A file change
 program is read again within a few seconds, and applied. Comments (`//` and `/* */`) and a
 comma after the last element are allowed. A key left out has its default; a key Rev does not
 know is ignored. A file that cannot be read as JSON is reported in a message, and the defaults
-are used until it is corrected.
+are used until it is corrected. Meanwhile the file is left as it is: a change made in the
+Settings page, or from a menu, is not written over it, and Rev says "Not saved" once for each
+such change. The change holds until Rev is closed or the file is read again.
 
 ### The tab of a file
 

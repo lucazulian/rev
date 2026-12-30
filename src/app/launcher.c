@@ -347,14 +347,8 @@ void goto_overlay(void) {
         if (hit) {
             overlay_close();
             if (local) {
-                if (new_tab) {
-                    Page *np = page_new(PG_LOCAL);
-                    memcpy(np->path, p->path, sizeof np->path);
-                    np->section = entries[i].section;
-                    nav_to(np, true);
-                } else {
-                    p->section = entries[i].section;
-                }
+                // One tab per worktree: a section of it is shown in the tab it has.
+                p->section = entries[i].section;
             } else if (p->kind == PG_REPO && !new_tab) {
                 p->section = entries[i].section;
             } else {
@@ -475,10 +469,13 @@ static const char *out_describe(const OutEntry *e) {
     return where;
 }
 
+enum { SYNC_ROWS = 8 };
+
 void sync_overlay(void) {
     f32 w = px(400), row = px(46);
     u32 n = (u32)g.outbox.len;
-    f32 h = px(150) + (n ? row * (f32)MIN(n, 8) : px(30)) + (g.sync_error[0] ? px(40) : 0);
+    f32 h = px(150) + (n ? row * (f32)MIN(n, SYNC_ROWS) : px(30)) + (g.sync_error[0] ? px(40) : 0) +
+            (n > SYNC_ROWS ? px(24) : 0);
     // Above the cloud that opens it: at the left over the status bar, or at the bottom right
     // when the bar is hidden.
     f32 bar = status_bar_h();
@@ -522,8 +519,17 @@ void sync_overlay(void) {
     draw_text(F_SMALL, S("TO GITHUB"), x, y, T.faint);
     y += px(22);
     if (!n) draw_text(F_UI, S("Everything is sent."), x, y, T.dim);
-    for (u32 i = 0; i < n && i < 8; i++) {
-        OutEntry *e = g.outbox.items[i];
+    // Those that failed first, so that each can be tried again or discarded however many
+    // wait; then the others, in the order they are sent.
+    OutEntry *listed[SYNC_ROWS];
+    u32 shown = 0;
+    for (u32 failed = 1; failed-- > 0 || shown == 0;) {
+        for (u32 i = 0; i < n && shown < SYNC_ROWS; i++)
+            if (g.outbox.items[i]->failed == (failed != 0)) listed[shown++] = g.outbox.items[i];
+        if (!failed) break;
+    }
+    for (u32 i = 0; i < shown; i++) {
+        OutEntry *e = listed[i];
         RectF rr = {r.x + px(6), y, w - px(12), row - px(2)};
         bool hover = ui_hover(rr);
         if (hover) draw_box(rr, T.hover, px(6), 0, T.hover);
@@ -562,13 +568,17 @@ void sync_overlay(void) {
         draw_text(F_SMALL, text_fit(F_SMALL, CS(st), right - x), x, rr.y + px(23),
                   e->failed ? T.red : T.dim);
         if (e->failed) ui_tip(rr, e->error);
-        if (ui_click(rr)) {
+        // A pull request still to be created has no page yet.
+        if (e->number && ui_click(rr)) {
             overlay_close();
             nav_item(e->owner, e->repo, e->number, IT_PULL, SEC_DISCUSSION, false);
             return;
         }
         y += row;
     }
+    if (n > shown)
+        draw_text(F_SMALL, CS(fmt("and %u more, shown as these go", n - shown)), x, y + px(4),
+                  T.faint);
 }
 
 // --- connecting to GitHub
@@ -663,6 +673,9 @@ void base_overlay(void) {
         overlay_close();
         return;
     }
+    // Just opened: the branches made or fetched since the last time are listed.
+    u64 id = ui_id("base", 0);
+    if (g.focus != id) g_bases.dir[0] = 0;
     bases_load(p->path);
     Str q = str_trim(te_str(&g.launcher));
     const char *shown[50];
@@ -683,7 +696,6 @@ void base_overlay(void) {
     if (g.launcher_cursor >= n) g.launcher_cursor = n ? n - 1 : 0;
     if (ui_key_any_focus(KEY_DOWN, 0)) g.launcher_cursor = n ? (g.launcher_cursor + 1) % n : 0;
     if (ui_key_any_focus(KEY_UP, 0)) g.launcher_cursor = n ? (g.launcher_cursor + n - 1) % n : 0;
-    u64 id = ui_id("base", 0);
     if (g.focus != id) ui_focus(id);
     bool enter = te_field(&g.launcher, id, (RectF){r.x + px(8), r.y + px(8), w - px(16), field_h},
                           "Compare with: a branch, a tag, a commit, or HEAD", false);
@@ -797,6 +809,9 @@ static bool buf_field(const char *name, u64 salt, char *buf, usize cap, RectF r,
         if (!str_eq(now, CS(buf))) {
             copy_str(buf, cap, now);
             changed = true;
+            // Longer than what is kept: the field shows what is kept, and is not found
+            // changed again at every pass.
+            if (!str_eq(now, CS(buf))) te_set(&g.fields[0], CS(buf));
         }
     } else {
         if (g.fields_for == id) g.fields_for = 0;
@@ -873,7 +888,7 @@ static void remove_tree(const char *path, int depth) {
             snprintf(child, sizeof child, "%s/%s", path, e->d_name);
             struct stat st;
             if (lstat(child, &st) != 0) continue;
-            if (S_ISDIR(st.st_mode) && depth < 16)
+            if (S_ISDIR(st.st_mode) && depth < 64)
                 remove_tree(child, depth + 1);
             else
                 remove(child);
@@ -913,7 +928,7 @@ static void clones_load(void) {
     closedir(d);
 }
 
-static f32 rule_editor(Group *gr, u32 gi, u32 ri, f32 x, f32 y, f32 w) {
+static f32 rule_editor(Group *gr, u32 gi, u32 ri, f32 x, f32 y, f32 w, bool *removed) {
     Rule *r = &gr->rules[ri];
     u64 salt = gi * 100 + ri;
     f32 fh = px(26), label_w = px(118);
@@ -927,6 +942,7 @@ static f32 rule_editor(Group *gr, u32 gi, u32 ri, f32 x, f32 y, f32 w) {
         memmove(&gr->rules[ri], &gr->rules[ri + 1], (gr->rule_count - ri - 1) * sizeof(Rule));
         gr->rule_count--;
         settings_save();
+        *removed = true;
         return 0;
     }
     cy += px(22);
@@ -1041,6 +1057,8 @@ void settings_view(Page *p, RectF r) {
             g.token[0] = 0;
             token_save();
             te_set(&g.token_field, S(""));
+            clip_pop();
+            return;
         }
         y += px(40);
         break;
@@ -1085,7 +1103,8 @@ void settings_view(Page *p, RectF r) {
                             (s->group_count - gi - 1) * sizeof(Group));
                     s->group_count--;
                     settings_save();
-                    break;
+                    clip_pop();
+                    return;
                 }
                 if (gi > 0) {
                     bx -= ui_button_w("Move up", 0, 0) + px(4);
@@ -1096,6 +1115,8 @@ void settings_view(Page *p, RectF r) {
                         s->groups[gi - 1] = tmp;
                         settings_save();
                         g.focus = 0;
+                        clip_pop();
+                        return;
                     }
                 }
             }
@@ -1105,7 +1126,15 @@ void settings_view(Page *p, RectF r) {
                 y += px(30);
                 continue;
             }
-            for (u32 ri = 0; ri < gr->rule_count; ri++) y += rule_editor(gr, gi, ri, x, y, w);
+            for (u32 ri = 0; ri < gr->rule_count; ri++) {
+                bool removed = false;
+                y += rule_editor(gr, gi, ri, x, y, w, &removed);
+                // The rules after it moved up: they are laid out again at the next pass.
+                if (removed) {
+                    clip_pop();
+                    return;
+                }
+            }
             f32 ax = x;
             if (gr->rule_count < MAX_RULES && ui_button(&ax, y, "Add rule", 0, 0, BTN_PLAIN)) {
                 gr->rules[gr->rule_count++] = (Rule){0};
@@ -1159,6 +1188,9 @@ void settings_view(Page *p, RectF r) {
                     ui_toast("This repository is being fetched; try again in a moment");
                 } else {
                     remove_tree(c->dir, 0);
+                    if (os_file_info(c->dir).exists)
+                        ui_toast("%s/%s could not be removed whole: some of it is still in %s",
+                                 c->owner, c->repo, c->dir);
                     g_clones_loaded = false;
                     g.repo_generation++;
                 }

@@ -70,7 +70,7 @@ bool os_read_file_chunked(Arena *arena, const char *path, Str *out, usize chunk,
                           ReadProgress progress, void *user) {
     // Not waiting: opening a named pipe nobody writes to would otherwise never return, and it
     // is then read as the empty file its size says it is. A regular file reads the same.
-    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return false;
     struct stat st;
     if (fstat(fd, &st) != 0 || S_ISDIR(st.st_mode)) {
@@ -174,9 +174,9 @@ bool os_make_dir(const char *path) {
 }
 
 static bool copy_file(const char *from, const char *to, mode_t mode) {
-    int in = open(from, O_RDONLY);
+    int in = open(from, O_RDONLY | O_CLOEXEC);
     if (in < 0) return false;
-    int out = open(to, O_WRONLY | O_CREAT | O_EXCL, mode & 0777);
+    int out = open(to, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode & 0777);
     if (out < 0) {
         int err = errno;
         close(in);
@@ -210,6 +210,14 @@ static bool copy_file(const char *from, const char *to, mode_t mode) {
     }
     errno = err;
     return ok;
+}
+
+bool os_read_link(Arena *arena, const char *path, Str *target) {
+    char buf[4096];
+    ssize_t n = readlink(path, buf, sizeof buf);
+    if (n < 0) return false;
+    *target = str_dup(arena, (Str){buf, (usize)n});
+    return true;
 }
 
 // Folders nested deeper than this are refused rather than followed.

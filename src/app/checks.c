@@ -39,16 +39,6 @@ i64 item_checks_due(const Item *it) {
            (item_checks_pending(it) ? CHECKS_SOON : CHECKS_LATER);
 }
 
-void checks_open(Item *it, Page *p, u64 check) {
-    if (!p) {
-        nav_item(it->owner, it->repo, it->number, it->kind, SEC_CHECKS, true);
-        p = page_cur();
-    }
-    p->section = SEC_CHECKS;
-    p->check = check;
-    p->log_scroll = p->log_scroll_x = 0;
-}
-
 // --- the log of a job
 // ---------------------------------------------------------------------------------
 
@@ -71,6 +61,18 @@ typedef struct CheckLog {
 } CheckLog;
 static CheckLog g_log;
 
+void checks_open(Item *it, Page *p, u64 check) {
+    if (!p) {
+        nav_item(it->owner, it->repo, it->number, it->kind, SEC_CHECKS, true);
+        p = page_cur();
+    }
+    p->section = SEC_CHECKS;
+    p->check = check;
+    p->log_scroll = p->log_scroll_x = 0;
+    // A log already kept is put at its first error again, as one just fetched is.
+    g_log.place = true;
+}
+
 typedef struct LogJob {
     u64 request;
     char owner[64], repo[104];
@@ -78,6 +80,7 @@ typedef struct LogJob {
     Arena *arena;
     Str text;
     bool truncated;
+    char token[HOST_MAX_TOKEN + 1]; // of the account connected when the log was asked for
     char error[200];
 } LogJob;
 
@@ -127,7 +130,7 @@ static void log_done(void *arg) {
 static void log_run(void *arg) {
     LogJob *j = arg;
     j->arena = arena_new(MB(1));
-    HostClient c = gh_client(j->arena, j->owner, j->repo);
+    HostClient c = gh_client(j->arena, j->token, j->owner, j->repo);
     Str raw, error = S("");
     if (hosting_fetch_job_log(j->arena, &c, j->job, &raw, &j->truncated, &error))
         j->text = hosting_log_clean(j->arena, raw);
@@ -147,6 +150,7 @@ static void log_fetch(const Item *it, u64 job, const char *key) {
     j->job = job;
     snprintf(j->owner, sizeof j->owner, "%s", it->owner);
     snprintf(j->repo, sizeof j->repo, "%s", it->repo);
+    snprintf(j->token, sizeof j->token, "%s", g.token);
     g.jobs++;
     pool_submit_named(g.pool, "Log", log_run, j);
 }

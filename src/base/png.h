@@ -6,8 +6,9 @@
 #include "base/base.h"
 #include "base/str.h"
 
-// Images beyond this are refused rather than exhausting memory.
-#define PNG_MAX_PIXELS (200u * 1000 * 1000)
+// Images beyond this are refused rather than exhausting memory: what the header claims is
+// checked before anything is allocated for it.
+#define PNG_MAX_PIXELS (50u * 1000 * 1000)
 #define PNG_MAX_SIDE 16384
 
 bool png_is(Str data);

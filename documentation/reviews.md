@@ -41,8 +41,14 @@ The Review button, or `R` in Changes and Commits, opens the dialog:
   Comment is offered, as on GitHub.
 
 **Submit review** (Cmd Enter) hands the review to the [outbox](sync.md): the dialog closes at
-once, the drafts become ordinary threads marked "Sending…", and the review is delivered in the
-background. A review needs at least a summary, a draft, or to be an approval.
+once and the review is delivered in the background. Until GitHub has it, the Discussion shows
+it as one card marked "Sending…" that says how many comments it holds; the drafts themselves
+leave Changes, and come back there as ordinary threads when the pull request is fetched again
+after GitHub took the review. A review needs at least a summary, a draft, or to be an approval.
+
+Submitting a review also marks the item [Done](inbox.md#done), when it is in the inbox: it
+leaves the inbox and its notification is marked as done on GitHub, as with Shift `D`. Rev says
+"marked Done" with the review. It comes back when something new happens.
 
 If the outbox cannot be saved, the review is not queued: Rev says so and why, the dialog stays
 open, and the drafts are kept as they were, to be submitted again.
@@ -79,6 +85,8 @@ submit until each is:
 
 - Suggestions cannot be applied or committed from Rev.
 - A review cannot be dismissed, and a submitted review cannot be edited.
+- A submitted review always marks the item Done: there is no setting to keep it in the inbox.
+  **Add to inbox**, from its page, puts it back.
 - A draft is tied to one pull request on one computer: it is not saved on GitHub as a pending
   review, so it does not show on github.com or on another machine until submitted.
 - Comments on a whole file (without a line) are not supported.
@@ -88,4 +96,15 @@ submit until each is:
 - A draft made on the page of one commit keeps that commit's line number, and is checked
   against the diff of the whole pull request: when later commits moved the line, it can be
   held as detached, or sit on another line of the same number.
-- A comment spanning several lines must stay inside one hunk.
+- A comment spanning several lines must stay inside one hunk: GitHub takes no other. Lines
+  selected across two hunks open no comment, and Rev says why. A draft kept from before on
+  such lines is held back in the dialog like one on lines that are gone: reposition or delete
+  it.
+- While a comment on a line is being written and the diff is read again (the author pushed),
+  the comment follows its file. When its line is no longer in the diff the field closes, Rev
+  says so, and the text comes back in the next comment opened in that view; it is lost when
+  the tab is closed first.
+- A draft that cannot be written to the data folder is not made: Rev says why and the comment
+  stays open with its text. A draft deleted, or the drafts of a review just submitted, are
+  gone from the view even when their file could not follow: Rev says they may come back at
+  the next start.

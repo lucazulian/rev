@@ -47,16 +47,18 @@ Cmd Shift `F`, from any page of a repository, opens the search. Type and press E
 
 - The text is searched as written, not as a pattern, ignoring case.
 - In a pull request it searches the files at the pull request's head; in a repository's page,
-  the default branch; in a local repository, the working tree including untracked files.
+  the default branch; in a local repository, the working tree including untracked files,
+  from the page of one of its commits too.
 - Up and Down choose a result; Enter opens the file at that line, Cmd Enter in a new tab.
 
 The last search is kept while you stay in the same repository.
 
 ## Limits
 
-- At most 500 results are listed.
+- At most 500 results are listed, and at most 100 lines of one file.
 - No regular expressions, no whole-word option, no filter by path, no replace.
-- Files over 8 MB, and binary files, are not shown.
+- Files over 8 MB, and binary files, are not shown. The size is asked first: a larger file
+  is not read.
 - Images are not rendered.
 - The file tree lists folders and files together in name order.
 - The log shows 300 commits and has no search.

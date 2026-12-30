@@ -1071,6 +1071,25 @@ static void hand_over(const char *path, const char *what) {
     }
 }
 
+// The reports of the diagnostics folder, read at most once a second: the panel that lists and
+// counts them is laid out at every event.
+static struct {
+    TelReport items[TEL_KEEP_REPORTS];
+    u32 count;
+    u64 read_ns;
+} g_reports;
+
+static u32 reports_now(const TelReport **items) {
+    u64 now = os_now_ns();
+    if (!g_reports.read_ns || now - g_reports.read_ns >= 1000000000ull) {
+        g_reports.count =
+            tel_diag_reports(diagnostics_dir(), g_reports.items, ARRAY_LEN(g_reports.items));
+        g_reports.read_ns = now;
+    }
+    if (items) *items = g_reports.items;
+    return g_reports.count;
+}
+
 static void reports_page(const TelSnapshot *snap, RectF body) {
     StatusView *t = &g.status;
     if (!snap->diagnostics) {
@@ -1093,8 +1112,8 @@ static void reports_page(const TelSnapshot *snap, RectF body) {
         y += row_h;
     }
     if (t->previous_count) y += row_h * 0.4f;
-    TelReport reports[TEL_KEEP_REPORTS];
-    u32 n = tel_diag_reports(dir, reports, ARRAY_LEN(reports));
+    const TelReport *reports;
+    u32 n = reports_now(&reports);
     if (!n) {
         draw_text(F_UI, S("No crash or hang reports."), body.x, y, T.dim);
         return;
@@ -1196,10 +1215,7 @@ static void tel_panel(void) {
 
     // The pages, as tabs.
     u32 counts[PAGE_COUNT] = {snap->series_count, snap->event_count, 0};
-    if (snap->diagnostics) {
-        TelReport reports[TEL_KEEP_REPORTS];
-        counts[PAGE_REPORTS] = tel_diag_reports(diagnostics_dir(), reports, ARRAY_LEN(reports));
-    }
+    if (snap->diagnostics) counts[PAGE_REPORTS] = reports_now(NULL);
     static const char *const names[PAGE_COUNT] = {"Metrics", "Events", "Reports"};
     f32 tx = x + pad;
     for (u32 i = 0; i < PAGE_COUNT; i++) {

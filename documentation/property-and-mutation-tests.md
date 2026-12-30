@@ -139,6 +139,16 @@ The layers under the application (`tests/test_properties.c`):
 | Review bases | sides and their composition round trip; a composed base parses |
 | GitHub | remotes written are parsed back; cleaned logs only drop text; references stay inside the text; times agree with counting days; threads hold every comment once; review requests and comments read back; the parsers bound what they keep from any JSON |
 
+The readers of what comes from the network (`tests/test_http.c`, `tests/test_formats.c`):
+
+| Area | Properties |
+| --- | --- |
+| Addresses | an address that is accepted has a host made only of what a host is made of |
+| HTTP responses | any bytes given as a response, cut into reads of any size, give the same outcome as the bytes whole, a body within the limit, and nothing read or written out of bounds |
+| Server-sent events | any bytes, however they are cut, give the same events |
+| PNG | any bytes, and a true image with some of its bytes changed, give an image within the limits or nothing, every pixel of which can be read |
+| Markdown | any text, with what Markdown is made of in plenty, gives blocks whose fields hold together: a heading of level 1 to 6, a table with its cells, text of one line except the description of an image |
+
 The application's own logic (`tests/test_app.c`):
 
 | Area | Properties |
@@ -152,6 +162,7 @@ The application's own logic (`tests/test_app.c`):
 | Names in diffs | a file of any name, written as git writes it (as it is, with a tab after it, or in quotes with escapes), is read with that name when it is changed, renamed, deleted or has only its mode changed, and so is the file after it; the patch of its hunk names it so that it is read back |
 | Diffs of any content | any text given as a diff, made of pieces of diffs in any order and of any bytes, is read without harm: every file has a name, the counts are those of the lines, no two changes of a file share a key, and every hunk can be written as a patch |
 | Syntax colors | any line of any file gets one known color for each byte, and nothing is written past the line |
+| Results of a search | anything given as what `git grep` printed, of its separators or of any bytes, is read without harm: at most 500 results, each with a name that is a piece of the text and holds no NUL |
 | The tabs of settings | any text is colored with one known color for each byte and nothing written past it, and checked without harm: text that is not JSON gets exactly one error, a warning names a line of the text |
 | GitHub's answers | an item's combined document of any content gives nothing or an item whose lists can be walked, each assignee once; any text as a git remote gives nothing or an owner and a repository without a slash |
 | HTML in comments | any mix of `<details>`, `<summary>`, `<picture>`, emphasis, code and stray brackets is prepared to at most twice its length, and every section found lies inside the text, each split leaving less |

@@ -46,6 +46,7 @@ typedef struct AgentPanel {
     // 0: not started, 1: under way, 2: done, 3: finding the agent's program, 4: done, and the
     // message waits for the MCP servers to be ready
     u8 prep;
+    u32 prep_request;     // the Prep job awaited: one started before it is not this one's
     Installer *installer; // of Claude Agent
     char progress[256];
     char **program;               // its command once found, ending with NULL
@@ -524,6 +525,8 @@ static AgentPanel *panel_of(Page *p) {
     AgentPanel *ap = calloc(1, sizeof *ap);
     ASSERT(ap);
     ap->id = g_next_panel++;
+    // What Rev says it is to an agent or a server it starts.
+    rpc_set_client_version(REV_VERSION);
     ap->pick = -1;
     ap->stick = true;
     // The model of the settings when it can be asked; else the first agent.
@@ -544,6 +547,7 @@ static AgentPanel *panel_of(Page *p) {
 
 typedef struct Prep {
     u64 panel;
+    u32 request; // AgentPanel.prep_request when it was started
     bool local, cloned, worktree;
     char dir[1024];  // the repository: Rev's copy, or the person's worktree
     char work[1024]; // a folder with the pull request's files, for an external agent
@@ -561,7 +565,8 @@ static void prep_done(void *arg) {
     Prep *j = arg;
     Page *p = page_of(j->panel);
     AgentPanel *ap = p ? p->agent : NULL;
-    if (ap && ap->prep == 1) {
+    // A job started for another agent, or before New, is not what is waited for now.
+    if (ap && ap->prep == 1 && j->request == ap->prep_request) {
         Str context;
         if (j->local) {
             ByteBuf out = {0};
@@ -622,21 +627,24 @@ static void prep_run(void *arg) {
         snprintf(spec.old_rev, sizeof spec.old_rev, "%s", j->base);
         const char *rev = diff_old_rev(j->arena, &spec, &err);
         if (rev && repo_git(j->arena, j->dir, &out, &err,
-                            (const char *[]){"diff", "--no-color", rev, NULL}))
+                            (const char *[]){"diff", "--no-color", "--end-of-options", rev, NULL}))
             j->diff = out;
     } else if (j->cloned && j->head[0]) {
         const char *range = str_cstr(j->arena, str_fmt(j->arena, "%s...%s", j->base, j->head));
         if (repo_git(j->arena, j->dir, &out, &err,
-                     (const char *[]){"diff", "--no-color", range, NULL}))
+                     (const char *[]){"diff", "--no-color", "--end-of-options", range, NULL}))
             j->diff = out;
         if (j->worktree) {
             const char *git = str_cstr(j->arena, str_fmt(j->arena, "%s/.git", j->work));
-            bool ok = os_file_info(git).exists
+            // The checkout of some systems' git takes no --end-of-options after --detach:
+            // a head that begins with a dash, which names no commit, is not given to it.
+            bool ok = j->head[0] == '-' ? false
+                      : os_file_info(git).exists
                           ? repo_git(j->arena, j->work, &out, &err,
                                      (const char *[]){"checkout", "-q", "--detach", j->head, NULL})
                           : repo_git(j->arena, j->dir, &out, &err,
-                                     (const char *[]){"worktree", "add", "-f", "--detach", j->work,
-                                                      j->head, NULL});
+                                     (const char *[]){"worktree", "add", "-f", "--detach",
+                                                      "--end-of-options", j->work, j->head, NULL});
             if (!ok)
                 snprintf(j->error, sizeof j->error,
                          "The files of the pull request could not be prepared for the agent. "
@@ -656,6 +664,7 @@ static void prep_begin(Page *p, AgentPanel *ap) {
     Prep *j = calloc(1, sizeof *j);
     ASSERT(j);
     j->panel = ap->id;
+    j->request = ++ap->prep_request;
     j->arena = arena_new(KB(64));
     j->local = p->kind == PG_LOCAL;
     bool external = ap->chosen >= 0;
@@ -1045,6 +1054,16 @@ static void install_step(Page *p, AgentPanel *ap) {
     g.dirty = true;
 }
 
+void agent_shutdown(void) {
+    for (usize t = 0; t < g.tabs.len; t++)
+        for (usize k = 0; k < g.tabs.items[t].hist.len; k++) {
+            AgentPanel *ap = g.tabs.items[t].hist.items[k]->agent;
+            if (!ap) continue;
+            keep_history(ap);
+            stop_agents(ap);
+        }
+}
+
 void agent_poll_all(void) {
     for (usize t = 0; t < g.tabs.len; t++)
         for (usize k = 0; k < g.tabs.items[t].hist.len; k++) {
@@ -1245,8 +1264,13 @@ void agent_accept(Page *p, u32 id) {
             clipboard_set(pr->body);
             ui_toast("The summary was copied");
         } else {
-            te_set(&g.review_body, pr->body);
-            ui_toast("The summary is the text of your review: submit it from Review");
+            // What the person already wrote for the review stays: the summary goes after it.
+            Str written = str_trim(te_str(&g.review_body));
+            te_set(&g.review_body, written.len ? str_fmt(g.frame, "%.*s\n\n%.*s", STR_ARG(written),
+                                                         STR_ARG(pr->body))
+                                               : pr->body);
+            ui_toast(written.len ? "The summary was added to the text of your review"
+                                 : "The summary is the text of your review: submit it from Review");
         }
         mark_set(ap, id, AP_ACCEPTED);
         return;
@@ -1582,7 +1606,7 @@ static f32 card(AgentPanel *ap, const AgentProposal *pr, const AgentSaid *said, 
         return cy - y + px(8);
     }
     if (pr->state != AP_DISMISSED) {
-        cy += md_draw(pr->body, ix, cy, iw);
+        cy += md_draw_links_only(pr->body, ix, cy, iw);
         // What was said about it since: the person's answers, and the agent's.
         for (u32 i = 0; i < said_count; i++) {
             if (said[i].id != pr->id) continue;
@@ -1622,7 +1646,7 @@ static f32 answer(AgentPanel *ap, Str text, const AgentProposal *list, u32 count
         usize mark = at;
         while (mark < text.len && text.ptr[mark] != '\x1f') mark++;
         Str part = str_trim(str_sub(text, at, mark));
-        if (part.len && !cards_only) cy += md_draw(part, x, cy, w) + px(6);
+        if (part.len && !cards_only) cy += md_draw_links_only(part, x, cy, w) + px(6);
         if (mark >= text.len) break;
         usize end = mark + 1;
         u32 id = 0;

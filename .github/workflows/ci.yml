@@ -9,9 +9,15 @@ on:
     - cron: "0 3 * * *"
   workflow_dispatch:
 
+# A newer push to a pull request ends the run of the older one. The runs of main and the
+# nightly one are of the same branch: each event has its group, and neither is cancelled.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# The jobs only read the repository.
+permissions:
+  contents: read
 
 jobs:
   # The layers under the application (base, platform/os, net, text, workspace, ai) and their
@@ -19,6 +25,7 @@ jobs:
   linux:
     name: Linux ${{ matrix.cc }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -30,7 +37,7 @@ jobs:
     env:
       CC: ${{ matrix.cc }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install tools
         run: sudo apt-get update && sudo apt-get install -y ninja-build cmake libssl-dev
       - name: Build and test (ASan+UBSan)
@@ -40,11 +47,13 @@ jobs:
   macos:
     name: macOS
     runs-on: macos-15
+    # A hidden window that never answers would otherwise hold the runner for six hours.
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install dependencies
         run: brew install ninja pkg-config openssl@3 sdl3 freetype harfbuzz
-      - name: Build with warnings as errors (ASan+UBSan)
+      - name: Build with warnings as errors (debug, no sanitizers)
         run: make werror
       - name: Unit tests and property tests (ASan+UBSan)
         run: make unit
@@ -54,7 +63,7 @@ jobs:
         run: make test
       - name: Keep what the test left
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-output
           path: build/test
@@ -76,8 +85,9 @@ jobs:
     name: Format
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Pinned to the version developers install, so both format alike.
       - name: Install clang-format
         run: |
@@ -95,7 +105,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install dependencies
         run: brew install ninja pkg-config openssl@3 sdl3 freetype harfbuzz
       - name: Run

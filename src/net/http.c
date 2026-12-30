@@ -3,6 +3,7 @@
 #include "net/spawn.h"
 #include "base/arena.h"
 #include "platform/os.h"
+#include "platform/process.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -51,6 +52,8 @@ bool http_parse_url(Str url, HttpUrl *out) {
         u8 c = (u8)url.ptr[i];
         if (c <= ' ' || c == 0x7f || c == '"' || c == '\\') return false;
     }
+    // A fragment is never sent, and what follows it names no host: curl reads it the same way.
+    url = str_sub(url, 0, MIN(str_find_char(url, '#'), url.len));
     usize slash = MIN(MIN(str_find_char(url, '/'), str_find_char(url, '?')), url.len);
     Str authority = str_sub(url, 0, slash), path = str_sub(url, slash, url.len);
     if (str_find_char(authority, '@') != STR_NPOS) return false; // no credentials in an address
@@ -71,6 +74,16 @@ bool http_parse_url(Str url, HttpUrl *out) {
         }
     }
     if (!host.len || host.len >= sizeof out->host || path.len + 1 >= sizeof out->path) return false;
+    // Only what a host name or an address is made of: anything else is a host this code and
+    // curl could read differently.
+    bool v6 = authority.ptr[0] == '[';
+    for (usize i = 0; i < host.len; i++) {
+        char c = host.ptr[i];
+        bool digit = c >= '0' && c <= '9', letter = (c | 32) >= 'a' && (c | 32) <= 'z';
+        bool hex = digit || ((c | 32) >= 'a' && (c | 32) <= 'f');
+        bool ok = v6 ? hex || c == ':' || c == '.' : digit || letter || strchr(".-_", c);
+        if (!ok) return false;
+    }
     u32 number = out->https ? 443 : 80;
     if (port.len) {
         number = 0;
@@ -461,7 +474,9 @@ static void put_quoted(ByteBuf *out, Str s) {
 bool http_build_curl_config(const HttpRequest *req, ByteBuf *out) {
     HttpUrl url;
     if (!headers_ok(req) || !http_parse_url(req->url, &url)) return false;
-    put(out, S("url = "));
+    // The address is taken as written: curl would otherwise expand its brackets and braces
+    // into other addresses.
+    put(out, S("globoff\nurl = "));
     put_quoted(out, req->url);
     putf(out, "request = \"%s\"\n", req->method);
     for (u32 i = 0; i < req->header_count; i++) {
@@ -477,6 +492,8 @@ bool http_build_curl_config(const HttpRequest *req, ByteBuf *out) {
     // The body comes on descriptor 3: it can be large, and the file names a
     // configuration may hold are not for the other side to choose.
     if (req->body.len) put(out, S("data-binary = \"@/dev/fd/3\"\n"));
+    // As over a plain socket: a request that changes something says its body is empty.
+    else if (strcmp(req->method, "GET") != 0) put(out, S("header = \"Content-Length: 0\"\n"));
     return true;
 }
 
@@ -509,6 +526,20 @@ struct HttpCall {
 static void set_nonblocking(int fd) {
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+}
+
+// A socket no child inherits: a program started by another thread between the socket and its
+// close-on-exec flag would keep the connection open for as long as it runs.
+static int socket_cloexec(int family, int type, int protocol) {
+#ifdef SOCK_CLOEXEC
+    return socket(family, type | SOCK_CLOEXEC, protocol);
+#else
+    process_lock();
+    int s = socket(family, type, protocol);
+    if (s >= 0) fcntl(s, F_SETFD, FD_CLOEXEC);
+    process_unlock();
+    return s;
+#endif
 }
 
 static bool cancelled(HttpCall *c) {
@@ -546,7 +577,7 @@ static bool write_all(HttpCall *c, int fd, const u8 *data, usize len) {
 static int connect_unix(HttpCall *c, char *err, usize cap) {
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
     snprintf(addr.sun_path, sizeof addr.sun_path, "%s", c->unix_socket);
-    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    int s = socket_cloexec(AF_UNIX, SOCK_STREAM, 0);
     if (s >= 0) {
         set_nonblocking(s);
 #ifdef SO_NOSIGPIPE
@@ -586,7 +617,7 @@ static int connect_to(HttpCall *c, char *err, usize cap) {
     }
     int fd = -1, last = ECONNREFUSED;
     for (struct addrinfo *a = list; a && fd < 0 && !cancelled(c); a = a->ai_next) {
-        int s = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+        int s = socket_cloexec(a->ai_family, a->ai_socktype, a->ai_protocol);
         if (s < 0) continue;
         set_nonblocking(s);
 #ifdef SO_NOSIGPIPE
@@ -776,11 +807,17 @@ HttpCall *http_start(const HttpRequest *req, void (*wake)(void *user), void *use
         ok = http_build_request(req, &c->url, &c->payload);
     }
     int fds[2];
-    if (ok && pipe(fds) == 0) {
-        c->wake_r = fds[0];
-        c->wake_w = fds[1];
+    // Under the lock of fork, so that no child takes the pipe before it is close-on-exec.
+    process_lock();
+    bool piped = ok && pipe(fds) == 0;
+    if (piped) {
         set_nonblocking(fds[0]);
         set_nonblocking(fds[1]);
+    }
+    process_unlock();
+    if (piped) {
+        c->wake_r = fds[0];
+        c->wake_w = fds[1];
         c->started = pthread_create(&c->thread, NULL, call_thread, c) == 0;
     }
     if (!c->started) {

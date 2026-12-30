@@ -43,12 +43,16 @@ void install_free(Installer *in);
 // Picks from GitHub's list of releases the newest that is final, was published
 // before `before` (an ISO date), and has an asset whose name starts with
 // `prefix`, ends with `suffix` and carries a digest. Of several such assets
-// the last one in alphabetical order wins.
+// the last one in alphabetical order wins. With a NULL suffix the name has to
+// be `prefix` exactly: a file published beside it under a longer name (its
+// checksum, a signature) is never taken for it.
 typedef struct ReleaseAsset {
     Str version, name, url, sha256;
     u64 size;
 } ReleaseAsset;
 bool install_pick_release(const JsonValue *releases, Str before, Arena *arena, const char *prefix,
                           const char *suffix, ReleaseAsset *out);
+// Whether the file's SHA-256, in lowercase hex, is `expected`. False when it cannot be read.
+bool install_check_digest(const char *path, Str expected);
 
 #endif

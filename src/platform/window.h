@@ -183,7 +183,8 @@ int window_menu_click(Window *window, const char *path);
 void window_open_dialog(Window *window, bool folder, const char *start_dir);
 // Decodes an image file's contents into malloc'd RGBA pixels with premultiplied
 // alpha. PNG everywhere; on macOS also what the system knows (JPEG, GIF, WebP,
-// HEIC, TIFF, SVG...). NULL when it cannot. Safe from any thread.
+// HEIC, TIFF, SVG...). NULL when it cannot, or when the picture claims more pixels than
+// PNG_MAX_PIXELS (base/png.h), which is checked before memory is taken. Safe from any thread.
 u8 *platform_decode_image(Str data, int *width, int *height);
 // PDF documents, read and drawn by the system: on macOS only, elsewhere both fail.
 // The most pages a document may have; one with more is refused.
